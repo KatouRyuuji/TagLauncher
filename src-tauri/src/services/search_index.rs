@@ -16,6 +16,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::models::{Item, ItemWithTags, Tag};
+use crate::search::accel::Accel;
 use crate::search::engine::{self, js_trim, Entry, EntrySource, Mode, Synonyms, Text};
 use crate::services::item_service::ITEM_ORDER;
 use crate::view::{self, collation, FrozenKeys, ViewEntry, ViewParams, ViewPlan};
@@ -64,6 +65,7 @@ struct Inner {
     frozen: Option<FrozenKeys>,
     texts: HashMap<String, Arc<Text>>,
     synonyms: Option<Synonyms>,
+    accel: Accel,
     stats: IndexStats,
 }
 
@@ -284,6 +286,7 @@ impl Inner {
         self.tag_info = tag_info;
         self.pos = entries.iter().enumerate().map(|(i, e)| (e.id, i)).collect();
         self.entries = entries;
+        self.accel = Accel::build(&self.entries);
         self.texts = texts;
         self.version = Some(version);
         let approx = self
@@ -384,13 +387,30 @@ impl Inner {
     fn search_locked(&self, params: &SearchParams) -> Vec<i64> {
         let syn = self.synonyms.as_ref().expect("ensure_fresh 已加载同义词");
         let query = engine::compile(&params.query, Mode::parse(&params.mode), syn);
-        let hits = match &params.scope {
-            None => engine::run(&query, &self.entries),
-            Some(ids) => engine::run(
-                &query,
-                ids.iter()
-                    .filter_map(|id| self.pos.get(id).map(|&i| &self.entries[i])),
-            ),
+        let hits = match self.accel.candidates(&query, self.entries.len()) {
+            None => match &params.scope {
+                None => engine::run(&query, &self.entries),
+                Some(ids) => engine::run(
+                    &query,
+                    ids.iter()
+                        .filter_map(|id| self.pos.get(id).map(|&i| &self.entries[i])),
+                ),
+            },
+            Some(cand) => match &params.scope {
+                None => {
+                    engine::run_candidates(&query, cand.iter().map(|&i| &self.entries[i as usize]))
+                }
+                Some(ids) => {
+                    let set: std::collections::HashSet<u32> = cand.into_iter().collect();
+                    engine::run_candidates(
+                        &query,
+                        ids.iter().filter_map(|id| {
+                            let i = *self.pos.get(id)?;
+                            set.contains(&(i as u32)).then_some(&self.entries[i])
+                        }),
+                    )
+                }
+            },
         };
         hits.into_iter()
             .filter(|e| {

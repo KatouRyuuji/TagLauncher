@@ -65,6 +65,49 @@ fn is_typo_byte(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
 }
 
+pub(crate) fn is_cjk_char(c: char) -> bool {
+    is_cjk(c)
+}
+
+/// `is_english_typo_match` 可能命中的查询变体（编辑距离 ≤1），供前缀表查找，禁止假阴性。
+pub(crate) fn typo_variants(query: &str) -> Vec<String> {
+    let q = query.as_bytes();
+    if q.len() < 3 || !q.iter().all(|&b| is_typo_byte(b)) {
+        return Vec::new();
+    }
+    const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789_.-";
+    let mut out = Vec::with_capacity(q.len() * (ALPHA.len() + 2));
+    for i in 0..q.len() {
+        let mut d = query.to_string();
+        d.remove(i);
+        out.push(d);
+        for &b in ALPHA {
+            if b == q[i] {
+                continue;
+            }
+            let mut s = q.to_vec();
+            s[i] = b;
+            out.push(String::from_utf8(s).expect("typo bytes are ascii"));
+        }
+    }
+    for i in 0..=q.len() {
+        for &b in ALPHA {
+            let mut s = Vec::with_capacity(q.len() + 1);
+            s.extend_from_slice(&q[..i]);
+            s.push(b);
+            s.extend_from_slice(&q[i..]);
+            out.push(String::from_utf8(s).expect("typo bytes are ascii"));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+pub(crate) fn query_is_abbr(q: &str) -> bool {
+    is_abbr_query(q)
+}
+
 // ------------------------------------------------------------------ 字段
 
 #[derive(Debug, Default, Clone)]
@@ -187,6 +230,44 @@ impl Entry {
             tags,
             note: normalize(src.note.unwrap_or("")),
         }
+    }
+
+    pub(crate) fn note(&self) -> &str {
+        &self.note
+    }
+
+    /// 可做前缀 / CJK 子串 / typo 词匹配的原文派生串（不含备注）。
+    pub(crate) fn for_each_index_string(&self, mut f: impl FnMut(&str)) {
+        let texts = std::iter::once(self.name.as_ref())
+            .chain(self.alias.as_deref())
+            .chain(self.tags.iter().map(|t| t.as_ref()));
+        for t in texts {
+            f(&t.name);
+            f(&t.pinyin_name);
+            f(&t.pinyin_initials);
+            if !t.english.initials.is_empty() {
+                f(&t.english.initials);
+            }
+        }
+        if !self.path_without_drive.is_empty() {
+            f(&self.path_without_drive);
+        }
+    }
+
+    /// 名称/别名/标签 compact 里出现过的 a-z 位图（缩写预过滤；无英文则为 0）。
+    pub(crate) fn compact_letter_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        let texts = std::iter::once(self.name.as_ref())
+            .chain(self.alias.as_deref())
+            .chain(self.tags.iter().map(|t| t.as_ref()));
+        for t in texts {
+            for &u in &t.english.compact {
+                if (u >= b'a' as u16 && u <= b'z' as u16) {
+                    mask |= 1 << (u - b'a' as u16);
+                }
+            }
+        }
+        mask
     }
 }
 
@@ -792,6 +873,21 @@ pub fn compile(query: &str, mode: Mode, syn: &Synonyms) -> Query {
 
 /// 按排序契约返回命中条目（收藏强、收藏弱、其余强、其余弱；桶内保持输入顺序）。
 pub fn run<'a, I>(query: &Query, entries: I) -> Vec<&'a Entry>
+where
+    I: IntoIterator<Item = &'a Entry>,
+{
+    collect_hits(query, entries)
+}
+
+/// 只对加速结构给出的候选打分，桶规则与 [`run`] 完全相同；候选须按「输入顺序」排好。
+pub fn run_candidates<'a, I>(query: &Query, candidates: I) -> Vec<&'a Entry>
+where
+    I: IntoIterator<Item = &'a Entry>,
+{
+    collect_hits(query, candidates)
+}
+
+fn collect_hits<'a, I>(query: &Query, entries: I) -> Vec<&'a Entry>
 where
     I: IntoIterator<Item = &'a Entry>,
 {

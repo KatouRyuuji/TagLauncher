@@ -44,6 +44,52 @@ fn synonyms_loader(app: &AppHandle) -> impl Fn() -> Vec<Vec<String>> + '_ {
     }
 }
 
+/// 快速窗列表首帧所需的字段（不含时间戳/备注等用不到的列，缩短 IPC JSON）。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickHit {
+    pub id: i64,
+    pub name: String,
+    pub path: String,
+    #[serde(rename = "type")]
+    pub item_type: String,
+    pub is_favorite: bool,
+    pub is_missing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    pub tags: Vec<QuickHitTag>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QuickHitTag {
+    pub id: i64,
+    pub name: String,
+    pub color: String,
+}
+
+impl From<ItemWithTags> for QuickHit {
+    fn from(row: ItemWithTags) -> Self {
+        Self {
+            id: row.item.id,
+            name: row.item.name,
+            path: row.item.path,
+            item_type: row.item.item_type,
+            is_favorite: row.item.is_favorite,
+            is_missing: row.item.is_missing,
+            alias: row.item.alias.filter(|a| !a.is_empty()),
+            tags: row
+                .tags
+                .into_iter()
+                .map(|t| QuickHitTag {
+                    id: t.id,
+                    name: t.name,
+                    color: t.color,
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickSearchResult {
@@ -51,12 +97,12 @@ pub struct QuickSearchResult {
     pub total: usize,
     /// 索引里的对象总数（输入框占位提示用）
     pub indexed: usize,
-    pub items: Vec<ItemWithTags>,
+    pub items: Vec<QuickHit>,
     /// 后端本命令耗时（毫秒）：开连接 + 搜索 + 从内存组装对象。始终采集，不作行为开关。
     pub rust_ms: f64,
     /// `search_locked`（打分与排序）耗时。
     pub rust_search_ms: f64,
-    /// 从前 `limit` 条命中组装 `ItemWithTags` 的耗时。
+    /// 从前 `limit` 条命中组装对象的耗时。
     pub rust_assemble_ms: f64,
 }
 
@@ -93,7 +139,7 @@ pub fn quick_search(
     Ok(QuickSearchResult {
         total: page.total,
         indexed: page.indexed,
-        items: page.items,
+        items: page.items.into_iter().map(QuickHit::from).collect(),
         rust_ms: t0.elapsed().as_secs_f64() * 1000.0,
         rust_search_ms: page.search_ms,
         rust_assemble_ms: page.assemble_ms,
@@ -194,7 +240,8 @@ fn view_request(conn: &rusqlite::Connection, args: ViewQueryArgs) -> Result<View
         "recent" => Scope::Recent,
         "cabinet" => {
             let id = args.cabinet_id.ok_or("cabinet 视图缺少 cabinetId")?;
-            let (members, linked_folder) = cabinet_service::cabinet_member_ids(conn, id, !args.cabinet_only_self)?;
+            let (members, linked_folder) =
+                cabinet_service::cabinet_member_ids(conn, id, !args.cabinet_only_self)?;
             Scope::Cabinet {
                 members,
                 linked_folder,

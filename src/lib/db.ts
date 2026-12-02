@@ -279,6 +279,17 @@ export async function searchItems(
   return invokeCmd("search_items", { query, tagIds, includeDescendants });
 }
 
+export interface QuickSearchHit {
+  id: number;
+  name: string;
+  path: string;
+  type: ItemWithTags["type"];
+  isFavorite: boolean;
+  isMissing: boolean;
+  alias?: string | null;
+  tags: Array<{ id: number; name: string; color: string }>;
+}
+
 export interface QuickSearchResult {
   /** 命中总数（items 只含前 limit 条） */
   total: number;
@@ -291,9 +302,39 @@ export interface QuickSearchResult {
   rustAssembleMs?: number;
 }
 
+function hydrateQuickHit(row: QuickSearchHit | ItemWithTags): ItemWithTags {
+  if ("created_at" in row && "is_favorite" in row) {
+    return row as ItemWithTags;
+  }
+  const hit = row as QuickSearchHit;
+  return {
+    id: hit.id,
+    name: hit.name,
+    path: hit.path,
+    type: hit.type,
+    icon_path: null,
+    created_at: "",
+    last_used_at: undefined,
+    is_favorite: hit.isFavorite,
+    is_missing: hit.isMissing,
+    note: null,
+    fs_created_at: null,
+    fs_modified_at: null,
+    hide_from_all: false,
+    alias: hit.alias ?? null,
+    tags: hit.tags.map((t) => ({ id: t.id, name: t.name, color: t.color, sort_order: 0 })),
+  };
+}
+
 /** 快速窗搜索：只取前 limit（默认 50）条；空查询 = 默认排序（收藏 → 最近使用 → 名称）的前若干项 */
 export async function quickSearch(args: { query: string; mode: SearchMode; hideMissing: boolean; limit?: number }): Promise<QuickSearchResult> {
-  return invokeCmd("quick_search", { query: args.query, mode: args.mode, hideMissing: args.hideMissing, limit: args.limit ?? 50 });
+  const raw = await invokeCmd("quick_search", {
+    query: args.query,
+    mode: args.mode,
+    hideMissing: args.hideMissing,
+    limit: args.limit ?? 50,
+  }) as Omit<QuickSearchResult, "items"> & { items: Array<QuickSearchHit | ItemWithTags> };
+  return { ...raw, items: raw.items.map(hydrateQuickHit) };
 }
 
 export interface SearchIndexStats {
