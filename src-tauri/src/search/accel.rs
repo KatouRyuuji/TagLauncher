@@ -95,7 +95,10 @@ fn push_typo_words(keys: &mut Vec<(Box<str>, u32)>, s: &str, idx: u32) {
             {
                 i += 1;
             }
-            if i - start >= 3 && start != 0 {
+            // 线性 typo 在查询长度 ≥3 时能命中长度 ≥ q-1 的词（最短为 2）。
+            // 只收 ≥3 会漏掉 "cck" 对 "Adobe Photoshop CC" 里 "cc" 的编辑距离 1。
+            // start==0 的词已是整串前缀，lookup_prefix 能命中，不必再收。
+            if i - start >= 2 && start != 0 {
                 keys.push((s[start..i].into(), idx));
             }
         } else {
