@@ -9,7 +9,7 @@
 | 工作流 | 触发 | 产出 |
 |---|---|---|
 | `.github/workflows/ci.yml` | push 到 main / 任意 PR | 完整测试（tsc + 前端逻辑/交互测试 + cargo 单元/集成测试）+ 前端生产构建校验 |
-| `.github/workflows/release.yml` | 推送版本 tag（`*.*.*`，兼容 `v` 前缀） | Windows x64 + ARM64 NSIS 安装包 + 便携版 zip（单 exe），上传到**草稿 Release** |
+| `.github/workflows/release.yml` | 推送版本 tag（`*.*.*`，兼容 `v` 前缀） | Windows x64 + ARM64 NSIS 安装包 + 便携版 zip（含 `tag-launcher.exe`、`tl.exe` 与 `win11-menu/`，请保留完整目录），上传到**草稿 Release** |
 | `.github/workflows/release.yml`（手动） | Actions 页 workflow_dispatch | 仅构建，安装包与便携 zip 作为 workflow artifact 供测试下载 |
 
 CI 与本地 `npm run test:all` 是同一套脚本（`scripts/run-tests.mjs`），本地绿 = CI 绿。
@@ -66,7 +66,7 @@ git push origin main --tags
 
 - 客户端命令 `update_check`（`src-tauri/src/commands/update_commands.rs`）请求
   `https://api.github.com/repos/KatouRyuuji/TagLauncher/releases/latest`：
-  - `/releases/latest` 语义上**不含**草稿与预发布——草稿阶段用户不会收到提示；
+  - `/releases/latest` 语义上**不含**草稿与 GitHub Pre-release；草稿或勾选了 Pre-release 的版本用户不会收到提示。当前 2.0.0-beta 已作为正式 Release 发布，会被该项检查看到；
   - 按编译期架构（x64/aarch64）匹配 `_x64-setup.exe` / `_arm64-setup.exe` 资产；
   - 未匹配到资产时回退到 Release 页面链接。
 - **仓库迁移时**须同步修改 `update_commands.rs` 里的 `GITHUB_REPO` 常量。

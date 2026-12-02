@@ -582,7 +582,7 @@ npm run tauri dev    # 启动 Tauri 开发窗口
 ```bash
 npm run pack           # 一键：构建 tl 命令行 + tauri build + 便携 zip（本机架构）
 npm run tauri build    # 仅编译 + 打包 NSIS 安装包（本机架构）
-npm run pack:portable  # 仅便携版 zip（单 exe；--target aarch64-pc-windows-msvc 打 ARM64）
+npm run pack:portable  # 仅便携版 zip（含 GUI、tl 与 win11-menu，请保留完整目录；--target aarch64-pc-windows-msvc 打 ARM64）
 ```
 
 产物位置：

@@ -1,6 +1,6 @@
 # Release 流水线
 # - 推送版本 tag（如 1.3.0 / v1.3.0）：构建 Windows x64 + ARM64 双架构安装包
-#   与便携版 zip（单 exe、解压即用），并生成草稿 Release（产物上传到同一
+#   与便携版 zip（含 GUI、tl CLI 与 Win11 菜单组件，解压后请保留完整目录），并生成草稿 Release（产物上传到同一
 #   Release，人工检查后发布）。
 # - 手动触发（Actions 页面 workflow_dispatch）：只构建，安装包与便携 zip 以
 #   workflow artifact 形式产出，供下载测试（不创建 Release）。
@@ -90,7 +90,7 @@ jobs:
           uploadWorkflowArtifacts: true
           args: ${{ matrix.args }}
 
-      # 便携版 zip（单 exe，解压即用）：两种触发方式都在构建完成后打包
+      # 便携版 zip（完整目录，解压即用）：两种触发方式都在构建完成后打包
       - name: Pack portable zip
         run: node scripts/build-portable.mjs ${{ matrix.portableArgs }}
 
