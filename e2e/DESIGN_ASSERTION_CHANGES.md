@@ -23,6 +23,12 @@
 - **原因**：与前端 `--transition-normal`（240ms）统一。
 - **代码**：`ANIM_STEP` 14ms → 40ms（仍 6 步）。E2E 等待上限 3s，不改阈值。
 
+## 2a. 抽屉滑出保持 240ms，取消 6×40ms 台阶
+
+- **原因**：把同一套 6 步动画从 84ms 拉到 240ms 后，带系统瞬态背景的窗口每 40ms 跳一档，滑出时肉眼卡顿；动画期间也不更新 WebView 控制器边界。
+- **代码**：删除 `ANIM_STEPS` / `ANIM_STEP`，改为 `ANIM_DURATION` 240ms、`ANIM_FRAME` 16ms 的时间插值（`anim_at`）；每帧 fire-and-forget `post_webview_bounds`，结束仍 `sync_webview_bounds` 等待至多 200ms。
+- **未改**：总时长仍 240ms；镜面/毛玻璃不在动画中暂停或移除；5k 快速搜索 p95 35ms、E-PERF-PIN、合成器空闲上限均不放宽。E2E 等待上限 3s，不改阈值。
+
 ## 3. 视觉基线
 
 - 视觉基线不入库（`e2e/visual/baselines/` 见 `.gitignore`）。CI 首次运行会 `baseline-created`。
