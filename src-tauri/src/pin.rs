@@ -34,9 +34,10 @@ const DRAWER_MAX_HEIGHT: f64 = 640.0;
 /// 浮动窗默认逻辑尺寸
 const FLOAT_DEFAULT: (f64, f64) = (340.0, 480.0);
 const FLOAT_MIN: (f64, f64) = (240.0, 200.0);
-/// 滑出 / 收回动画：6 步 × 40ms ≈ 240ms，与前端 --transition-normal 对齐
-const ANIM_STEPS: u32 = 6;
-const ANIM_STEP: Duration = Duration::from_millis(40);
+/// 滑出 / 收回动画总时长仍为 240ms（DESIGN §2 的时长；默认 CSS `--transition-normal` 后来改成了 160ms，窗口动画不跟令牌再缩一次）。
+/// 按时间插值、约 16ms 一帧改宽度，避免只有 6 个 40ms 台阶时玻璃窗一看就一顿一顿。
+const ANIM_DURATION: Duration = Duration::from_millis(240);
+const ANIM_FRAME: Duration = Duration::from_millis(16);
 /// 拖动结束判定：最后一次 Moved 之后静默这么久
 const DRAG_SETTLE: Duration = Duration::from_millis(350);
 /// 光标离开展开的抽屉多久收回（与前端 PIN_LEAVE_COLLAPSE_MS 一致）
@@ -278,11 +279,16 @@ pub fn peek_rect(work: Rect, edge: PinEdge, offset: f64, scale: f64) -> Rect {
     (full.0, full.1, hw, hh)
 }
 
-/// 动画第 `step`（1..=steps）步的宽度（ease-out）
-pub fn anim_width(from: u32, to: u32, step: u32, steps: u32) -> u32 {
-    let t = (step as f64 / steps.max(1) as f64).clamp(0.0, 1.0);
+/// 动画进度 `t`（0..=1）对应的宽度（ease-out）
+pub fn anim_at(from: u32, to: u32, t: f64) -> u32 {
+    let t = t.clamp(0.0, 1.0);
     let eased = 1.0 - (1.0 - t) * (1.0 - t);
     (from as f64 + (to as f64 - from as f64) * eased).round() as u32
+}
+
+/// 动画第 `step`（1..=steps）步的宽度（ease-out）
+pub fn anim_width(from: u32, to: u32, step: u32, steps: u32) -> u32 {
+    anim_at(from, to, step as f64 / steps.max(1) as f64)
 }
 
 /// 拖动松手后吸附：窗口中心落在哪块显示器（都不在则最近的一块）、靠左还是靠右、上下比例。
@@ -921,7 +927,7 @@ pub fn collapse(app: &AppHandle, from_leave: bool) -> Result<bool, String> {
     Ok(true)
 }
 
-/// 贴边锚定地把宽度从 `from` 变到 `to`（几步，阻塞调用线程约 ANIM_STEPS × ANIM_STEP）
+/// 贴边锚定地把宽度从 `from` 变到 `to`。按时间插值，阻塞调用线程约 [`ANIM_DURATION`]。
 fn animate(app: &AppHandle, window: &WebviewWindow, from: u32, to: u32) {
     let gen = ANIM_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let Some(m) = drawer_monitor(app) else {
@@ -933,35 +939,64 @@ fn animate(app: &AppHandle, window: &WebviewWindow, from: u32, to: u32) {
         let r = rt();
         (r.settings.edge, r.place.drawer_offset)
     };
-    for step in 1..=ANIM_STEPS {
+    let started = Instant::now();
+    loop {
         if ANIM_GEN.load(Ordering::SeqCst) != gen {
             return;
         }
-        let w = anim_width(from, to, step, ANIM_STEPS);
+        let t = (started.elapsed().as_secs_f64() / ANIM_DURATION.as_secs_f64()).min(1.0);
+        let w = anim_at(from, to, t);
         set_bounds(window, drawer_rect(work, edge, offset, w, ph));
-        if step < ANIM_STEPS {
-            std::thread::sleep(ANIM_STEP);
+        // 不等待：每帧只投递边界，避免把 200ms 同步核对叠进帧间隔。
+        post_webview_bounds(window);
+        if t >= 1.0 {
+            break;
+        }
+        // 按截止时刻休眠，避免把本帧 SetWindowPos / 投递边界的耗时叠进 16ms 间隔、把总时长拉过 240ms。
+        let elapsed = started.elapsed();
+        let frame_ms = ANIM_FRAME.as_millis().max(1);
+        let next = ANIM_FRAME.saturating_mul(((elapsed.as_millis() / frame_ms) + 1) as u32);
+        if let Some(rem) = started
+            .checked_add(next)
+            .and_then(|at| at.checked_duration_since(Instant::now()))
+        {
+            std::thread::sleep(rem);
         }
     }
+}
+
+/// 把当前客户区尺寸投递给 WebView 控制器（不等待）。动画每帧调用，避免页面停在上一档宽度。
+fn post_webview_bounds(window: &WebviewWindow) {
+    let _ = apply_webview_bounds(window);
 }
 
 /// 动画是从工作线程连续 SetWindowPos 的：WebView2 控制器边界偶尔停在倒数第二步（窗口 320、页面 304，
 /// 右侧一条不渲染）。动画结束后按客户区核对一次控制器边界，不一致就补设。
 fn sync_webview_bounds(window: &WebviewWindow) {
+    let Some(rx) = apply_webview_bounds(window) else {
+        return;
+    };
+    if rx.recv_timeout(Duration::from_millis(200)).is_err() {
+        log::info!("[pin] 同步 WebView 边界超时");
+    }
+}
+
+/// 向 WebView 线程投递 SetBounds。返回接收端时调用方可选择等待完成。
+fn apply_webview_bounds(window: &WebviewWindow) -> Option<std::sync::mpsc::Receiver<()>> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
         let Ok(h) = window.hwnd() else {
-            return;
+            return None;
         };
         let mut rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
         // SAFETY：只读查询本进程窗口
         if unsafe { GetClientRect(h.0 as _, &mut rc) } == 0 {
-            return;
+            return None;
         }
         let (w, hgt) = (rc.right - rc.left, rc.bottom - rc.top);
-        // with_webview 把工作投递到 WebView 线程：展开在工作线程上跑，必须等到
-        // SetBounds 真正完成再返回，否则窗口已是 320、页面仍停在动画中间值，
+        // with_webview 把工作投递到 WebView 线程。结束时的同步路径必须等到 SetBounds
+        // 真正完成再返回，否则窗口已是终宽、页面仍停在动画中间值，
         // 顶栏中点（D-PIN-03 的 t+16）会点到空白客户区、拖动无法开始。
         let (tx, rx) = std::sync::mpsc::channel();
         let posted = window.with_webview(move |webview| {
@@ -981,12 +1016,13 @@ fn sync_webview_bounds(window: &WebviewWindow) {
             }
             let _ = tx.send(());
         });
-        if posted.is_ok() && rx.recv_timeout(Duration::from_millis(200)).is_err() {
-            log::info!("[pin] 同步 WebView 边界超时（客户区 {w}x{hgt}）");
-        }
+        posted.ok().map(|_| rx)
     }
     #[cfg(not(windows))]
-    let _ = window;
+    {
+        let _ = window;
+        None
+    }
 }
 
 fn left_button_down() -> bool {
@@ -1926,6 +1962,22 @@ mod tests {
         let w2 = anim_width(4, 320, 2, 6);
         assert!(w1 > 4 && w2 > w1 && w2 < 320);
         assert!(w1 - 4 > w2 - w1, "ease-out：先快后慢");
+    }
+
+    #[test]
+    fn anim_at_is_monotonic_and_hits_the_end() {
+        assert_eq!(anim_at(80, 320, 0.0), 80);
+        assert_eq!(anim_at(80, 320, 1.0), 320);
+        assert_eq!(anim_at(320, 80, 1.0), 80);
+        let mut prev = 80;
+        for i in 1..=16 {
+            let w = anim_at(80, 320, i as f64 / 16.0);
+            assert!(w >= prev, "t 增加时宽度不应回退：{prev} -> {w}");
+            prev = w;
+        }
+        let early = anim_at(80, 320, 0.25);
+        let mid = anim_at(80, 320, 0.5);
+        assert!(early - 80 > mid - early, "ease-out：先快后慢");
     }
 
     #[test]
