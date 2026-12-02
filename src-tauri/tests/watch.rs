@@ -499,14 +499,15 @@ fn linking_cabinet_hides_existing_items_under_the_folder() {
     let t = common::temp_db();
     let root = common::make_dir(&t.dir, "shelf");
     let existing = common::write_file(&t.dir, "shelf/old.txt", b"o");
+    let sub = common::make_dir(&t.dir, "shelf/sub");
     let nested = common::write_file(&t.dir, "shelf/sub/deep.txt", b"d");
     let outside = common::write_file(&t.dir, "loose.txt", b"l");
     let root_item = {
         let conn = t.db.get_conn();
         item_service::add_item(&conn, &root).unwrap()
     };
-    let added = item_service::add_items(&t.db, vec![existing, nested, outside]);
-    assert_eq!(added.created_count, 3);
+    let added = item_service::add_items(&t.db, vec![existing, sub, nested, outside]);
+    assert_eq!(added.created_count, 4);
     assert!(added.items.iter().all(|item| !item.hide_from_all));
 
     let cab = {
@@ -516,6 +517,7 @@ fn linking_cabinet_hides_existing_items_under_the_folder() {
         cab
     };
     assert!(hide_flag(&t.db, "old.txt"));
+    assert!(hide_flag(&t.db, "sub"), "中间目录也应被回填隐藏");
     assert!(hide_flag(&t.db, "deep.txt"));
     assert!(
         !hide_flag(&t.db, &root_item.name),
@@ -526,5 +528,11 @@ fn linking_cabinet_hides_existing_items_under_the_folder() {
     let scan = watch_service::scan_root(&t.db, RootKey::Cabinet(cab.id)).unwrap();
     assert_eq!(scan.created_count, 0, "已在库的对象不得被补扫成新行");
     assert!(hide_flag(&t.db, "old.txt"));
+    assert!(hide_flag(&t.db, "sub"));
+    assert!(hide_flag(&t.db, "deep.txt"));
+    assert!(
+        !hide_flag(&t.db, &root_item.name),
+        "关联根若已在库中保持可见"
+    );
     assert!(!hide_flag(&t.db, "loose.txt"));
 }
