@@ -1,4 +1,4 @@
-// 便携版打包：把 release 单 exe 打成 zip（解压即用；数据落在用户数据目录
+// 便携版打包：把 release 目录（GUI exe、tl.exe、win11-menu）打成 zip（解压即用；数据落在用户数据目录
 // %LOCALAPPDATA%\TagLauncher\Save\，与解压位置无关）。
 // zip 内固定顶层目录 TagLauncher/（不带版本号）：解压覆盖到同一位置时 exe 被
 // 替换而 exe 同级的 Plugins_Theme/、Plugins_Mods/、synonyms.json、datapath.json
