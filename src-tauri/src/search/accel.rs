@@ -16,7 +16,7 @@ pub struct Accel {
 impl Accel {
     pub fn build(entries: &[Entry]) -> Self {
         let mut keys: Vec<(Box<str>, u32)> = Vec::with_capacity(entries.len() * 6);
-        let mut notes = Vec::new();
+        let mut notes: Vec<(Box<str>, u32)> = Vec::new();
         let mut compact_masks = vec![0u32; entries.len()];
         for (i, e) in entries.iter().enumerate() {
             let idx = i as u32;
@@ -34,9 +34,13 @@ impl Accel {
                 notes.push((note.into(), idx));
             }
         }
-        keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        keys.sort_unstable_by(|a: &(Box<str>, u32), b: &(Box<str>, u32)| {
+            a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+        });
         keys.dedup();
-        notes.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        notes.sort_unstable_by(|a: &(Box<str>, u32), b: &(Box<str>, u32)| {
+            a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+        });
         Self {
             keys,
             notes,
