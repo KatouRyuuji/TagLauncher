@@ -1,4 +1,5 @@
 pub mod connection;
+pub mod hide_from_all;
 pub mod migrations;
 pub mod schema;
 

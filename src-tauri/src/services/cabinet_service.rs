@@ -615,6 +615,9 @@ pub fn set_cabinet_folder(
                     e.to_string()
                 }
             })?;
+            // 新关联：该根之下已有散文件也藏出默认「全部」，与 v025 同一口径；根对象本身不改。
+            crate::db::hide_from_all::backfill_under_folder(&tx, &normalized)
+                .map_err(|e| e.to_string())?;
         }
         None => {
             let Some(current) = current else {

@@ -11,6 +11,7 @@ import { Fragment, useMemo } from "react";
 import { ChevronRight, Eraser, FolderTree, History, Layers, Rows3, Square } from "lucide-react";
 import { browseCrumbs, parentDir } from "../lib/cabinetBrowse";
 import { IgnoredPathsButton } from "./IgnoredPathsButton";
+import { showsNestedContentsToggle } from "../lib/nestedVisibility";
 import { resolveWorkspaceScope } from "../lib/workspaceScope";
 import { hasChildCabinets } from "../lib/cabinetTree";
 import { useAppStore } from "../stores/appStore";
@@ -40,6 +41,7 @@ export function WorkspaceScopeHeader({ visibleCount, pending = false, browseDir 
   const typeFilter = useAppStore((state) => state.typeFilter);
   // 直订阅 searchQuery：经 useSearch 会连坐 searchInputValue，每击键白跑一次 resolve
   const searchQuery = useAppStore((state) => state.searchQuery);
+  const searchInputValue = useAppStore((state) => state.searchInputValue);
   const linkedCabinet = cabinets.find((cabinet) => cabinet.id === selectedCabinetId && cabinet.folder_path) ?? null;
   const showNestedContents = useAppStore((state) => state.showNestedContents);
   const setShowNestedContents = useAppStore((state) => state.setShowNestedContents);
@@ -50,6 +52,15 @@ export function WorkspaceScopeHeader({ visibleCount, pending = false, browseDir 
   const parentCabinet = selectedCabinetId !== null && !showFavorites && !showRecent && hasChildCabinets(cabinets, selectedCabinetId);
   const inAll =
     !showFavorites && !showRecent && selectedCabinetId === null;
+  const showNestedToggle = showsNestedContentsToggle({
+    hasSearchQuery: searchQuery.trim().length > 0 || searchInputValue.trim().length > 0,
+    selectedTagIds,
+    excludedTagIds,
+    selectedCabinetId,
+    showFavorites,
+    showRecent,
+    libraryBrowseRoot,
+  });
 
   const scope = useMemo(
     () =>
@@ -114,7 +125,7 @@ export function WorkspaceScopeHeader({ visibleCount, pending = false, browseDir 
             {cabinetOnlySelf ? "仅本柜" : "含子柜"}
           </button>
         )}
-        {inAll && !libraryBrowseRoot && (
+        {showNestedToggle && (
           <button
             type="button"
             aria-pressed={showNestedContents}
