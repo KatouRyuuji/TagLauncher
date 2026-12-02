@@ -33,6 +33,31 @@ export function shouldRevealNested(input: {
   );
 }
 
+/**
+ * 「显示目录内文件」只出现在真正会过滤 hide_from_all 的默认「全部」总览。
+ * 搜索、标签筛选、柜、收藏、最近使用、库内浏览都会揭示隐藏项，开关点了也不会改变列表。
+ * 与开关当前开/关无关：打开时按钮仍要留下，以便再藏回去。
+ */
+export function showsNestedContentsToggle(input: {
+  hasSearchQuery: boolean;
+  selectedTagIds: readonly number[];
+  excludedTagIds: readonly number[];
+  selectedCabinetId: number | null;
+  showFavorites: boolean;
+  showRecent: boolean;
+  libraryBrowseRoot: string | null;
+}): boolean {
+  return (
+    !input.hasSearchQuery &&
+    input.selectedTagIds.length === 0 &&
+    input.excludedTagIds.length === 0 &&
+    input.selectedCabinetId === null &&
+    !input.showFavorites &&
+    !input.showRecent &&
+    input.libraryBrowseRoot === null
+  );
+}
+
 export function applyNestedVisibility<T extends { hide_from_all?: boolean }>(
   items: T[],
   reveal: boolean,

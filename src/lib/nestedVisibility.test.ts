@@ -7,6 +7,7 @@ import {
   libraryBrowseDirOf,
   nearestBrowseRoot,
   shouldRevealNested,
+  showsNestedContentsToggle,
 } from "./nestedVisibility";
 
 const hidden = { id: 2, name: "a.txt", path: "D:\\Lib\\Folder\\a.txt", type: "exe" as const, hide_from_all: true };
@@ -50,6 +51,22 @@ test("显示目录内文件 / 搜索 / 标签 / 柜 / 收藏 / 最近 / 库内�
 
 test("仅类型筛选不揭示：类型过滤发生在可见性之后由调用方处理，本层仍隐藏", () => {
   assert.equal(shouldRevealNested(allClosed), false);
+});
+
+test("「显示目录内文件」开关只在默认全部总览出现", () => {
+  assert.equal(showsNestedContentsToggle(allClosed), true);
+  const hidden = [
+    { ...allClosed, hasSearchQuery: true },
+    { ...allClosed, selectedTagIds: [1] },
+    { ...allClosed, excludedTagIds: [2] },
+    { ...allClosed, selectedCabinetId: 7 },
+    { ...allClosed, showFavorites: true },
+    { ...allClosed, showRecent: true },
+    { ...allClosed, libraryBrowseRoot: "D:\\Lib\\Folder" },
+  ];
+  for (const input of hidden) {
+    assert.equal(showsNestedContentsToggle(input), false, JSON.stringify(input));
+  }
 });
 
 test("关切换不丢对象：揭示后再藏回，集合只是过滤", () => {

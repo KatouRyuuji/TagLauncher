@@ -1,4 +1,5 @@
 use super::Migration;
+use crate::db::hide_from_all;
 use rusqlite::Connection;
 
 /// 回填监视根与关联柜之下已入库对象的 hide_from_all。
@@ -10,42 +11,17 @@ use rusqlite::Connection;
 /// 的项设为 1；根文件夹对象本身不改。已是 1 的行不改写。已关闭的监视根仍回填
 /// （文件是当初监视进来的）。未列入监视、也未关联到柜的文件夹下的手动项保持 0。
 ///
-/// 路径匹配与关联柜成员同一口径：`/` 与 `\` 等价，LIKE 对 ASCII 不区分大小写，
-/// 前缀带末尾 `\`，因此 `D:\foo` 不会误中 `D:\foobar`。
+/// 路径匹配见 `db::hide_from_all`（与关联柜成员同一口径）。运行时在打开监视或
+/// 关联文件夹时也会按同一函数回填该根之下的已有行。
 ///
 /// 副作用：若用户曾把某文件作为散文件加入库，后来又监视了它的父目录或把该目录
 /// 关联到文件柜，回填也会把它藏出总览。对象仍在库中，打开「显示目录内文件」、
-/// 搜索、打标或柜视图仍可见。无法按「是否由监视写入」精确区分，这是有意的权衡。
-/// 版本号为 25：v024 document type 已按 PR66/67 原文纳入本分支注册表，形成 1..=25。
+/// 搜索、打标或柜视图仍可见。这是有意的产品约定：新开监视/新关联时，该树默认
+/// 不铺满「全部」。版本号为 25：v024 document type 已按 PR66/67 原文纳入本分支注册表，形成 1..=25。
 /// 合入顺序仍是 66→67→68；变基到含同一 v024 文件的树时应干净合并，不再出现 23→25 空号。
 pub struct V025HideFromAllWatch;
 
-/// 「路径位于根之下」且不含根自身；参数为 like_pattern 的结果。
-const UNDER_FOLDER: &str = "replace(path, '/', '\\') LIKE ?1 ESCAPE '^'";
-
-/// 与 cabinet_service 的路径前缀 / LIKE 口径保持一致（避免迁移依赖服务层形成模块环）。
-fn like_pattern(folder: &str) -> String {
-    let unified = folder.trim().replace('/', "\\");
-    let trimmed = unified.trim_end_matches('\\');
-    let prefix = if trimmed.len() == 2 && trimmed.ends_with(':') {
-        format!("{trimmed}\\")
-    } else if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("{trimmed}\\")
-    };
-    let mut pattern = String::new();
-    for ch in prefix.chars() {
-        if matches!(ch, '%' | '_' | '^') {
-            pattern.push('^');
-        }
-        pattern.push(ch);
-    }
-    pattern.push('%');
-    pattern
-}
-
-fn backfill(conn: &Connection) -> Result<usize, rusqlite::Error> {
+fn collect_roots(conn: &Connection) -> Result<Vec<String>, rusqlite::Error> {
     let mut roots = Vec::new();
     {
         let mut stmt = conn.prepare(
@@ -66,18 +42,11 @@ fn backfill(conn: &Connection) -> Result<usize, rusqlite::Error> {
             roots.push(row?);
         }
     }
+    Ok(roots)
+}
 
-    let mut updated = 0usize;
-    for root in roots {
-        let n = conn.execute(
-            &format!(
-                "UPDATE items SET hide_from_all = 1 WHERE hide_from_all = 0 AND {UNDER_FOLDER}"
-            ),
-            [like_pattern(&root)],
-        )?;
-        updated += n;
-    }
-    Ok(updated)
+fn backfill(conn: &Connection) -> Result<usize, rusqlite::Error> {
+    hide_from_all::backfill_under_folders(conn, collect_roots(conn)?)
 }
 
 impl Migration for V025HideFromAllWatch {
@@ -166,7 +135,11 @@ mod tests {
         assert_eq!(hidden(&conn, "a.txt"), 1, "正斜杠路径也应回填");
         assert_eq!(hidden(&conn, "loose.exe"), 0, "根外散文件不回填");
         assert_eq!(hidden(&conn, "Other"), 0);
-        assert_eq!(hidden(&conn, "manual.txt"), 0, "未监视文件夹下的手动项不回填");
+        assert_eq!(
+            hidden(&conn, "manual.txt"),
+            0,
+            "未监视文件夹下的手动项不回填"
+        );
     }
 
     #[test]
@@ -186,7 +159,11 @@ mod tests {
 
         assert_eq!(backfill(&conn).unwrap(), 1);
         assert_eq!(hidden(&conn, "foo"), 0);
-        assert_eq!(hidden(&conn, "child.txt"), 1, "关闭的监视根仍回填；大小写与分隔符等价");
+        assert_eq!(
+            hidden(&conn, "child.txt"),
+            1,
+            "关闭的监视根仍回填；大小写与分隔符等价"
+        );
         assert_eq!(hidden(&conn, "foobar"), 0, "D:\\foo 不得匹配 D:\\foobar");
         assert_eq!(hidden(&conn, "sibling.txt"), 0);
     }

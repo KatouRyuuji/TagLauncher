@@ -102,6 +102,7 @@ describe("WorkspaceScopeHeader · 目录内文件", () => {
       showFavorites: false,
       showRecent: false,
       searchQuery: "",
+      searchInputValue: "",
       showNestedContents: false,
       libraryBrowseRoot: null,
       libraryBrowseDir: null,
@@ -114,6 +115,32 @@ describe("WorkspaceScopeHeader · 目录内文件", () => {
     expect(useAppStore.getState().showNestedContents).toBe(true);
     await userEvent.click(screen.getByRole("button", { name: "隐藏目录内文件" }));
     expect(useAppStore.getState().showNestedContents).toBe(false);
+  });
+
+  it("搜索或标签筛选时不显示该开关", () => {
+    const { rerender } = render(<WorkspaceScopeHeader visibleCount={2} />);
+    expect(screen.getByRole("button", { name: "显示目录内文件" })).toBeInTheDocument();
+
+    useAppStore.setState({ searchQuery: "笔记" });
+    rerender(<WorkspaceScopeHeader visibleCount={2} />);
+    expect(screen.queryByRole("button", { name: "显示目录内文件" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "隐藏目录内文件" })).toBeNull();
+
+    useAppStore.setState({ searchQuery: "", selectedTagIds: [1] });
+    rerender(<WorkspaceScopeHeader visibleCount={1} />);
+    expect(screen.queryByRole("button", { name: "显示目录内文件" })).toBeNull();
+
+    useAppStore.setState({ selectedTagIds: [], excludedTagIds: [2] });
+    rerender(<WorkspaceScopeHeader visibleCount={1} />);
+    expect(screen.queryByRole("button", { name: "显示目录内文件" })).toBeNull();
+
+    useAppStore.setState({ excludedTagIds: [], searchInputValue: "尚未提交" });
+    rerender(<WorkspaceScopeHeader visibleCount={2} />);
+    expect(screen.queryByRole("button", { name: "显示目录内文件" })).toBeNull();
+
+    useAppStore.setState({ searchInputValue: "", showNestedContents: true });
+    rerender(<WorkspaceScopeHeader visibleCount={2} />);
+    expect(screen.getByRole("button", { name: "隐藏目录内文件" })).toBeInTheDocument();
   });
 
   it("库内浏览显示面包屑，点击全部项目退出目录", async () => {

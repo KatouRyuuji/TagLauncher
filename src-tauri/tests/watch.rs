@@ -438,26 +438,34 @@ fn cabinet_watch_hides_imported_files_and_subfolders() {
     assert!(!hide_flag(&t.db, "shelf"), "关联根保持可见");
 }
 
-/// 重复导入不得覆盖用户已有的可见性：先散加入库的文件保持可见，新监视到的文件仍藏出 All。
+/// 打开监视时：根之下已有散文件按 v025 口径藏出「全部」；根与根外对象不改；之后新来的文件仍隐藏。
 #[test]
-fn watch_import_does_not_override_existing_visibility() {
+fn opening_watch_hides_existing_items_under_the_root() {
     let t = common::temp_db();
     let root = common::make_dir(&t.dir, "keep");
     let visible = common::write_file(&t.dir, "keep/visible.txt", b"v");
+    let outside = common::write_file(&t.dir, "outside.txt", b"o");
     let folder = {
         let conn = t.db.get_conn();
         let folder = item_service::add_item(&conn, &root).unwrap();
         drop(conn);
-        let added = item_service::add_items(&t.db, vec![visible.clone()]);
-        assert_eq!(added.created_count, 1);
-        assert!(!added.items[0].hide_from_all);
+        let added = item_service::add_items(&t.db, vec![visible.clone(), outside.clone()]);
+        assert_eq!(added.created_count, 2);
+        assert!(added.items.iter().all(|item| !item.hide_from_all));
         let conn = t.db.get_conn();
         watch_service::set_item_watch(&conn, folder.id, true).unwrap();
         folder
     };
+    assert!(
+        hide_flag(&t.db, "visible.txt"),
+        "新开监视应回填根下已有散文件"
+    );
+    assert!(!hide_flag(&t.db, &folder.name), "监视根本身保持可见");
+    assert!(!hide_flag(&t.db, "outside.txt"), "根外散文件不得误伤");
+
     let scan = watch_service::scan_root(&t.db, RootKey::Item(folder.id)).unwrap();
     assert_eq!(scan.created_count, 0, "已在库的散文件不得被补扫成新行");
-    assert!(!hide_flag(&t.db, "visible.txt"));
+    assert!(hide_flag(&t.db, "visible.txt"));
 
     let ev = watch_service::import_event_paths(
         &t.db,
@@ -466,7 +474,10 @@ fn watch_import_does_not_override_existing_visibility() {
     )
     .unwrap();
     assert_eq!(ev.created_count, 0);
-    assert!(!hide_flag(&t.db, "visible.txt"), "事件入库也不得覆盖已有可见性");
+    assert!(
+        hide_flag(&t.db, "visible.txt"),
+        "事件重复入库不得揭开已回填的隐藏"
+    );
 
     let fresh = common::write_file(&t.dir, "keep/fresh.txt", b"f");
     let added = watch_service::import_event_paths(
@@ -477,5 +488,51 @@ fn watch_import_does_not_override_existing_visibility() {
     .unwrap();
     assert_eq!(added.created_count, 1);
     assert!(hide_flag(&t.db, "fresh.txt"));
-    assert!(!hide_flag(&t.db, "visible.txt"));
+    assert!(hide_flag(&t.db, "visible.txt"));
+    assert!(!hide_flag(&t.db, "outside.txt"));
+}
+
+/// 关联文件夹到文件柜时：该路径之下已有散文件藏出「全部」；根对象与根外对象不改。
+#[test]
+fn linking_cabinet_hides_existing_items_under_the_folder() {
+    use tag_launcher_lib::services::cabinet_service;
+    let t = common::temp_db();
+    let root = common::make_dir(&t.dir, "shelf");
+    let existing = common::write_file(&t.dir, "shelf/old.txt", b"o");
+    let sub = common::make_dir(&t.dir, "shelf/sub");
+    let nested = common::write_file(&t.dir, "shelf/sub/deep.txt", b"d");
+    let outside = common::write_file(&t.dir, "loose.txt", b"l");
+    let root_item = {
+        let conn = t.db.get_conn();
+        item_service::add_item(&conn, &root).unwrap()
+    };
+    let added = item_service::add_items(&t.db, vec![existing, sub, nested, outside]);
+    assert_eq!(added.created_count, 4);
+    assert!(added.items.iter().all(|item| !item.hide_from_all));
+
+    let cab = {
+        let conn = t.db.get_conn();
+        let cab = cabinet_service::add_cabinet(&conn, "Shelf", "#fff").unwrap();
+        cabinet_service::set_cabinet_folder(&conn, cab.id, Some(&root)).unwrap();
+        cab
+    };
+    assert!(hide_flag(&t.db, "old.txt"));
+    assert!(hide_flag(&t.db, "sub"), "中间目录也应被回填隐藏");
+    assert!(hide_flag(&t.db, "deep.txt"));
+    assert!(
+        !hide_flag(&t.db, &root_item.name),
+        "关联根若已在库中保持可见"
+    );
+    assert!(!hide_flag(&t.db, "loose.txt"), "根外散文件不得误伤");
+
+    let scan = watch_service::scan_root(&t.db, RootKey::Cabinet(cab.id)).unwrap();
+    assert_eq!(scan.created_count, 0, "已在库的对象不得被补扫成新行");
+    assert!(hide_flag(&t.db, "old.txt"));
+    assert!(hide_flag(&t.db, "sub"));
+    assert!(hide_flag(&t.db, "deep.txt"));
+    assert!(
+        !hide_flag(&t.db, &root_item.name),
+        "关联根若已在库中保持可见"
+    );
+    assert!(!hide_flag(&t.db, "loose.txt"));
 }

@@ -32,11 +32,11 @@ pub fn set_master_enabled(conn: &Connection, enabled: bool) -> Result<(), String
 
 pub fn set_item_watch(conn: &Connection, item_id: i64, enabled: bool) -> Result<(), String> {
     if enabled {
-        let (item_type, missing): (String, i64) = conn
+        let (item_type, missing, path): (String, i64, String) = conn
             .query_row(
-                "SELECT type, is_missing FROM items WHERE id = ?1",
+                "SELECT type, is_missing, path FROM items WHERE id = ?1",
                 [item_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(|_| "对象不存在".to_string())?;
         if item_type != "folder" {
@@ -51,6 +51,8 @@ pub fn set_item_watch(conn: &Connection, item_id: i64, enabled: bool) -> Result<
             [item_id],
         )
         .map_err(|e| e.to_string())?;
+        // 新开监视：该根之下已有散文件也藏出默认「全部」，与 v025 同一口径；根对象本身不改。
+        crate::db::hide_from_all::backfill_under_folder(conn, &path).map_err(|e| e.to_string())?;
     } else {
         conn.execute("UPDATE watch_roots SET enabled = 0 WHERE item_id = ?1", [item_id])
             .map_err(|e| e.to_string())?;
