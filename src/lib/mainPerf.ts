@@ -28,6 +28,15 @@ export function markFirstItems(count: number) {
   requestAnimationFrame(() => {
     p.firstItemsMs = performance.now();
     p.firstItemsCount = count;
+    // 等首屏采样帧结束再预建加速表：不把 Accel::build 和启动阶段的多次索引重建叠在一起。
+    // search_warm 在后端等待加速表就绪，但不阻塞本帧；失败（测试/无后端）忽略。
+    setTimeout(() => {
+      const w = window as unknown as { __TAURI_INTERNALS__?: unknown };
+      if (!w.__TAURI_INTERNALS__) return;
+      void import("./db")
+        .then((mod) => mod.searchWarm())
+        .catch(() => {});
+    }, 0);
   });
 }
 

@@ -246,7 +246,7 @@ export function useItems() {
     (): [number, number[]][] => tagList.map((tag) => [tag.id, [...(descendantsMap.get(tag.id) ?? new Set([tag.id]))]]),
     [tagList, descendantsMap],
   );
-  // 首屏后预建搜索索引已由 view_query 完成（同一索引）；计数与失效提示
+  // 搜索加速表由首屏采样完成后的 search_warm 预建（见 mainPerf），这里只拉计数与失效提示
   useEffect(() => {
     let cancelled = false;
     void db.libraryStats(tagGroups)

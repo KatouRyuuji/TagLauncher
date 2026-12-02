@@ -7,9 +7,10 @@
 //! - 重建是「重读行 + 复用派生字段」：名称/别名/标签名的拼音等字段按原文缓存，
 //!   只有新出现或改过的文本才重新分词，所以改一个对象只为那一个对象付拼音代价；
 //! - 同义词首次建索引时读取一次（与旧前端一样随应用启动生效）；
-//! - 候选加速表（[`crate::search::accel::Accel`]）在索引主体建好后于后台线程构建。主窗浏览、
-//!   取页、计数只依赖 `views`/`records`，不在首屏路径上等待加速表；加速未就绪时搜索退回
-//!   线性扫描（结果等价）。`search_warm` 会等到加速表建完，以免第一次按键承担构建耗时。
+//! - 候选加速表（[`crate::search::accel::Accel`]）不在主窗浏览 / 取页 / 计数 / 后台刷新路径上构建，
+//!   以免与启动阶段的多次重建和首屏渲染抢 CPU。搜索命令会在需要时后台构建；`search_warm`
+//!   （首屏采样完成后再调用）会等到加速表建完，以免第一次按键承担构建耗时。加速未就绪时
+//!   搜索退回线性扫描（结果等价）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
@@ -472,6 +473,17 @@ pub struct LibraryStats {
     pub tag_counts: Vec<(i64, usize)>,
 }
 
+fn demote_accel_thread() {
+    // 加速表构建很吃 CPU；降到低于普通优先级，避免和首屏渲染、滚动、重建抢核。
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 impl SearchIndex {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
@@ -493,6 +505,7 @@ impl SearchIndex {
         let spawned = std::thread::Builder::new()
             .name("tl-search-accel".into())
             .spawn(move || {
+                demote_accel_thread();
                 let accel = Accel::build(&entries);
                 let mut g = inner.lock().unwrap_or_else(|p| p.into_inner());
                 if g.accel_building_for == Some(version) {
@@ -539,19 +552,13 @@ impl SearchIndex {
 
     /// 已建过索引时按需重建（data_sync 检测到写入后调用）；从没建过则什么都不做。
     pub fn refresh_if_built(&self, conn: &Connection) -> Result<(), String> {
-        let job = {
-            let mut inner = self.lock();
-            if inner.version.is_none() {
-                return Ok(());
-            }
-            let v = data_version(conn)?;
-            if inner.version != Some(v) {
-                inner.rebuild(conn, v)?;
-            }
-            Self::take_accel_job(&mut inner)
-        };
-        if let Some((entries, version)) = job {
-            self.spawn_accel(entries, version);
+        let mut inner = self.lock();
+        if inner.version.is_none() {
+            return Ok(());
+        }
+        let v = data_version(conn)?;
+        if inner.version != Some(v) {
+            inner.rebuild(conn, v)?;
         }
         Ok(())
     }
@@ -582,43 +589,35 @@ impl SearchIndex {
         req: &ViewRequest,
         load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
     ) -> Result<ViewResponse, String> {
-        let (resp, job) = {
-            let mut inner = self.lock();
-            inner.ensure_fresh(conn, load_synonyms)?;
-            if req.refreeze || inner.frozen.is_none() {
-                let snapshot = inner
-                    .views
-                    .iter()
-                    .map(|v| (v.id, v.last_used_at.clone()))
-                    .collect();
-                inner.frozen = Some(snapshot);
-            }
-            let mut params = req.params.clone();
-            params.has_search = !js_trim(&req.query).is_empty();
-            let out = view::run_view(&inner.views, &params, inner.frozen.as_ref());
-            let browse_dir = out.browse_dir;
-            let ids = match out.plan {
-                ViewPlan::Browse(ids) => ids,
-                ViewPlan::Search(scope) => inner.search_locked(&SearchParams {
-                    query: req.query.clone(),
-                    mode: req.mode.clone(),
-                    scope,
-                    type_filter: params.type_filter.clone(),
-                    hide_missing: params.hide_missing,
-                }),
-            };
-            let resp = ViewResponse {
-                ids,
-                browse_dir,
-                library_total: inner.views.len(),
-            };
-            let job = Self::take_accel_job(&mut inner);
-            (resp, job)
-        };
-        if let Some((entries, version)) = job {
-            self.spawn_accel(entries, version);
+        let mut inner = self.lock();
+        inner.ensure_fresh(conn, load_synonyms)?;
+        if req.refreeze || inner.frozen.is_none() {
+            let snapshot = inner
+                .views
+                .iter()
+                .map(|v| (v.id, v.last_used_at.clone()))
+                .collect();
+            inner.frozen = Some(snapshot);
         }
-        Ok(resp)
+        let mut params = req.params.clone();
+        params.has_search = !js_trim(&req.query).is_empty();
+        let out = view::run_view(&inner.views, &params, inner.frozen.as_ref());
+        let browse_dir = out.browse_dir;
+        let ids = match out.plan {
+            ViewPlan::Browse(ids) => ids,
+            ViewPlan::Search(scope) => inner.search_locked(&SearchParams {
+                query: req.query.clone(),
+                mode: req.mode.clone(),
+                scope,
+                type_filter: params.type_filter.clone(),
+                hide_missing: params.hide_missing,
+            }),
+        };
+        Ok(ViewResponse {
+            ids,
+            browse_dir,
+            library_total: inner.views.len(),
+        })
     }
 
     /// 主窗 typeahead：在当前视图（同一组视图参数，不重拍冻结键）里找名称匹配项。
@@ -658,48 +657,40 @@ impl SearchIndex {
         tag_groups: &[(i64, Vec<i64>)],
         load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
     ) -> Result<LibraryStats, String> {
-        let (stats, job) = {
-            let mut inner = self.lock();
-            inner.ensure_fresh(conn, load_synonyms)?;
-            let mut owners: HashMap<i64, Vec<i64>> = HashMap::new();
-            for (tag, members) in tag_groups {
-                for m in members {
-                    owners.entry(*m).or_default().push(*tag);
-                }
+        let mut inner = self.lock();
+        inner.ensure_fresh(conn, load_synonyms)?;
+        let mut owners: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (tag, members) in tag_groups {
+            for m in members {
+                owners.entry(*m).or_default().push(*tag);
             }
-            let mut tag_counts: HashMap<i64, usize> = HashMap::new();
-            let mut stats = LibraryStats::default();
-            let mut credited: Vec<i64> = Vec::new();
-            for v in &inner.views {
-                stats.total += 1;
-                stats.favorites += usize::from(v.is_favorite);
-                stats.recent +=
-                    usize::from(v.last_used_at.as_deref().is_some_and(|s| !s.is_empty()));
-                stats.untagged += usize::from(v.tag_ids.is_empty());
-                if v.is_missing {
-                    stats.missing_ids.push(v.id);
-                }
-                credited.clear();
-                for t in &v.tag_ids {
-                    match owners.get(t) {
-                        Some(os) => credited.extend(os),
-                        None => credited.push(*t),
-                    }
-                }
-                credited.sort_unstable();
-                credited.dedup();
-                for t in &credited {
-                    *tag_counts.entry(*t).or_default() += 1;
-                }
-            }
-            stats.tag_counts = tag_counts.into_iter().collect();
-            stats.tag_counts.sort_unstable();
-            let job = Self::take_accel_job(&mut inner);
-            (stats, job)
-        };
-        if let Some((entries, version)) = job {
-            self.spawn_accel(entries, version);
         }
+        let mut tag_counts: HashMap<i64, usize> = HashMap::new();
+        let mut stats = LibraryStats::default();
+        let mut credited: Vec<i64> = Vec::new();
+        for v in &inner.views {
+            stats.total += 1;
+            stats.favorites += usize::from(v.is_favorite);
+            stats.recent += usize::from(v.last_used_at.as_deref().is_some_and(|s| !s.is_empty()));
+            stats.untagged += usize::from(v.tag_ids.is_empty());
+            if v.is_missing {
+                stats.missing_ids.push(v.id);
+            }
+            credited.clear();
+            for t in &v.tag_ids {
+                match owners.get(t) {
+                    Some(os) => credited.extend(os),
+                    None => credited.push(*t),
+                }
+            }
+            credited.sort_unstable();
+            credited.dedup();
+            for t in &credited {
+                *tag_counts.entry(*t).or_default() += 1;
+            }
+        }
+        stats.tag_counts = tag_counts.into_iter().collect();
+        stats.tag_counts.sort_unstable();
         Ok(stats)
     }
 
@@ -711,19 +702,12 @@ impl SearchIndex {
         ids: &[i64],
         load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
     ) -> Result<Vec<ItemWithTags>, String> {
-        let (items, job) = {
-            let mut inner = self.lock();
-            inner.ensure_fresh(conn, load_synonyms)?;
-            let items = ids
-                .iter()
-                .filter_map(|id| inner.pos.get(id).map(|&i| inner.item_at(i)))
-                .collect();
-            (items, Self::take_accel_job(&mut inner))
-        };
-        if let Some((entries, version)) = job {
-            self.spawn_accel(entries, version);
-        }
-        Ok(items)
+        let mut inner = self.lock();
+        inner.ensure_fresh(conn, load_synonyms)?;
+        Ok(ids
+            .iter()
+            .filter_map(|id| inner.pos.get(id).map(|&i| inner.item_at(i)))
+            .collect())
     }
 
     /// 快速窗一次持锁完成：搜索 + 按命中顺序组装前 `limit` 条对象。
