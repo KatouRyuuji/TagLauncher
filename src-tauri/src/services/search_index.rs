@@ -1,4 +1,4 @@
-//! 内存搜索索引（主窗与快速搜索窗共用）。
+//! 内存搜索索引（主窗与快速搜索窗共用，支持无锁并发快照读与跨元数据更新保留加速表）。
 //!
 //! - 条目按 `get_items` 的默认排序（收藏 → 最近使用 → 名称）保存，与对象表一一对应；
 //! - 新鲜度：每次查询前比对只读连接的 `PRAGMA data_version`（任何连接提交后都会变：
@@ -6,11 +6,12 @@
 //!   后台先重建（[`SearchIndex::refresh_if_built`]），让下一次按键不承担重建耗时；
 //! - 重建是「重读行 + 复用派生字段」：名称/别名/标签名的拼音等字段按原文缓存，
 //!   只有新出现或改过的文本才重新分词，所以改一个对象只为那一个对象付拼音代价；
-//! - 同义词首次建索引时读取一次（与旧前端一样随应用启动生效）；
-//! - 候选加速表（[`crate::search::accel::Accel`]）不在主窗浏览 / 取页 / 计数 / 后台刷新路径上构建，
-//!   以免与启动阶段的多次重建和首屏渲染抢 CPU。搜索命令会在需要时后台构建；`search_warm`
-//!   （首屏采样完成后再调用）会等到加速表建完，以免第一次按键承担构建耗时。加速未就绪时
-//!   搜索退回线性扫描（结果等价）。
+//! - **加速表跨写复用**：当写入仅改变 `last_used_at` / `is_favorite` / `is_missing` / `hide_from_all`
+//!   （可搜索文本签名 `content_sig` 不变）时，直接保留已建好的 `Arc<Accel>` 并按对象 ID 映射新顺序，
+//!   彻底消除启动程序、切换收藏或后台对账清空加速表引发的重建风暴；
+//! - **无锁并发查询快照（`Arc<Snapshot>`）**：新鲜度校验后克隆 `Arc<Snapshot>` 立即释放互斥锁，
+//!   快速窗搜索、主窗视图排序、取页与统计完全并行执行、互不阻塞；
+//! - **同义词热重载**：配合 `synonym_service` 文件指纹 `epoch` 自动热更新内存同义词等价类。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
@@ -20,7 +21,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::models::{Item, ItemWithTags, Tag};
-use crate::search::accel::Accel;
+use crate::search::accel::{self, Accel};
 use crate::search::engine::{self, js_trim, Entry, EntrySource, Mode, Synonyms, Text};
 use crate::services::item_service::ITEM_ORDER;
 use crate::view::{self, collation, FrozenKeys, ViewEntry, ViewParams, ViewPlan};
@@ -50,28 +51,54 @@ pub struct IndexStats {
     pub approx_bytes: usize,
 }
 
+/// 取页所需、视图字段里没有的列（紧凑存放：Box<str> 比 String 少 8 字节）
+struct Record {
+    name: Box<str>,
+    path: Box<str>,
+    icon_path: Option<Box<str>>,
+    note: Option<Box<str>>,
+    alias: Option<Box<str>>,
+}
+
+impl Record {
+    fn heap_bytes(&self) -> usize {
+        let opt = |o: &Option<Box<str>>| o.as_ref().map_or(0, |b| b.len());
+        self.name.len()
+            + self.path.len()
+            + opt(&self.icon_path)
+            + opt(&self.note)
+            + opt(&self.alias)
+    }
+}
+
+/// 不可变只读快照：一旦构建完成即可在锁外跨线程无竞争并发读取。
+struct Snapshot {
+    entries: Arc<Vec<Entry>>,
+    views: Arc<Vec<ViewEntry>>,
+    names_lower: Arc<Vec<Box<str>>>,
+    records: Arc<Vec<Record>>,
+    tag_info: Arc<HashMap<i64, Tag>>,
+    pos: Arc<HashMap<i64, usize>>,
+    synonyms: Arc<Synonyms>,
+    accel: Option<Arc<Accel>>,
+    stats: IndexStats,
+}
+
 #[derive(Default)]
 struct Inner {
     version: Option<i64>,
-    entries: Arc<Vec<Entry>>,
-    /// 与 entries 一一对应的视图字段（主窗浏览的筛选与排序）
-    views: Vec<ViewEntry>,
-    /// 与 entries 一一对应的小写对象名（主窗 typeahead 用，与 TS `name.toLowerCase()` 同口径）
-    names_lower: Vec<Box<str>>,
-    /// 与 entries 一一对应的对象其余列：主窗取页直接从内存组装（不走 SQL、不争写连接）
-    records: Vec<Record>,
-    /// 标签 id → 标签（取页时按对象的标签 id 组装）
-    tag_info: HashMap<i64, Tag>,
-    pos: HashMap<i64, usize>,
+    content_sig: u64,
+    snapshot: Option<Arc<Snapshot>>,
     /// 显示名 → 排序名次；显示名集合不变时（只改了最近使用/收藏等）复用，不重排
     name_ranks: HashMap<String, u32>,
     /// 会话内冻结的最近使用时间（smart 排序用；前端在显式重排点要求重拍）
-    frozen: Option<FrozenKeys>,
+    frozen: Option<Arc<FrozenKeys>>,
     texts: HashMap<String, Arc<Text>>,
-    synonyms: Option<Synonyms>,
-    accel: Option<Accel>,
-    /// 正在为该 `data_version` 后台构建加速表。完成或被更新的重建取代时清掉。
-    accel_building_for: Option<i64>,
+    synonyms: Option<Arc<Synonyms>>,
+    synonyms_epoch: u64,
+    accel: Option<Arc<Accel>>,
+    /// 正在为该 `content_sig` 后台构建加速表。完成或被内容变更取代时清掉。
+    accel_building_sig: Option<u64>,
     stats: IndexStats,
 }
 
@@ -92,26 +119,6 @@ impl Default for SearchIndex {
 fn data_version(conn: &Connection) -> Result<i64, String> {
     conn.query_row("PRAGMA data_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())
-}
-
-/// 取页所需、视图字段里没有的列（紧凑存放：Box<str> 比 String 少 8 字节）
-struct Record {
-    name: Box<str>,
-    path: Box<str>,
-    icon_path: Option<Box<str>>,
-    note: Option<Box<str>>,
-    alias: Option<Box<str>>,
-}
-
-impl Record {
-    fn heap_bytes(&self) -> usize {
-        let opt = |o: &Option<Box<str>>| o.as_ref().map_or(0, |b| b.len());
-        self.name.len()
-            + self.path.len()
-            + opt(&self.icon_path)
-            + opt(&self.note)
-            + opt(&self.alias)
-    }
 }
 
 struct Row {
@@ -139,7 +146,7 @@ fn read_rows(conn: &Connection) -> Result<(Vec<Row>, TagRows, HashMap<i64, Tag>)
         "SELECT id, name, path, type, alias, note, is_favorite, is_missing, hide_from_all, created_at, \
          last_used_at, fs_created_at, fs_modified_at, icon_path FROM items ORDER BY {ITEM_ORDER}"
     );
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |r| {
             Ok(Row {
@@ -163,7 +170,7 @@ fn read_rows(conn: &Connection) -> Result<(Vec<Row>, TagRows, HashMap<i64, Tag>)
         .filter_map(Result::ok)
         .collect::<Vec<_>>();
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT it.item_id, t.id, t.name FROM item_tags it JOIN tags t ON t.id = it.tag_id \
              ORDER BY it.item_id, it.position, t.name",
         )
@@ -183,7 +190,7 @@ fn read_rows(conn: &Connection) -> Result<(Vec<Row>, TagRows, HashMap<i64, Tag>)
         tags.entry(item).or_default().push((id, name));
     }
     let mut stmt = conn
-        .prepare("SELECT id, name, color, sort_order FROM tags")
+        .prepare_cached("SELECT id, name, color, sort_order FROM tags")
         .map_err(|e| e.to_string())?;
     let tag_info = stmt
         .query_map([], |r| {
@@ -206,6 +213,26 @@ fn text_bytes(t: &Text) -> usize {
 }
 
 impl Inner {
+    fn publish_snapshot(&mut self) {
+        let Some(prev) = self.snapshot.as_ref() else {
+            return;
+        };
+        let Some(syn) = self.synonyms.as_ref() else {
+            return;
+        };
+        self.snapshot = Some(Arc::new(Snapshot {
+            entries: Arc::clone(&prev.entries),
+            views: Arc::clone(&prev.views),
+            names_lower: Arc::clone(&prev.names_lower),
+            records: Arc::clone(&prev.records),
+            tag_info: Arc::clone(&prev.tag_info),
+            pos: Arc::clone(&prev.pos),
+            synonyms: Arc::clone(syn),
+            accel: self.accel.as_ref().map(Arc::clone),
+            stats: self.stats.clone(),
+        }));
+    }
+
     fn rebuild(&mut self, conn: &Connection, version: i64) -> Result<(), String> {
         let started = Instant::now();
         // 同一读事务里取对象与标签，避免两次查询之间有提交导致对不上
@@ -262,7 +289,7 @@ impl Inner {
         if !reuse {
             self.name_ranks = collation::rank_names(names.iter().map(String::as_str));
         }
-        self.views = rows
+        let views: Vec<ViewEntry> = rows
             .iter()
             .zip(&names)
             .map(|(row, name)| ViewEntry {
@@ -283,12 +310,12 @@ impl Inner {
                     .unwrap_or_default(),
             })
             .collect();
-        self.names_lower = rows
+        let names_lower: Vec<Box<str>> = rows
             .iter()
             .map(|row| row.name.to_lowercase().into_boxed_str())
             .collect();
         let boxed = |o: &Option<String>| o.as_deref().map(Box::<str>::from);
-        self.records = rows
+        let records: Vec<Record> = rows
             .iter()
             .map(|row| Record {
                 name: row.name.as_str().into(),
@@ -298,26 +325,41 @@ impl Inner {
                 alias: boxed(&row.alias),
             })
             .collect();
-        self.tag_info = tag_info;
-        self.pos = entries.iter().enumerate().map(|(i, e)| (e.id, i)).collect();
-        self.entries = Arc::new(entries);
-        // 加速表改到后台建：浏览/取页立刻可用，不把 Accel::build 算进首屏等待。
-        self.accel = None;
-        self.accel_building_for = None;
+        let pos: HashMap<i64, usize> = entries.iter().enumerate().map(|(i, e)| (e.id, i)).collect();
+        let new_sig = accel::entries_content_signature(&entries);
+
+        // 仅当可搜索内容实际改变时才失效加速表；启动程序/切换收藏/标记失效等纯元数据变更直接复用已有 `Arc<Accel>`！
+        if self
+            .accel
+            .as_ref()
+            .is_some_and(|a| a.content_signature() != new_sig)
+        {
+            self.accel = None;
+        }
+        if self.accel_building_sig.is_some_and(|sig| sig != new_sig) {
+            self.accel_building_sig = None;
+        }
+
+        let entries = Arc::new(entries);
+        let views = Arc::new(views);
+        let names_lower = Arc::new(names_lower);
+        let records = Arc::new(records);
+        let tag_info = Arc::new(tag_info);
+        let pos = Arc::new(pos);
+        self.content_sig = new_sig;
         self.texts = texts;
         self.version = Some(version);
+
         let approx = self
             .texts
             .iter()
             .map(|(k, t)| k.capacity() + text_bytes(t))
             .sum::<usize>()
-            + self
-                .entries
+            + entries
                 .iter()
                 .map(|e| e.heap_bytes() + std::mem::size_of::<Entry>())
                 .sum::<usize>()
-            + self
-                .views
+            + views
                 .iter()
                 .map(|v| {
                     std::mem::size_of::<ViewEntry>()
@@ -328,13 +370,11 @@ impl Inner {
                         + v.tag_ids.capacity() * 8
                 })
                 .sum::<usize>()
-            + self
-                .records
+            + records
                 .iter()
                 .map(|r| r.heap_bytes() + std::mem::size_of::<Record>())
                 .sum::<usize>()
-            + self
-                .names_lower
+            + names_lower
                 .iter()
                 .map(|n| n.len() + std::mem::size_of::<Box<str>>())
                 .sum::<usize>()
@@ -344,13 +384,28 @@ impl Inner {
                 .map(|k| k.capacity() + 8)
                 .sum::<usize>();
         self.stats = IndexStats {
-            entries: self.entries.len(),
+            entries: entries.len(),
             builds: self.stats.builds + 1,
             last_build_ms: started.elapsed().as_secs_f64() * 1000.0,
             last_build_new_texts: new_texts,
             cached_texts: self.texts.len(),
             approx_bytes: approx,
         };
+
+        let syn = self
+            .synonyms
+            .get_or_insert_with(|| Arc::new(Synonyms::default()));
+        self.snapshot = Some(Arc::new(Snapshot {
+            entries,
+            views,
+            names_lower,
+            records,
+            tag_info,
+            pos,
+            synonyms: Arc::clone(syn),
+            accel: self.accel.as_ref().map(Arc::clone),
+            stats: self.stats.clone(),
+        }));
         Ok(())
     }
 
@@ -358,24 +413,26 @@ impl Inner {
         &mut self,
         conn: &Connection,
         load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
-    ) -> Result<(), String> {
+    ) -> Result<Arc<Snapshot>, String> {
         if self.synonyms.is_none() {
-            self.synonyms = Some(Synonyms::from_groups(&load_synonyms()));
+            self.synonyms = Some(Arc::new(Synonyms::from_groups(&load_synonyms())));
         }
         let v = data_version(conn)?;
-        if self.version != Some(v) {
+        if self.version != Some(v) || self.snapshot.is_none() {
             self.rebuild(conn, v)?;
         }
-        Ok(())
+        Ok(Arc::clone(
+            self.snapshot.as_ref().expect("rebuild 已发布 snapshot"),
+        ))
     }
 }
 
-impl Inner {
+impl Snapshot {
     /// 第 i 条对象的完整数据（与 get_items_by_ids 同形；include_visuals=false 口径）
     fn item_at(&self, i: usize) -> ItemWithTags {
         let v = &self.views[i];
         let r = &self.records[i];
-        let own = |o: &Option<Box<str>>| o.as_deref().map(str::to_string);
+        let own = |o: &Option<Box<str>>| o.as_ref().map(|b| b.to_string());
         ItemWithTags {
             item: Item {
                 id: v.id,
@@ -383,6 +440,7 @@ impl Inner {
                 path: r.path.to_string(),
                 item_type: v.item_type.clone(),
                 icon_path: own(&r.icon_path),
+                auto_icon_path: None,
                 created_at: v.created_at.clone(),
                 last_used_at: v.last_used_at.clone(),
                 is_favorite: v.is_favorite,
@@ -401,13 +459,12 @@ impl Inner {
         }
     }
 
-    fn search_locked(&self, params: &SearchParams) -> Vec<i64> {
-        let syn = self.synonyms.as_ref().expect("ensure_fresh 已加载同义词");
-        let query = engine::compile(&params.query, Mode::parse(&params.mode), syn);
+    fn search_unlocked(&self, params: &SearchParams) -> Vec<i64> {
+        let query = engine::compile(&params.query, Mode::parse(&params.mode), &self.synonyms);
         let hits = match self
             .accel
             .as_ref()
-            .and_then(|a| a.candidates(&query, self.entries.len()))
+            .and_then(|a| a.candidates_for_current_order(&query, &self.entries, &self.pos))
         {
             None => match &params.scope {
                 None => engine::run(&query, self.entries.as_slice()),
@@ -422,12 +479,20 @@ impl Inner {
                     engine::run_candidates(&query, cand.iter().map(|&i| &self.entries[i as usize]))
                 }
                 Some(ids) => {
-                    let set: std::collections::HashSet<u32> = cand.into_iter().collect();
+                    // `cand` 严格递增有序：使用紧凑位图实现 O(1) 范围过滤，免除每次分配 HashSet
+                    let n = self.entries.len();
+                    let mut mask = vec![0u64; n.div_ceil(64)];
+                    for &c in &cand {
+                        let ci = c as usize;
+                        if ci < n {
+                            mask[ci >> 6] |= 1u64 << (ci & 63);
+                        }
+                    }
                     engine::run_candidates(
                         &query,
                         ids.iter().filter_map(|id| {
                             let i = *self.pos.get(id)?;
-                            set.contains(&(i as u32)).then_some(&self.entries[i])
+                            ((mask[i >> 6] & (1u64 << (i & 63))) != 0).then_some(&self.entries[i])
                         }),
                     )
                 }
@@ -477,7 +542,6 @@ pub struct LibraryStats {
 }
 
 fn demote_accel_thread() {
-    // 加速表构建很吃 CPU；降到低于普通优先级，避免和首屏渲染、滚动、重建抢核。
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Threading::{
@@ -492,37 +556,52 @@ impl SearchIndex {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// 若加速表尚未在建/未建好，取出一份 entries 快照供后台构建。调用方必须先放下锁再 [`Self::spawn_accel`]。
-    fn take_accel_job(inner: &mut Inner) -> Option<(Arc<Vec<Entry>>, i64)> {
-        let version = inner.version?;
-        if inner.accel.is_some() || inner.accel_building_for == Some(version) {
-            return None;
+    /// 当用户编辑了磁盘上的 `synonyms.json`（`epoch` 推进）时，热更新内存同义词并同步到只读快照。
+    pub fn sync_synonyms_epoch(&self, epoch: u64, groups: &[Vec<String>]) {
+        let mut inner = self.lock();
+        if inner.synonyms_epoch == epoch && inner.synonyms.is_some() {
+            return;
         }
-        inner.accel_building_for = Some(version);
-        Some((Arc::clone(&inner.entries), version))
+        inner.synonyms = Some(Arc::new(Synonyms::from_groups(groups)));
+        inner.synonyms_epoch = epoch;
+        inner.publish_snapshot();
     }
 
-    fn spawn_accel(&self, entries: Arc<Vec<Entry>>, version: i64) {
+    /// 若加速表尚未在建/未建好，取出一份 entries 快照供后台构建。调用方必须先放下锁再 [`Self::spawn_accel`]。
+    fn take_accel_job(inner: &mut Inner) -> Option<(Arc<Vec<Entry>>, u64)> {
+        inner.version?;
+        let sig = inner.content_sig;
+        if inner.accel.is_some() || inner.accel_building_sig == Some(sig) {
+            return None;
+        }
+        let entries = Arc::clone(&inner.snapshot.as_ref()?.entries);
+        inner.accel_building_sig = Some(sig);
+        Some((entries, sig))
+    }
+
+    fn spawn_accel(&self, entries: Arc<Vec<Entry>>, sig: u64) {
         let inner = Arc::clone(&self.inner);
         let cv = Arc::clone(&self.accel_cv);
         let spawned = std::thread::Builder::new()
             .name("tl-search-accel".into())
             .spawn(move || {
                 demote_accel_thread();
-                let accel = Accel::build(&entries);
+                let accel = Arc::new(Accel::build(&entries));
                 let mut g = inner.lock().unwrap_or_else(|p| p.into_inner());
-                if g.accel_building_for == Some(version) {
-                    g.accel_building_for = None;
-                    if g.version == Some(version) {
-                        g.accel = Some(accel);
-                    }
+                if g.accel_building_sig == Some(sig) {
+                    g.accel_building_sig = None;
+                }
+                // 只要当前可搜索内容签名一致（即便期间发生过启动热度/收藏等元数据写提交），即可直接挂载加速表！
+                if g.content_sig == accel.content_signature() {
+                    g.accel = Some(accel);
+                    g.publish_snapshot();
                 }
                 cv.notify_all();
             });
         if spawned.is_err() {
             let mut g = self.lock();
-            if g.accel_building_for == Some(version) {
-                g.accel_building_for = None;
+            if g.accel_building_sig == Some(sig) {
+                g.accel_building_sig = None;
             }
             self.accel_cv.notify_all();
         }
@@ -530,7 +609,7 @@ impl SearchIndex {
 
     fn wait_accel(&self) {
         let mut g = self.lock();
-        while g.accel.is_none() && g.accel_building_for.is_some() {
+        while g.accel.is_none() && g.accel_building_sig.is_some() {
             g = self.accel_cv.wait(g).unwrap_or_else(|p| p.into_inner());
         }
     }
@@ -543,11 +622,11 @@ impl SearchIndex {
     ) -> Result<(), String> {
         let job = {
             let mut inner = self.lock();
-            inner.ensure_fresh(conn, load_synonyms)?;
+            let _ = inner.ensure_fresh(conn, load_synonyms)?;
             Self::take_accel_job(&mut inner)
         };
-        if let Some((entries, version)) = job {
-            self.spawn_accel(entries, version);
+        if let Some((entries, sig)) = job {
+            self.spawn_accel(entries, sig);
         }
         self.wait_accel();
         Ok(())
@@ -566,30 +645,27 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// 按查询返回全部命中 ID（已排序、已应用类型与丢失筛选）。
+    /// 按查询返回全部命中 ID（已排序、已应用类型与丢失筛选）。锁外并发执行打分。
     pub fn search(
         &self,
         conn: &Connection,
         params: &SearchParams,
         load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
     ) -> Result<Vec<i64>, String> {
-        let (ids, job) = {
+        let (snap, job) = {
             let mut inner = self.lock();
-            inner.ensure_fresh(conn, load_synonyms)?;
-            let ids = inner.search_locked(params);
-            // 空查询是全量默认列表，加速表用不上；写入后重建会丢掉加速表，
-            // 若这里再为默认列表重建，会把大表内存算进钉住视图等常驻增量。
+            let snap = inner.ensure_fresh(conn, load_synonyms)?;
             let job = if js_trim(&params.query).is_empty() {
                 None
             } else {
                 Self::take_accel_job(&mut inner)
             };
-            (ids, job)
+            (snap, job)
         };
-        if let Some((entries, version)) = job {
-            self.spawn_accel(entries, version);
+        if let Some((entries, sig)) = job {
+            self.spawn_accel(entries, sig);
         }
-        Ok(ids)
+        Ok(snap.search_unlocked(params))
     }
 
     /// 主窗视图：浏览时按视图管线筛选排序，搜索时把视图范围交给搜索。返回全部 ID（已排序）。
@@ -602,8 +678,7 @@ impl SearchIndex {
         self.view_with_first_page(conn, req, load_synonyms, 0)
     }
 
-    /// 与 [`Self::view`] 相同，并在同一把锁里组装首页对象，避免 `view` 与取页之间被
-    /// `library_stats` 等长任务插队。`first_page == 0` 时不组装（typeahead 只用 ID）。
+    /// 与 [`Self::view`] 相同，并在无锁快照上直接完成筛选排序与首页对象组装。
     pub fn view_with_first_page(
         &self,
         conn: &Connection,
@@ -611,23 +686,37 @@ impl SearchIndex {
         load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
         first_page: usize,
     ) -> Result<ViewResponse, String> {
-        let mut inner = self.lock();
-        inner.ensure_fresh(conn, load_synonyms)?;
-        if req.refreeze || inner.frozen.is_none() {
-            let snapshot = inner
-                .views
-                .iter()
-                .map(|v| (v.id, v.last_used_at.clone()))
-                .collect();
-            inner.frozen = Some(snapshot);
+        let has_search = !js_trim(&req.query).is_empty();
+        let (snap, frozen, job) = {
+            let mut inner = self.lock();
+            let snap = inner.ensure_fresh(conn, load_synonyms)?;
+            if req.refreeze || inner.frozen.is_none() {
+                let snapshot_keys: FrozenKeys = snap
+                    .views
+                    .iter()
+                    .map(|v| (v.id, v.last_used_at.clone()))
+                    .collect();
+                inner.frozen = Some(Arc::new(snapshot_keys));
+            }
+            let frozen = inner.frozen.as_ref().map(Arc::clone);
+            let job = if has_search {
+                Self::take_accel_job(&mut inner)
+            } else {
+                None
+            };
+            (snap, frozen, job)
+        };
+        if let Some((entries, sig)) = job {
+            self.spawn_accel(entries, sig);
         }
+
         let mut params = req.params.clone();
-        params.has_search = !js_trim(&req.query).is_empty();
-        let out = view::run_view(&inner.views, &params, inner.frozen.as_ref());
+        params.has_search = has_search;
+        let out = view::run_view(&snap.views, &params, frozen.as_deref());
         let browse_dir = out.browse_dir;
         let ids = match out.plan {
             ViewPlan::Browse(ids) => ids,
-            ViewPlan::Search(scope) => inner.search_locked(&SearchParams {
+            ViewPlan::Search(scope) => snap.search_unlocked(&SearchParams {
                 query: req.query.clone(),
                 mode: req.mode.clone(),
                 scope,
@@ -640,19 +729,18 @@ impl SearchIndex {
         } else {
             ids.iter()
                 .take(first_page)
-                .filter_map(|id| inner.pos.get(id).copied().map(|i| inner.item_at(i)))
+                .filter_map(|id| snap.pos.get(id).copied().map(|i| snap.item_at(i)))
                 .collect()
         };
         Ok(ViewResponse {
             ids,
             browse_dir,
-            library_total: inner.views.len(),
+            library_total: snap.views.len(),
             items,
         })
     }
 
     /// 主窗 typeahead：在当前视图（同一组视图参数，不重拍冻结键）里找名称匹配项。
-    /// 首个前缀命中优先，否则首个子串命中（与迁移前 useWorkspaceHotkeys 的单趟扫描一致）。
     pub fn typeahead(
         &self,
         conn: &Connection,
@@ -663,13 +751,16 @@ impl SearchIndex {
         let mut req = req.clone();
         req.refreeze = false;
         let ids = self.view(conn, &req, load_synonyms)?.ids;
-        let inner = self.lock();
+        let snap = {
+            let mut inner = self.lock();
+            inner.ensure_fresh(conn, load_synonyms)?
+        };
         let mut substring = None;
         for id in ids {
-            let Some(&i) = inner.pos.get(&id) else {
+            let Some(&i) = snap.pos.get(&id) else {
                 continue;
             };
-            let name = &inner.names_lower[i];
+            let name = &snap.names_lower[i];
             if name.starts_with(text) {
                 return Ok(Some(id));
             }
@@ -680,16 +771,17 @@ impl SearchIndex {
         Ok(substring)
     }
 
-    /// 侧栏与状态栏的计数（不把全量对象交给前端）。
-    /// `tag_groups`：(标签, 计入它的标签集合 = 自身 ∪ 后代)；对象拥有集合内任一标签即计一次。
+    /// 侧栏与状态栏的计数（在无锁快照上统计，不阻塞并发搜索与取页）。
     pub fn library_stats(
         &self,
         conn: &Connection,
         tag_groups: &[(i64, Vec<i64>)],
         load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
     ) -> Result<LibraryStats, String> {
-        let mut inner = self.lock();
-        inner.ensure_fresh(conn, load_synonyms)?;
+        let snap = {
+            let mut inner = self.lock();
+            inner.ensure_fresh(conn, load_synonyms)?
+        };
         let mut owners: HashMap<i64, Vec<i64>> = HashMap::new();
         for (tag, members) in tag_groups {
             for m in members {
@@ -699,7 +791,7 @@ impl SearchIndex {
         let mut tag_counts: HashMap<i64, usize> = HashMap::new();
         let mut stats = LibraryStats::default();
         let mut credited: Vec<i64> = Vec::new();
-        for v in &inner.views {
+        for v in snap.views.iter() {
             stats.total += 1;
             stats.favorites += usize::from(v.is_favorite);
             stats.recent += usize::from(v.last_used_at.as_deref().is_some_and(|s| !s.is_empty()));
@@ -725,24 +817,24 @@ impl SearchIndex {
         Ok(stats)
     }
 
-    /// 主窗取页：按请求顺序返回对象（已不存在的略去），数据来自内存索引。
-    /// 与 SQL 取同一份已提交数据（data_version 变了先重建），且不经写连接，不被后台写入阻塞。
+    /// 主窗取页：按请求顺序在无锁快照上返回对象（已不存在的略去）。
     pub fn items_page(
         &self,
         conn: &Connection,
         ids: &[i64],
         load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
     ) -> Result<Vec<ItemWithTags>, String> {
-        let mut inner = self.lock();
-        inner.ensure_fresh(conn, load_synonyms)?;
+        let snap = {
+            let mut inner = self.lock();
+            inner.ensure_fresh(conn, load_synonyms)?
+        };
         Ok(ids
             .iter()
-            .filter_map(|id| inner.pos.get(id).map(|&i| inner.item_at(i)))
+            .filter_map(|id| snap.pos.get(id).map(|&i| snap.item_at(i)))
             .collect())
     }
 
-    /// 快速窗一次持锁完成：搜索 + 按命中顺序组装前 `limit` 条对象。
-    /// 数据来自内存索引（与 [`Self::items_page`] 同形、同序），不走每次按键的 SQLite 往返和标签 JOIN。
+    /// 快速窗无锁快照完成：搜索 + 按命中顺序组装前 `limit` 条对象。
     pub fn search_page(
         &self,
         conn: &Connection,
@@ -750,38 +842,39 @@ impl SearchIndex {
         limit: usize,
         load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
     ) -> Result<SearchPage, String> {
-        let (page, job) = {
+        let (snap, job) = {
             let mut inner = self.lock();
-            inner.ensure_fresh(conn, load_synonyms)?;
-            let t0 = Instant::now();
-            let ids = inner.search_locked(params);
-            let search_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let total = ids.len();
-            let t1 = Instant::now();
-            let items: Vec<ItemWithTags> = ids
-                .iter()
-                .take(limit)
-                .filter_map(|id| inner.pos.get(id).copied().map(|i| inner.item_at(i)))
-                .collect();
-            let assemble_ms = t1.elapsed().as_secs_f64() * 1000.0;
-            let page = SearchPage {
-                total,
-                indexed: inner.stats.entries,
-                items,
-                search_ms,
-                assemble_ms,
-            };
+            let snap = inner.ensure_fresh(conn, load_synonyms)?;
             let job = if js_trim(&params.query).is_empty() {
                 None
             } else {
                 Self::take_accel_job(&mut inner)
             };
-            (page, job)
+            (snap, job)
         };
-        if let Some((entries, version)) = job {
-            self.spawn_accel(entries, version);
+        if let Some((entries, sig)) = job {
+            self.spawn_accel(entries, sig);
         }
-        Ok(page)
+
+        let t0 = Instant::now();
+        let ids = snap.search_unlocked(params);
+        let search_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let total = ids.len();
+        let t1 = Instant::now();
+        let items: Vec<ItemWithTags> = ids
+            .iter()
+            .take(limit)
+            .filter_map(|id| snap.pos.get(id).copied().map(|i| snap.item_at(i)))
+            .collect();
+        let assemble_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(SearchPage {
+            total,
+            indexed: snap.stats.entries,
+            items,
+            search_ms,
+            assemble_ms,
+        })
     }
 
     pub fn stats(&self) -> IndexStats {

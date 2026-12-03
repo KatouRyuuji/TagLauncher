@@ -1,7 +1,30 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::AppHandle;
 use tauri::Manager;
+
+const DEFAULT_SYNONYMS_JSON: &str = include_str!("../../../src/data/synonyms.json");
+const STAT_THROTTLE: Duration = Duration::from_millis(500);
+
+static BUILTIN_GROUPS: OnceLock<Vec<Vec<String>>> = OnceLock::new();
+static CACHE: OnceLock<Mutex<Option<CachedSynonyms>>> = OnceLock::new();
+
+struct CachedSynonyms {
+    path: PathBuf,
+    file_len: u64,
+    modified: Option<SystemTime>,
+    last_checked: Instant,
+    epoch: u64,
+    groups: Arc<Vec<Vec<String>>>,
+}
+
+fn builtin_groups() -> &'static [Vec<String>] {
+    BUILTIN_GROUPS
+        .get_or_init(|| serde_json::from_str(DEFAULT_SYNONYMS_JSON).unwrap_or_default())
+        .as_slice()
+}
 
 /// 解析同义词文件路径
 fn resolve_synonyms_path(app: &AppHandle, default_content: &str) -> Result<PathBuf, String> {
@@ -31,20 +54,10 @@ fn resolve_synonyms_path(app: &AppHandle, default_content: &str) -> Result<PathB
     Ok(fallback_path)
 }
 
-/// 读取同义词（合并内置词库与用户词库）
-pub fn read_synonyms(app: &AppHandle) -> Result<Vec<Vec<String>>, String> {
-    let default = include_str!("../../../src/data/synonyms.json");
-    let path = resolve_synonyms_path(app, default)?;
-
-    let builtin_groups: Vec<Vec<String>> =
-        serde_json::from_str(default).map_err(|e| e.to_string())?;
-    let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let file_groups: Vec<Vec<String>> =
-        serde_json::from_str(&content).map_err(|e| e.to_string())?;
-
-    let mut merged = Vec::new();
-    let mut seen = HashSet::new();
-    for group in builtin_groups.into_iter().chain(file_groups.into_iter()) {
+fn merge_groups(builtin: &[Vec<String>], file_groups: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    let mut merged = Vec::with_capacity(builtin.len() + file_groups.len());
+    let mut seen = HashSet::with_capacity(builtin.len() + file_groups.len());
+    for group in builtin.iter().cloned().chain(file_groups.into_iter()) {
         let cleaned: Vec<String> = group
             .into_iter()
             .map(|s| s.trim().to_string())
@@ -62,5 +75,63 @@ pub fn read_synonyms(app: &AppHandle) -> Result<Vec<Vec<String>>, String> {
             merged.push(cleaned);
         }
     }
-    Ok(merged)
+    merged
+}
+
+/// 读取并返回 `(epoch, 合并后的同义词组)`：
+/// - 500ms 窗口内直接命中内存缓存（零磁盘 IO、零 JSON 解析）；
+/// - 超过窗口后仅做一次 `fs::metadata` 校验 `(len, mtime)`，仅当磁盘文件实际变更时才重新解析并递增 `epoch`，
+///   让内存搜索索引自动热重载最新同义词。
+pub fn read_synonyms_cached(app: &AppHandle) -> Result<(u64, Arc<Vec<Vec<String>>>), String> {
+    let mutex = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = mutex.lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
+
+    if let Some(cached) = guard.as_mut() {
+        if now.duration_since(cached.last_checked) < STAT_THROTTLE {
+            return Ok((cached.epoch, Arc::clone(&cached.groups)));
+        }
+        if let Ok(meta) = std::fs::metadata(&cached.path) {
+            let mtime = meta.modified().ok();
+            if meta.len() == cached.file_len && mtime == cached.modified {
+                cached.last_checked = now;
+                return Ok((cached.epoch, Arc::clone(&cached.groups)));
+            }
+        }
+    }
+
+    let path = resolve_synonyms_path(app, DEFAULT_SYNONYMS_JSON)?;
+    let meta = std::fs::metadata(&path).ok();
+    let file_len = meta.as_ref().map_or(0, |m| m.len());
+    let modified = meta.and_then(|m| m.modified().ok());
+
+    if let Some(cached) = guard.as_mut() {
+        if cached.path == path && cached.file_len == file_len && cached.modified == modified {
+            cached.last_checked = now;
+            return Ok((cached.epoch, Arc::clone(&cached.groups)));
+        }
+    }
+
+    let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let file_groups: Vec<Vec<String>> =
+        serde_json::from_str(&content).map_err(|e| e.to_string())?;
+    let merged = Arc::new(merge_groups(builtin_groups(), file_groups));
+    let next_epoch = guard.as_ref().map_or(1, |c| c.epoch.wrapping_add(1));
+
+    *guard = Some(CachedSynonyms {
+        path,
+        file_len,
+        modified,
+        last_checked: now,
+        epoch: next_epoch,
+        groups: Arc::clone(&merged),
+    });
+
+    Ok((next_epoch, merged))
+}
+
+/// 读取同义词（合并内置词库与用户词库）
+pub fn read_synonyms(app: &AppHandle) -> Result<Vec<Vec<String>>, String> {
+    let (_, groups) = read_synonyms_cached(app)?;
+    Ok((*groups).clone())
 }

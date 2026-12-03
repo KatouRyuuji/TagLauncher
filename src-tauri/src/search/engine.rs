@@ -10,6 +10,7 @@
 //! 字符串规则按 JS 口径实现（`\s` 空白集合、`trim`、UTF-16 下标），保证与旧实现同结果。
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use super::pinyin;
@@ -30,6 +31,38 @@ impl Mode {
         }
     }
 }
+
+/// 极速整数哈希（用于单次查询内多条目共享 `Arc<Text>` 的打分记忆化，零外部依赖）。
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0 ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 // ------------------------------------------------------------------ JS 字符串口径
 
@@ -57,10 +90,12 @@ pub fn normalize(s: &str) -> String {
     js_trim(s).to_lowercase()
 }
 
+#[inline]
 fn is_cjk(c: char) -> bool {
     matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
 }
 
+#[inline]
 fn is_typo_byte(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
 }
@@ -69,41 +104,97 @@ pub(crate) fn is_cjk_char(c: char) -> bool {
     is_cjk(c)
 }
 
-/// `is_english_typo_match` 可能命中的查询变体（编辑距离 ≤1），供前缀表查找，禁止假阴性。
-pub(crate) fn typo_variants(query: &str) -> Vec<String> {
+/// 64-bit 相邻字节对布隆掩码：若 `haystack.contains(needle)`，则 `(bloom(haystack) & bloom(needle)) == bloom(needle)` 恒成立。
+#[inline]
+pub(crate) fn byte_bigram_bloom(bytes: &[u8]) -> u64 {
+    if bytes.len() < 2 {
+        return 0;
+    }
+    let mut mask = 0u64;
+    for w in bytes.windows(2) {
+        let h = ((u64::from(w[0]).wrapping_mul(131)) ^ u64::from(w[1]))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            >> 58;
+        mask |= 1u64 << h;
+    }
+    mask
+}
+
+/// 英文缩写相邻字母转移哈希位（`a, b` 均为 `'a'..='z'`）。
+#[inline]
+fn abbr_pair_bit(a: u8, b: u8) -> u64 {
+    let idx = (u64::from(a - b'a') * 31 + u64::from(b - b'a'))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        >> 58;
+    1u64 << idx
+}
+
+/// 零堆分配栈上遍历 `is_english_typo_match` 可能命中的前缀变体（严格保持零假阴性）。
+///
+/// 剪枝依据（与 `prefix_slice_edit_distance` 严格同构）：
+/// 1. `q.len() < 3` 或含非 `[a-z0-9_.-]` 字节时不产生 typo 匹配；
+/// 2. `q.len() < 5` 时首字节必须相同（`prefix[0] == query[0]`），故 0 号位禁止删/改/异字插入；
+/// 3. 在末尾（`i == q.len()`）插入任意字符得到的串必以 `query` 为前缀，已被 `lookup_prefix(query)` 覆盖，无需重复查找。
+pub(crate) fn for_each_typo_variant(query: &str, mut f: impl FnMut(&str)) {
     let q = query.as_bytes();
-    if q.len() < 3 || !q.iter().all(|&b| is_typo_byte(b)) {
-        return Vec::new();
+    if q.len() < 3 || q.len() > 62 || !q.iter().all(|&b| is_typo_byte(b)) {
+        return;
     }
     const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789_.-";
-    let mut out = Vec::with_capacity(q.len() * (ALPHA.len() + 2));
-    for i in 0..q.len() {
-        let mut d = query.to_string();
-        d.remove(i);
-        out.push(d);
+    let start_i = if q.len() < 5 { 1 } else { 0 };
+    let mut buf = [0u8; 64];
+
+    // 1) 删除 1 个字节（对应目标词长 q.len() - 1）
+    for i in start_i..q.len() {
+        if i > start_i && q[i] == q[i - 1] {
+            continue;
+        }
+        buf[..i].copy_from_slice(&q[..i]);
+        buf[i..q.len() - 1].copy_from_slice(&q[i + 1..]);
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..q.len() - 1]) };
+        f(s);
+    }
+
+    // 2) 替换 1 个字节（对应目标词长 q.len()）
+    buf[..q.len()].copy_from_slice(q);
+    for i in start_i..q.len() {
+        let orig = q[i];
         for &b in ALPHA {
-            if b == q[i] {
+            if b == orig {
                 continue;
             }
-            let mut s = q.to_vec();
-            s[i] = b;
-            out.push(String::from_utf8(s).expect("typo bytes are ascii"));
+            buf[i] = b;
+            let s = unsafe { std::str::from_utf8_unchecked(&buf[..q.len()]) };
+            f(s);
         }
+        buf[i] = orig;
     }
-    for i in 0..=q.len() {
+
+    // 3) 插入 1 个字节（位置 start_i..q.len()；末尾 i == q.len() 已被原串前缀覆盖）
+    for i in start_i..q.len() {
+        buf[..i].copy_from_slice(&q[..i]);
+        buf[i + 1..=q.len()].copy_from_slice(&q[i..]);
         for &b in ALPHA {
-            let mut s = Vec::with_capacity(q.len() + 1);
-            s.extend_from_slice(&q[..i]);
-            s.push(b);
-            s.extend_from_slice(&q[i..]);
-            out.push(String::from_utf8(s).expect("typo bytes are ascii"));
+            if i > start_i && b == q[i - 1] {
+                continue;
+            }
+            buf[i] = b;
+            let s = unsafe { std::str::from_utf8_unchecked(&buf[..=q.len()]) };
+            f(s);
         }
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn typo_variants(query: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for_each_typo_variant(query, |s| out.push(s.to_string()));
     out.sort_unstable();
     out.dedup();
     out
 }
 
+#[allow(dead_code)]
 pub(crate) fn query_is_abbr(q: &str) -> bool {
     is_abbr_query(q)
 }
@@ -112,18 +203,32 @@ pub(crate) fn query_is_abbr(q: &str) -> bool {
 
 #[derive(Debug, Default, Clone)]
 pub struct EnglishFields {
-    initials: String,
+    pub(crate) initials: String,
     /// 连写串（UTF-16 码元，与旧实现的下标口径一致）
-    compact: Vec<u16>,
-    word_starts: Vec<usize>,
+    pub(crate) compact: Vec<u16>,
+    pub(crate) word_starts: Vec<usize>,
+    /// 前 64 个 UTF-16 码元位置的词首标记位图（加速 `is_compact_subsequence`）
+    pub(crate) word_starts_mask64: u64,
+    /// 各英文词首字母位图（a-z -> bit 0..25）
+    pub(crate) initials_mask: u32,
+    /// 连写串全部出现过的字母位图（a-z -> bit 0..25）
+    pub(crate) compact_mask: u32,
+    /// 合法子序列相邻字母转移布隆：覆盖 `compact` 相邻对与 `(compact 任意字母 -> initials 词首字母)`
+    pub(crate) transition_bloom: u64,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct Text {
-    name: String,
-    pinyin_name: String,
-    pinyin_initials: String,
-    english: EnglishFields,
+    pub(crate) name: String,
+    pub(crate) pinyin_name: String,
+    pub(crate) pinyin_initials: String,
+    pub(crate) english: EnglishFields,
+    /// `pinyin_name != name`（纯英文/数字文本为 false，跳过重复匹配与重复建索引）
+    pub(crate) pinyin_differs: bool,
+    /// `pinyin_initials != name && pinyin_initials != pinyin_name`
+    pub(crate) initials_differs: bool,
+    /// 拼音串中是否仍保留了非汉字 CJK 字符（如日文假名 \u{3040}..=\u{30FF}）
+    pub(crate) pinyin_has_cjk: bool,
 }
 
 fn derive_english(name: &str) -> EnglishFields {
@@ -154,22 +259,67 @@ fn derive_english(name: &str) -> EnglishFields {
             .first()
             .is_some_and(|b| b.is_ascii_alphabetic())
     }) {
-        out.initials
-            .push(word.as_bytes()[0].to_ascii_lowercase() as char);
-        out.word_starts.push(out.compact.len());
-        out.compact.extend(word.to_lowercase().encode_utf16());
+        let first_lower = word.as_bytes()[0].to_ascii_lowercase();
+        if first_lower.is_ascii_lowercase() {
+            out.initials_mask |= 1u32 << (first_lower - b'a');
+        }
+        out.initials.push(first_lower as char);
+        let ws = out.compact.len();
+        out.word_starts.push(ws);
+        if ws < 64 {
+            out.word_starts_mask64 |= 1u64 << ws;
+        }
+        for u in word.to_lowercase().encode_utf16() {
+            if u >= u16::from(b'a') && u <= u16::from(b'z') {
+                out.compact_mask |= 1u32 << (u - u16::from(b'a'));
+            }
+            out.compact.push(u);
+        }
+    }
+    // 构建零假阴性的缩写转移布隆：
+    // 1) compact 内部任意相邻小写字母对 (a, b)
+    for w in out.compact.windows(2) {
+        if w[0] >= u16::from(b'a')
+            && w[0] <= u16::from(b'z')
+            && w[1] >= u16::from(b'a')
+            && w[1] <= u16::from(b'z')
+        {
+            out.transition_bloom |= abbr_pair_bit(w[0] as u8, w[1] as u8);
+        }
+    }
+    // 2) compact 任意已出现字母 -> 任意词首字母 (a in compact_mask, b in initials_mask)
+    let mut cm = out.compact_mask;
+    while cm != 0 {
+        let a = b'a' + cm.trailing_zeros() as u8;
+        let mut im = out.initials_mask;
+        while im != 0 {
+            let b = b'a' + im.trailing_zeros() as u8;
+            out.transition_bloom |= abbr_pair_bit(a, b);
+            im &= im - 1;
+        }
+        cm &= cm - 1;
     }
     out
 }
 
 /// 一段文本（名称/别名/标签名）的全部搜索字段。
 pub fn build_text(raw: &str) -> Text {
+    let name = normalize(raw);
     let (full, initials) = pinyin::full_and_initials(raw);
+    let pinyin_name = normalize(&full);
+    let pinyin_initials = normalize(&initials);
+    let pinyin_differs = pinyin_name != name;
+    let initials_differs = pinyin_initials != name && pinyin_initials != pinyin_name;
+    let pinyin_has_cjk = (pinyin_differs && pinyin_name.chars().any(is_cjk))
+        || (initials_differs && pinyin_initials.chars().any(is_cjk));
     Text {
-        name: normalize(raw),
-        pinyin_name: normalize(&full),
-        pinyin_initials: normalize(&initials),
+        name,
+        pinyin_name,
+        pinyin_initials,
         english: derive_english(raw),
+        pinyin_differs,
+        initials_differs,
+        pinyin_has_cjk,
     }
 }
 
@@ -180,11 +330,12 @@ pub struct Entry {
     pub is_favorite: bool,
     pub is_missing: bool,
     pub item_type: String,
-    name: Arc<Text>,
-    alias: Option<Arc<Text>>,
-    path_without_drive: String,
-    tags: Vec<Arc<Text>>,
-    note: String,
+    pub(crate) name: Arc<Text>,
+    pub(crate) alias: Option<Arc<Text>>,
+    pub(crate) path_without_drive: String,
+    pub(crate) tags: Vec<Arc<Text>>,
+    pub(crate) note: String,
+    pub(crate) note_bloom: u64,
 }
 
 /// 构建条目所需的原始字段。
@@ -219,6 +370,8 @@ impl Entry {
         text_of: &mut dyn FnMut(&str) -> Arc<Text>,
     ) -> Entry {
         let alias = src.alias.map(js_trim).filter(|a| !a.is_empty());
+        let note = normalize(src.note.unwrap_or(""));
+        let note_bloom = byte_bigram_bloom(note.as_bytes());
         Entry {
             id: src.id,
             is_favorite: src.is_favorite,
@@ -228,46 +381,93 @@ impl Entry {
             alias: alias.map(|a| text_of(a)),
             path_without_drive: normalize(strip_drive(src.path)),
             tags,
-            note: normalize(src.note.unwrap_or("")),
+            note,
+            note_bloom,
         }
     }
 
+    #[inline]
     pub(crate) fn note(&self) -> &str {
         &self.note
     }
 
+    #[inline]
+    pub(crate) fn note_bloom(&self) -> u64 {
+        self.note_bloom
+    }
+
+    #[inline]
+    pub(crate) fn path_without_drive(&self) -> &str {
+        &self.path_without_drive
+    }
+
+    /// 供加速表按共享 `Arc<Text>` 去重建立倒排：返回 `(text_arc, is_tag)`。
+    pub(crate) fn for_each_shared_text<'a>(&'a self, mut f: impl FnMut(&'a Arc<Text>, bool)) {
+        f(&self.name, false);
+        if let Some(alias) = &self.alias {
+            f(alias, false);
+        }
+        for tag in &self.tags {
+            f(tag, true);
+        }
+    }
+
     /// 可做前缀 / CJK 子串 / typo 词匹配的原文派生串（不含备注）。
+    #[allow(dead_code)]
     pub(crate) fn for_each_index_string(&self, mut f: impl FnMut(&str)) {
         let texts = std::iter::once(self.name.as_ref())
             .chain(self.alias.as_deref())
             .chain(self.tags.iter().map(|t| t.as_ref()));
         for t in texts {
-            f(&t.name);
-            f(&t.pinyin_name);
-            f(&t.pinyin_initials);
-            if !t.english.initials.is_empty() {
-                f(&t.english.initials);
-            }
+            t.for_each_index_string(&mut f);
         }
         if !self.path_without_drive.is_empty() {
             f(&self.path_without_drive);
         }
     }
 
-    /// 名称/别名/标签 compact 里出现过的 a-z 位图（缩写预过滤；无英文则为 0）。
-    pub(crate) fn compact_letter_mask(&self) -> u32 {
-        let mut mask = 0u32;
-        let texts = std::iter::once(self.name.as_ref())
-            .chain(self.alias.as_deref())
-            .chain(self.tags.iter().map(|t| t.as_ref()));
-        for t in texts {
-            for &u in &t.english.compact {
-                if (u >= b'a' as u16 && u <= b'z' as u16) {
-                    mask |= 1 << (u - b'a' as u16);
-                }
+    /// 计算此条目全部「影响加速表候选集」的文本指纹（忽略 `last_used_at`、`is_favorite`、`is_missing` 等纯元数据变更）。
+    pub(crate) fn searchable_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
             }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(&self.id.to_le_bytes());
+        mix(self.name.name.as_bytes());
+        if let Some(a) = &self.alias {
+            mix(a.name.as_bytes());
+        } else {
+            mix(&[0]);
         }
-        mask
+        mix(self.path_without_drive.as_bytes());
+        mix(self.note.as_bytes());
+        for t in &self.tags {
+            mix(t.name.as_bytes());
+        }
+        h
+    }
+}
+
+impl Text {
+    pub(crate) fn for_each_index_string(&self, mut f: impl FnMut(&str)) {
+        f(&self.name);
+        if self.pinyin_differs {
+            f(&self.pinyin_name);
+        }
+        if self.initials_differs {
+            f(&self.pinyin_initials);
+        }
+        if !self.english.initials.is_empty()
+            && self.english.initials != self.name
+            && self.english.initials != self.pinyin_initials
+        {
+            f(&self.english.initials);
+        }
     }
 }
 
@@ -573,6 +773,7 @@ impl Parser {
 
 // ------------------------------------------------------------------ 匹配
 
+#[inline]
 fn prefix_slice_edit_distance(prefix: &[u8], query: &[u8]) -> Option<u8> {
     if !prefix.iter().all(|&b| is_typo_byte(b)) {
         return None;
@@ -605,6 +806,7 @@ fn prefix_slice_edit_distance(prefix: &[u8], query: &[u8]) -> Option<u8> {
 }
 
 /// 见模块说明：查询为 ASCII，源串前缀须全为 `[a-z0-9_.-]`，因此按字节切片与 UTF-16 切片等价。
+#[inline]
 fn english_prefix_edit_distance(source: &[u8], query: &[u8]) -> Option<u8> {
     let mut best: Option<u8> = None;
     let q = query.len();
@@ -624,24 +826,16 @@ fn english_prefix_edit_distance(source: &[u8], query: &[u8]) -> Option<u8> {
     best
 }
 
-fn is_english_typo_match(source: &str, query: &str) -> bool {
-    let q = query.as_bytes();
-    if q.len() < 3 || !q.iter().all(|&b| is_typo_byte(b)) {
-        return false;
-    }
+fn is_english_typo_match_prechecked(source: &str, q: &[u8]) -> bool {
     let s = source.as_bytes();
-    // 快速排除（与完整计算等价，三个候选前缀都从 w[0] 开始）：
-    // - 查询短于 5：首字节不同必为 None；
-    // - 否则距离 ≤1 时首个失配若在 0 位，剩余必须对齐，故 w0=q0 / w1=q1 / w1=q0 / w0=q1 至少一个成立。
     let first_ok = |w: &[u8]| match (w.first(), w.get(1)) {
         (Some(&w0), _) if q.len() < 5 => w0 == q[0],
         (Some(&w0), Some(&w1)) => w0 == q[0] || w1 == q[1] || w1 == q[0] || w0 == q[1],
-        _ => false, // 空串，或单字节而查询 ≥5（候选前缀长度 ≥4）
+        _ => false,
     };
     if first_ok(s) && english_prefix_edit_distance(s, q).is_some_and(|d| d <= 1) {
         return true;
     }
-    // source.match(/[a-z][a-z0-9_.-]*/g) 的每个词：编辑距离恰好为 1
     let mut i = 0;
     while i < s.len() {
         if s[i].is_ascii_lowercase() {
@@ -651,7 +845,6 @@ fn is_english_typo_match(source: &str, query: &str) -> bool {
                 i += 1;
             }
             let word = &s[start..i];
-            // 候选前缀长度 q-1..=q+1 都超过词长时必为 None
             if word.len() + 1 < q.len() || !first_ok(word) {
                 continue;
             }
@@ -665,18 +858,18 @@ fn is_english_typo_match(source: &str, query: &str) -> bool {
     false
 }
 
-fn prefix_matches(value: &str, query: &str) -> bool {
-    if query.is_empty() || value.starts_with(query) {
-        return true;
-    }
-    if query.chars().any(is_cjk) && value.contains(query) {
-        return true;
-    }
-    is_english_typo_match(value, query)
-}
-
+#[inline]
 fn is_abbr_query(q: &str) -> bool {
     q.len() >= 2 && q.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+#[inline]
+fn is_word_start(f: &EnglishFields, i: usize) -> bool {
+    if i < 64 {
+        (f.word_starts_mask64 & (1u64 << i)) != 0
+    } else {
+        f.word_starts.contains(&i)
+    }
 }
 
 fn is_compact_subsequence(f: &EnglishFields, query: &str) -> bool {
@@ -686,7 +879,7 @@ fn is_compact_subsequence(f: &EnglishFields, query: &str) -> bool {
         let mut hit: isize = -1;
         let mut i = (prev + 1) as usize;
         while i < f.compact.len() {
-            if f.compact[i] == ch && (i as isize == prev + 1 || f.word_starts.contains(&i)) {
+            if f.compact[i] == ch && (i as isize == prev + 1 || is_word_start(f, i)) {
                 hit = i as isize;
                 break;
             }
@@ -700,51 +893,180 @@ fn is_compact_subsequence(f: &EnglishFields, query: &str) -> bool {
     true
 }
 
-fn score_english_abbrev(f: &EnglishFields, query: &str) -> u8 {
-    if f.compact.is_empty() || !is_abbr_query(query) {
-        return 0;
-    }
-    if f.initials.starts_with(query) || is_compact_subsequence(f, query) {
-        1
-    } else {
-        0
+/// 预编译词项特征：在 `compile` 阶段一次性算清 CJK / typo / 缩写位图与备注布隆掩码，避免打分循环重复扫描查询串。
+#[derive(Debug, Clone)]
+pub struct CompiledTerm {
+    pub text: String,
+    pub(crate) id: u16,
+    pub(crate) has_cjk: bool,
+    pub(crate) first_cjk_offset: usize,
+    pub(crate) is_typo: bool,
+    pub(crate) is_abbr: bool,
+    pub(crate) abbr_first_bit: u32,
+    pub(crate) abbr_need_mask: u32,
+    pub(crate) abbr_transition_bloom: u64,
+    pub(crate) note_bloom: u64,
+}
+
+impl CompiledTerm {
+    fn new(text: String, id: u16) -> Self {
+        let bytes = text.as_bytes();
+        let first_cjk = text.char_indices().find(|&(_, c)| is_cjk(c)).map(|(i, _)| i);
+        let has_cjk = first_cjk.is_some();
+        let first_cjk_offset = first_cjk.unwrap_or(0);
+        let is_typo = !has_cjk && bytes.len() >= 3 && bytes.iter().all(|&b| is_typo_byte(b));
+        let is_abbr = !has_cjk && is_abbr_query(&text);
+        let (abbr_first_bit, abbr_need_mask, abbr_transition_bloom) = if is_abbr {
+            let mut need = 0u32;
+            for &b in bytes {
+                need |= 1u32 << (b - b'a');
+            }
+            let mut tb = 0u64;
+            for w in bytes.windows(2) {
+                tb |= abbr_pair_bit(w[0], w[1]);
+            }
+            (1u32 << (bytes[0] - b'a'), need, tb)
+        } else {
+            (0, 0, 0)
+        };
+        let note_bloom = byte_bigram_bloom(bytes);
+        Self {
+            text,
+            id,
+            has_cjk,
+            first_cjk_offset,
+            is_typo,
+            is_abbr,
+            abbr_first_bit,
+            abbr_need_mask,
+            abbr_transition_bloom,
+            note_bloom,
+        }
     }
 }
 
-fn score_text(t: &Text, query: &str, strict: bool) -> u8 {
-    if strict {
-        return if t.name == query { 2 } else { 0 };
+#[inline]
+fn prefix_matches_compiled(value: &str, term: &CompiledTerm) -> bool {
+    let q = term.text.as_str();
+    if q.is_empty() || value.starts_with(q) {
+        return true;
     }
-    if prefix_matches(&t.name, query)
-        || prefix_matches(&t.pinyin_name, query)
-        || prefix_matches(&t.pinyin_initials, query)
-    {
+    if term.has_cjk {
+        return value.contains(q);
+    }
+    term.is_typo && is_english_typo_match_prechecked(value, q.as_bytes())
+}
+
+#[inline]
+fn score_text_compiled(t: &Text, term: &CompiledTerm, strict: bool) -> u8 {
+    let q = term.text.as_str();
+    if strict {
+        return if t.name == q { 2 } else { 0 };
+    }
+    if q.is_empty() {
         return 2;
     }
-    score_english_abbrev(&t.english, query)
+    // 1) 快速前缀短路：仅在派生拼音与原文不同时比对拼音，省去纯英文重复扫描
+    if t.name.starts_with(q) {
+        return 2;
+    }
+    if !term.has_cjk || t.pinyin_has_cjk {
+        if (t.initials_differs && t.pinyin_initials.starts_with(q))
+            || (t.pinyin_differs && t.pinyin_name.starts_with(q))
+        {
+            return 2;
+        }
+    }
+    // 2) CJK 子串匹配：含 CJK 的查询词不可能命中纯 ASCII 拼音或英文缩写/typo
+    if term.has_cjk {
+        if t.name.contains(q)
+            || (t.pinyin_has_cjk
+                && ((t.pinyin_differs && t.pinyin_name.contains(q))
+                    || (t.initials_differs && t.pinyin_initials.contains(q))))
+        {
+            return 2;
+        }
+        return 0;
+    }
+    // 3) 英文编辑距离 ≤ 1 容错
+    if term.is_typo {
+        let qb = q.as_bytes();
+        if is_english_typo_match_prechecked(&t.name, qb)
+            || (t.pinyin_differs && is_english_typo_match_prechecked(&t.pinyin_name, qb))
+            || (t.initials_differs && is_english_typo_match_prechecked(&t.pinyin_initials, qb))
+        {
+            return 2;
+        }
+    }
+    // 4) 英文首字母缩写与连写子序列（三重位图：首字母 + 全字母集 + 相邻转移布隆）
+    if term.is_abbr {
+        let f = &t.english;
+        if (f.initials_mask & term.abbr_first_bit != 0)
+            && (f.compact_mask & term.abbr_need_mask == term.abbr_need_mask)
+            && (f.transition_bloom & term.abbr_transition_bloom == term.abbr_transition_bloom)
+            && f.compact.len() >= q.len()
+            && (f.initials.starts_with(q) || is_compact_subsequence(f, q))
+        {
+            return 1;
+        }
+    }
+    0
 }
 
-fn score_name(e: &Entry, query: &str, strict: bool) -> u8 {
-    let mut score = score_text(&e.name, query, strict);
+#[inline]
+fn score_arc_text(
+    t: &Arc<Text>,
+    term: &CompiledTerm,
+    strict: bool,
+    memo: &mut FastMap<(usize, u16), u8>,
+) -> u8 {
+    // 仅对跨多条目共享的 `Arc<Text>`（如标签、同名项）写入记忆表；
+    // 独享名称（`strong_count <= 2`，即索引字典 + 当前 Entry）直接计算，零哈希表写入与扩容开销。
+    if Arc::strong_count(t) <= 2 {
+        return score_text_compiled(t, term, strict);
+    }
+    let key = (Arc::as_ptr(t) as usize, term.id);
+    if let Some(&cached) = memo.get(&key) {
+        return cached;
+    }
+    let s = score_text_compiled(t, term, strict);
+    memo.insert(key, s);
+    s
+}
+
+#[inline]
+fn score_name(
+    e: &Entry,
+    term: &CompiledTerm,
+    strict: bool,
+    memo: &mut FastMap<(usize, u16), u8>,
+) -> u8 {
+    let mut score = score_arc_text(&e.name, term, strict, memo);
     if score != 2 {
         if let Some(alias) = &e.alias {
-            score = score.max(score_text(alias, query, strict));
+            score = score.max(score_arc_text(alias, term, strict, memo));
         }
     }
     if strict || score == 2 {
         return score;
     }
-    if prefix_matches(&e.path_without_drive, query) {
+    if prefix_matches_compiled(&e.path_without_drive, term) {
         2
     } else {
         score
     }
 }
 
-fn score_tag(e: &Entry, query: &str, strict: bool) -> u8 {
+#[inline]
+fn score_tag(
+    e: &Entry,
+    term: &CompiledTerm,
+    strict: bool,
+    memo: &mut FastMap<(usize, u16), u8>,
+) -> u8 {
     let mut best = 0;
     for t in &e.tags {
-        let s = score_text(t, query, strict);
+        let s = score_arc_text(t, term, strict, memo);
         if s == 2 {
             return 2;
         }
@@ -756,13 +1078,16 @@ fn score_tag(e: &Entry, query: &str, strict: bool) -> u8 {
 // ------------------------------------------------------------------ 编译与执行
 
 pub enum Scorer {
-    Term { queries: Vec<String>, strict: bool },
+    Term {
+        queries: Vec<CompiledTerm>,
+        strict: bool,
+    },
     And(Box<Scorer>, Box<Scorer>),
     Or(Box<Scorer>, Box<Scorer>),
     Exclude(Box<Scorer>, Box<Scorer>),
 }
 
-fn compile_expr(expr: Expr, syn: &Synonyms) -> Scorer {
+fn compile_expr(expr: Expr, syn: &Synonyms, next_id: &mut u16) -> Scorer {
     match expr {
         Expr::Term { value, strict } => {
             let raw = if strict {
@@ -770,45 +1095,56 @@ fn compile_expr(expr: Expr, syn: &Synonyms) -> Scorer {
             } else {
                 syn.expand(&value)
             };
-            Scorer::Term {
-                queries: raw.iter().map(|q| normalize(q)).collect(),
-                strict,
-            }
+            let queries = raw
+                .into_iter()
+                .map(|q| {
+                    let id = *next_id;
+                    *next_id = next_id.wrapping_add(1);
+                    CompiledTerm::new(normalize(&q), id)
+                })
+                .collect();
+            Scorer::Term { queries, strict }
         }
         Expr::And(l, r) => Scorer::And(
-            Box::new(compile_expr(*l, syn)),
-            Box::new(compile_expr(*r, syn)),
+            Box::new(compile_expr(*l, syn, next_id)),
+            Box::new(compile_expr(*r, syn, next_id)),
         ),
         Expr::Or(l, r) => Scorer::Or(
-            Box::new(compile_expr(*l, syn)),
-            Box::new(compile_expr(*r, syn)),
+            Box::new(compile_expr(*l, syn, next_id)),
+            Box::new(compile_expr(*r, syn, next_id)),
         ),
         Expr::Exclude(l, r) => Scorer::Exclude(
-            Box::new(compile_expr(*l, syn)),
-            Box::new(compile_expr(*r, syn)),
+            Box::new(compile_expr(*l, syn, next_id)),
+            Box::new(compile_expr(*r, syn, next_id)),
         ),
     }
 }
 
 impl Scorer {
-    fn score(&self, e: &Entry, mode: Mode) -> u8 {
+    fn score(&self, e: &Entry, mode: Mode, memo: &mut FastMap<(usize, u16), u8>) -> u8 {
         match self {
             Scorer::Term { queries, strict } => {
                 let strict = *strict;
                 let mut best = 0;
                 for term in queries {
-                    if term.is_empty() {
+                    if term.text.is_empty() {
                         return 2;
                     }
                     let mut s = if mode == Mode::Tag {
-                        score_tag(e, term, strict)
+                        score_tag(e, term, strict, memo)
                     } else {
-                        score_name(e, term, strict)
+                        score_name(e, term, strict, memo)
                     };
                     if mode == Mode::All && s != 2 {
-                        s = s.max(score_tag(e, term, strict));
+                        s = s.max(score_tag(e, term, strict, memo));
                     }
-                    if mode == Mode::All && s == 0 && !strict && e.note.contains(term.as_str()) {
+                    if mode == Mode::All
+                        && s == 0
+                        && !strict
+                        && !e.note.is_empty()
+                        && (e.note_bloom & term.note_bloom) == term.note_bloom
+                        && e.note.contains(term.text.as_str())
+                    {
                         s = 1;
                     }
                     if s == 2 {
@@ -819,24 +1155,24 @@ impl Scorer {
                 best
             }
             Scorer::And(l, r) => {
-                let left = l.score(e, mode);
+                let left = l.score(e, mode, memo);
                 if left == 0 {
                     0
                 } else {
-                    left.min(r.score(e, mode))
+                    left.min(r.score(e, mode, memo))
                 }
             }
             Scorer::Or(l, r) => {
-                let left = l.score(e, mode);
+                let left = l.score(e, mode, memo);
                 if left == 2 {
                     2
                 } else {
-                    left.max(r.score(e, mode))
+                    left.max(r.score(e, mode, memo))
                 }
             }
             Scorer::Exclude(l, r) => {
-                let left = l.score(e, mode);
-                if left > 0 && r.score(e, mode) == 0 {
+                let left = l.score(e, mode, memo);
+                if left > 0 && r.score(e, mode, memo) == 0 {
                     left
                 } else {
                     0
@@ -865,9 +1201,10 @@ pub fn compile(query: &str, mode: Mode, syn: &Synonyms) -> Query {
     if tokens.is_empty() {
         return Query::All;
     }
+    let mut next_id = 0u16;
     match (Parser { tokens, index: 0 }).parse_exclude() {
         None => Query::All,
-        Some(expr) => Query::Expr(compile_expr(expr, syn), mode),
+        Some(expr) => Query::Expr(compile_expr(expr, syn, &mut next_id), mode),
     }
 }
 
@@ -895,9 +1232,11 @@ where
         Query::All => entries.into_iter().collect(),
         Query::Nothing => Vec::new(),
         Query::Expr(scorer, mode) => {
+            let mut memo: FastMap<(usize, u16), u8> =
+                HashMap::with_capacity_and_hasher(64, BuildHasherDefault::default());
             let mut buckets: [Vec<&'a Entry>; 4] = Default::default();
             for e in entries {
-                let s = scorer.score(e, *mode);
+                let s = scorer.score(e, *mode, &mut memo);
                 if s == 0 {
                     continue;
                 }
