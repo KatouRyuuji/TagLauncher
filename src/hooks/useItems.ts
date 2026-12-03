@@ -223,7 +223,7 @@ export function useItems() {
         if (args.refreeze) pendingRefreezeRef.current = false;
         settle();
         if (seq !== viewSeqRef.current) return;
-        store.setIds(res.ids);
+        store.setIds(res.ids, res.items);
         setViewMeta({ browseDir: res.browseDir, libraryTotal: res.libraryTotal, cabinetId: args.cabinetId ?? null, query: args.query });
         setLoadError(null);
         if (args.query) markSearchResult(args.query, res.ids.length);

@@ -158,9 +158,14 @@ export class ItemStore {
     };
   }
 
-  setIds(ids: readonly number[]) {
+  setIds(ids: readonly number[], primed?: readonly ItemWithTags[]) {
     this.ids = ids;
     this.index = new Map(ids.map((id, i) => [id, i] as const));
+    if (primed && primed.length > 0) {
+      for (const item of primed) this.put(item);
+      this.trim();
+      this.fetchedItems += primed.length;
+    }
     this.emit();
     this.scheduleWarm();
   }

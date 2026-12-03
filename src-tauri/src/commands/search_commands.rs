@@ -206,8 +206,11 @@ pub struct ViewQueryArgs {
     pub refreeze: bool,
 }
 
-/// 主窗当前视图的全部 ID（已筛选排序；搜索时按命中排序）。对象数据由前端按可视区间经
-/// `get_items_page` 分页取，总数、全选、批量与定位都基于这份 ID。
+/// 主窗当前视图的全部 ID（已筛选排序；搜索时按命中排序），并附带首页对象。
+/// 总数、全选、批量与定位仍基于这份 ID；后续页仍经 `get_items_page` 取。
+/// 首页条数与前端 `PAGE_SIZE`（50）对齐，asset 放行与可视页相同（只放行卡片直接显示的路径）。
+const VIEW_FIRST_PAGE: usize = 50;
+
 #[tauri::command(async)]
 pub fn view_query(
     app: AppHandle,
@@ -217,7 +220,14 @@ pub fn view_query(
 ) -> Result<ViewResponse, String> {
     let ro = db.read_conn()?;
     let req = view_request(ro.conn(), args)?;
-    index.view(ro.conn(), &req, &synonyms_loader(&app))
+    let loader = synonyms_loader(&app);
+    let mut resp = index.view(ro.conn(), &req, &loader)?;
+    let first: Vec<i64> = resp.ids.iter().copied().take(VIEW_FIRST_PAGE).collect();
+    if !first.is_empty() {
+        resp.items = index.items_page(ro.conn(), &first, &loader)?;
+        crate::services::asset_scope::allow_items_for_cards(&app, &resp.items);
+    }
+    Ok(resp)
 }
 
 /// 主窗 typeahead：在与 `view_query` 同参数的视图里找名称（小写）前缀/子串命中的首项。

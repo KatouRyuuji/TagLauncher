@@ -384,6 +384,8 @@ export interface ViewQueryResult {
   ids: number[];
   browseDir: string | null;
   libraryTotal: number;
+  /** 首页对象（与 get_items_page 可视页同形、至多 50 条）；缺省时仍按页取 */
+  items?: ItemWithTags[];
 }
 
 /** 主窗当前视图的全部 ID（已筛选排序；搜索时为命中顺序）。 */

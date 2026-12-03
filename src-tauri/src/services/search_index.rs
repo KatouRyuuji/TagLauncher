@@ -459,6 +459,9 @@ pub struct ViewResponse {
     pub browse_dir: Option<String>,
     /// 库内对象总数（空库判定）
     pub library_total: usize,
+    /// 首页对象（与 `get_items_page` 可视页同形）。由 `view_query` 命令填充；`view()` 本身不组装。
+    #[serde(default)]
+    pub items: Vec<ItemWithTags>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -617,6 +620,7 @@ impl SearchIndex {
             ids,
             browse_dir,
             library_total: inner.views.len(),
+            items: Vec::new(),
         })
     }
 
