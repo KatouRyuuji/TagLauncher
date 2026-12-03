@@ -6,6 +6,8 @@ import { ArrowDown, ArrowUp } from "lucide-react";
 import type { ItemViewProps, ItemWithTags } from "../types";
 import { ItemPlaceholder, useLoadedRowHeight } from "./ItemPlaceholder";
 import { useViewData } from "../hooks/useViewData";
+import { useEarlyEnsureRange } from "../hooks/useEarlyEnsureRange";
+import { visibleRowRange } from "../lib/visibleRange";
 import { useAppStore } from "../stores/appStore";
 import { scaledRowEstimate } from "../lib/uiFontScale";
 import { isHeaderSortActive, isHeaderSortDesc, toggleHeaderSort, type ListHeaderColumn } from "../lib/itemQuery";
@@ -246,6 +248,21 @@ export function ItemListView({
   useLayoutEffect(() => {
     viewRef.current = view;
   });
+  const rowHeightRef = useRef(loadedRowHeight);
+  const countRef = useRef(count);
+  rowHeightRef.current = loadedRowHeight;
+  countRef.current = count;
+  useEarlyEnsureRange(
+    scrollRef,
+    () => {
+      const el = scrollRef.current;
+      const rowH = rowHeightRef.current;
+      if (!el || !(rowH > 0)) return null;
+      const { start, end } = visibleRowRange(el.scrollTop, el.clientHeight, rowH, 6, countRef.current);
+      return { start, end };
+    },
+    (start, end) => viewRef.current.ensureRange(start, end),
+  );
   // getItemKey 是虚拟器测量表的 memo 依赖：保持引用稳定，免得每次渲染重算全部行
   const getRowKey = useCallback((index: number) => ids[index] ?? index, [ids]);
   // F19：测过的行按实测值估算（见 lib/virtualMeasure.ts 根因说明）

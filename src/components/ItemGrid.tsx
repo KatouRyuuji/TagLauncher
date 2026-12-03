@@ -1,6 +1,8 @@
 import type { ItemViewProps, ItemWithTags } from "../types";
 import { ItemPlaceholder, useLoadedRowHeight } from "./ItemPlaceholder";
 import { useViewData } from "../hooks/useViewData";
+import { useEarlyEnsureRange } from "../hooks/useEarlyEnsureRange";
+import { visibleRowRange } from "../lib/visibleRange";
 import { ItemCard } from "./ItemCard";
 import { WorkspaceEmptyState } from "./WorkspaceEmptyState";
 import { WorkspaceSkeleton } from "./WorkspaceSkeleton";
@@ -284,6 +286,24 @@ export function ItemGrid({
     lanesRef.current = lanes;
     fewResultsRef.current = fewResults;
   });
+  const rowHeightRef = useRef(loadedRowHeight);
+  const rowCountRef = useRef(rowCount);
+  rowHeightRef.current = loadedRowHeight;
+  rowCountRef.current = rowCount;
+  // 捕获阶段先按行高估算取页：远距离跳转不必等虚拟器算完 50k 行 range 再发 IPC。
+  useEarlyEnsureRange(
+    scrollRef,
+    () => {
+      if (fewResultsRef.current) return null;
+      const el = scrollRef.current;
+      const rowH = rowHeightRef.current;
+      if (!el || !(rowH > 0)) return null;
+      const n = Math.max(1, lanesRef.current);
+      const { start, end } = visibleRowRange(el.scrollTop, el.clientHeight, rowH, gridOverscanRows(n), rowCountRef.current);
+      return { start: start * n, end: end * n };
+    },
+    (start, end) => viewRef.current.ensureRange(start, end),
+  );
   // getItemKey 是虚拟器测量表的 memo 依赖：每次渲染换新函数会让它把全部行重算一遍（50k 时每次取页到达都付一次）
   const getRowKey = useCallback((index: number) => {
     const first = ids[index * lanes];
