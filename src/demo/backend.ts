@@ -1056,8 +1056,15 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
         items: hits.slice(0, limit).map((id) => withTags(byId.get(id)!)),
       };
     }
-    case "view_query":
-      return demoViewQuery(args.args);
+    case "view_query": {
+      const result = demoViewQuery(args.args);
+      const byId = new Map(state.items.map((item) => [item.id, item] as const));
+      const items = result.ids.slice(0, 50).flatMap((id) => {
+        const item = byId.get(id);
+        return item ? [withTags(item)] : [];
+      });
+      return { ...result, items };
+    }
     case "view_typeahead": {
       const text = str(args.text);
       const { ids: viewIds } = demoViewQuery(args.args);

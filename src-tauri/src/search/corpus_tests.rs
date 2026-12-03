@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
+use super::accel::Accel;
 use super::engine::{self, Entry, EntrySource, Mode, Synonyms, Text};
 use super::pinyin;
 
@@ -176,4 +177,120 @@ fn search_matches_ts_implementation() {
         failures.len(),
         failures.join("; ")
     );
+}
+
+fn ids_of(hits: Vec<&Entry>) -> Vec<i64> {
+    hits.into_iter().map(|e| e.id).collect()
+}
+
+fn run_accel(query: &engine::Query, entries: &[Entry], accel: &Accel) -> Vec<i64> {
+    match accel.candidates(query, entries.len()) {
+        None => ids_of(engine::run(query, entries)),
+        Some(ids) => ids_of(engine::run_candidates(
+            query,
+            ids.iter().map(|&i| &entries[i as usize]),
+        )),
+    }
+}
+
+#[test]
+fn accel_matches_linear_scan_on_corpus() {
+    let corpus: SearchCorpus =
+        serde_json::from_str(include_str!("../../tests/fixtures/search_corpus.json")).unwrap();
+    let syn = Synonyms::from_groups(&corpus.synonyms);
+    let entries = build_entries(&corpus.items);
+    let accel = Accel::build(&entries);
+    let mut failures = Vec::new();
+    let mut check = |mode: &str, q: &str| {
+        let compiled = engine::compile(q, Mode::parse(mode), &syn);
+        let linear = ids_of(engine::run(&compiled, &entries));
+        let got = run_accel(&compiled, &entries, &accel);
+        if got != linear {
+            failures.push(format!(
+                "[{mode}] {q:?}: accel {got:?} vs linear {linear:?}"
+            ));
+        }
+    };
+    for c in &corpus.cases {
+        check(&c.mode, &c.q);
+    }
+    for c in &corpus.pipeline_cases {
+        check(&c.mode, &c.q);
+    }
+    assert!(
+        failures.is_empty(),
+        "{} 条加速与线性不一致，前 20 条：\n{}",
+        failures.len(),
+        failures[..failures.len().min(20)].join("\n")
+    );
+}
+
+#[test]
+fn accel_matches_linear_scan_on_large_word_list() {
+    const WORDS: [&str; 16] = [
+        "note", "repo", "vscode", "gl", "xm", "sj", "alpha", "beta", "gamma", "delta", "report",
+        "image", "folder", "script", "video", "audio",
+    ];
+    let items: Vec<CorpusItem> = (0..8_000)
+        .map(|i| {
+            let w = WORDS[i % WORDS.len()];
+            CorpusItem {
+                id: i as i64 + 1,
+                name: format!("{w} {i:05}.txt"),
+                path: format!("C:\\lib\\{w}\\{i:05}.txt"),
+                item_type: "text".into(),
+                alias: None,
+                note: if i % 17 == 0 {
+                    Some(format!("memo {w}"))
+                } else {
+                    None
+                },
+                is_favorite: i % 11 == 0,
+                is_missing: i % 29 == 0,
+                tags: vec![],
+            }
+        })
+        .collect();
+    let entries = build_entries(&items);
+    let accel = Accel::build(&entries);
+    let syn = Synonyms::from_groups(&[]);
+    let queries = [
+        "",
+        "note",
+        "repo",
+        "gl",
+        "v",
+        "vsc",
+        "re",
+        "xmw",
+        "sj",
+        "report",
+        "中",
+        "alpha && beta",
+        "note || repo",
+        "note !! repo",
+        "@note",
+    ];
+    let mut failures = Vec::new();
+    for q in queries {
+        let compiled = engine::compile(q, Mode::All, &syn);
+        let t0 = std::time::Instant::now();
+        let linear = ids_of(engine::run(&compiled, &entries));
+        let linear_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        let got = run_accel(&compiled, &entries, &accel);
+        let accel_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "accel vs linear q={q:?} n={} linear={linear_ms:.2}ms accel={accel_ms:.2}ms",
+            linear.len()
+        );
+        if got != linear {
+            failures.push(format!(
+                "{q:?} accel {} vs linear {}",
+                got.len(),
+                linear.len()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "大语料不一致：{}", failures.join("; "));
 }

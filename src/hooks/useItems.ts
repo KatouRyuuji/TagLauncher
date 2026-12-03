@@ -3,8 +3,9 @@ import { autoRelocateFailureNotice } from "../lib/relocateScan";
 import { onExternalDataChanged, onWindowDataWritten } from "../lib/dataSync";
 import { useAppStore } from "../stores/appStore";
 import * as db from "../lib/db";
-import { expandForTagFilter } from "../lib/tagFilter";
 import { buildDescendantsMap } from "../lib/tagGraph";
+import { buildViewQueryArgs } from "../lib/viewArgs";
+import { adoptBootViewQuery } from "../lib/viewQueryBootstrap";
 import { ItemStore, pageUsesCardAssetScope } from "../lib/itemView";
 import type { AddItemsContext } from "../lib/db";
 import { notifyItemLaunched, notifyItemsChanged, notifyCabinetItemsChanged } from "../lib/modApi";
@@ -46,11 +47,34 @@ function getPathDisplayName(path: string) {
 
 const EMPTY_IDS: number[] = [];
 
+/** 柜树在首次水合后的变化代数。首份快照只锁存，不 bump，避免启动时丢掉在途首屏查询。 */
+function useCabinetTreeEpoch(scope: db.ViewQueryArgs["scope"], cabinetTreeKey: string, cabinetsHydrated: boolean): number {
+  const [epoch, setEpoch] = useState(0);
+  const latched = useRef<string | null>(null);
+  useEffect(() => {
+    if (scope !== "cabinet") {
+      latched.current = null;
+      return;
+    }
+    if (!cabinetsHydrated) return;
+    if (latched.current === null) {
+      latched.current = cabinetTreeKey;
+      return;
+    }
+    if (latched.current !== cabinetTreeKey) {
+      latched.current = cabinetTreeKey;
+      setEpoch((n) => n + 1);
+    }
+  }, [scope, cabinetsHydrated, cabinetTreeKey]);
+  return epoch;
+}
+
 /**
  * 主窗对象视图（分页）：视图的全部 ID 由后端 view_query 给出（筛选、排序、搜索、目录浏览、
  * 冻结排序键都在 Rust，src-tauri/src/view），对象数据经 ItemStore 按可视区间分页取并有上限缓存。
  * 前端不再持有全量对象：总数 / 全选 / 批量 / 定位基于 ID，需要对象本体时 view.load(ids)。
  */
+
 export function useItems() {
   const searchQuery = useAppStore((state) => state.searchQuery);
   const searchMode = useAppStore((state) => state.searchMode);
@@ -78,6 +102,8 @@ export function useItems() {
   const tagFilterMode = useAppStore((state) => state.tagFilterMode);
   const cabinetOnlySelf = useAppStore((state) => state.cabinetOnlySelf);
   // 父柜视图成员 = 本柜 ∪ 子孙柜：柜的父子关系变化（拖入/移出子柜、删柜上移）时须重查
+  const cabinets = useAppStore((state) => state.cabinets);
+  const cabinetsHydrated = useAppStore((state) => state.cabinetsHydrated);
   const cabinetTreeKey = useAppStore((state) => state.cabinets.map((c) => `${c.id}:${c.parent_id ?? ""}`).join(","));
   const deferredSearchQuery = useDeferredValue(searchQuery);
 
@@ -165,34 +191,46 @@ export function useItems() {
 
   // ---------------------------------------------------------------- 视图查询
   const descendantsMap = useMemo(() => buildDescendantsMap(tagRelations), [tagRelations]);
-  const hasSearchQuery = deferredSearchQuery.trim().length > 0;
-  const scope: db.ViewQueryArgs["scope"] = showFavorites ? "favorites" : showRecent ? "recent" : selectedCabinetId !== null ? "cabinet" : "all";
-  const viewArgs = useMemo((): Omit<db.ViewQueryArgs, "refreeze"> => {
-    const expand = expandForTagFilter(tagFilterMode !== "direct", descendantsMap);
-    const group = (id: number) => (expand ? [...expand(id)] : [id]);
-    return {
-      scope,
-      cabinetId: scope === "cabinet" ? selectedCabinetId : null,
-      cabinetOnlySelf: scope === "cabinet" && cabinetOnlySelf,
-      selectedGroups: selectedTagIds.map(group),
-      excludedGroups: excludedTagIds.map(group),
-      typeFilter,
-      hideMissing,
-      sortMode,
-      showNestedContents,
-      libraryBrowseRoot,
-      libraryBrowseDir,
-      cabinetDir: linkedFolder !== null ? cabinetDir : null,
-      cabinetFlat,
-      query: hasSearchQuery ? deferredSearchQuery : "",
-      mode: searchMode,
-    };
-    // linkedFolder：关联/解除后柜成员整体变化，需重查；cabinetTreeKey：子柜增减改变父柜并集
-  }, [scope, selectedCabinetId, cabinetOnlySelf, cabinetTreeKey, selectedTagIds, excludedTagIds, tagFilterMode, descendantsMap, typeFilter, hideMissing, sortMode, showNestedContents, libraryBrowseRoot, libraryBrowseDir, linkedFolder, cabinetDir, cabinetFlat, hasSearchQuery, deferredSearchQuery, searchMode]);
+  const viewArgs = useMemo(
+    (): Omit<db.ViewQueryArgs, "refreeze"> =>
+      buildViewQueryArgs({
+        searchQuery: deferredSearchQuery,
+        searchMode,
+        selectedTagIds,
+        excludedTagIds,
+        selectedCabinetId,
+        cabinets,
+        cabinetDir,
+        cabinetFlat,
+        showFavorites,
+        showRecent,
+        sortMode,
+        typeFilter,
+        hideMissing,
+        showNestedContents,
+        libraryBrowseRoot,
+        libraryBrowseDir,
+        tagRelations,
+        tagFilterMode,
+        cabinetOnlySelf,
+      }),
+    // linkedFolder 已由 cabinets + selectedCabinetId 进入参数（有关联路径才带 cabinetDir）
+    [deferredSearchQuery, searchMode, selectedTagIds, excludedTagIds, selectedCabinetId, cabinets, cabinetDir, cabinetFlat, showFavorites, showRecent, sortMode, typeFilter, hideMissing, showNestedContents, libraryBrowseRoot, libraryBrowseDir, tagRelations, tagFilterMode, cabinetOnlySelf],
+  );
+  const scope: db.ViewQueryArgs["scope"] = viewArgs.scope;
   const viewArgsRef = useRef(viewArgs);
   useEffect(() => {
     viewArgsRef.current = viewArgs;
   }, [viewArgs]);
+  // 只用语义化参数触发查询：启动时 tags/relations/cabinets 到达会换掉 descendantsMap /
+  // cabinetTreeKey 引用，但默认「全部」视图的后端参数不变。若因引用变化重发，
+  // 在途的首屏 view_query 会被 latestOnly 丢掉，首屏要再等一轮。
+  // 柜视图例外：父柜成员含子孙，树变化时 cabinetId 等参数不变，仍须重查。
+  const viewArgsKey = JSON.stringify(viewArgs);
+  // 柜视图：父柜成员含子孙，树变化时参数里的 cabinetId 不变，仍须重查。
+  // 但「空列表 → 侧栏首份快照」只是水合，首屏 view_query 已按 cabinetId 让后端从 SQLite 算成员，不重发。
+  const cabinetTreeEpoch = useCabinetTreeEpoch(scope, cabinetTreeKey, cabinetsHydrated);
+  const [listReady, setListReady] = useState(false);
   /** 视图内名称跳转（typeahead）：后端在同一组视图参数下找，不重拍冻结键 */
   const typeahead = useCallback(
     (text: string) => db.viewTypeahead({ ...viewArgsRef.current, refreeze: false }, text),
@@ -210,20 +248,22 @@ export function useItems() {
     const seq = ++viewSeqRef.current;
     if (queriedScopeRef.current !== scopeKey) pendingRefreezeRef.current = true;
     queriedScopeRef.current = scopeKey;
-    const args = { ...viewArgs, refreeze: pendingRefreezeRef.current };
+    const args = { ...viewArgsRef.current, refreeze: pendingRefreezeRef.current };
     const epoch = reloadEpoch;
     const settle = () => {
       const waiters = reloadWaitersRef.current;
       reloadWaitersRef.current = waiters.filter((w) => w.epoch > epoch);
       for (const w of waiters) if (w.epoch <= epoch) w.resolve();
     };
-    runView(args)
+    const boot = dataEpoch === 0 && reloadEpoch === 0 ? adoptBootViewQuery(args) : null;
+    const started = boot ?? runView(args);
+    started
       .then((res) => {
         if (res === SKIPPED) return;
         if (args.refreeze) pendingRefreezeRef.current = false;
         settle();
         if (seq !== viewSeqRef.current) return;
-        store.setIds(res.ids);
+        store.setIds(res.ids, res.items);
         setViewMeta({ browseDir: res.browseDir, libraryTotal: res.libraryTotal, cabinetId: args.cabinetId ?? null, query: args.query });
         setLoadError(null);
         if (args.query) markSearchResult(args.query, res.ids.length);
@@ -237,17 +277,22 @@ export function useItems() {
         showToast(args.query ? `搜索失败：${detail}` : `加载对象列表失败：${detail}`, "error");
       })
       .finally(() => {
-        if (seq === viewSeqRef.current) setLoading(false);
+        if (seq === viewSeqRef.current) {
+          setLoading(false);
+          setListReady(true);
+        }
       });
-  }, [viewArgs, scopeKey, reloadEpoch, dataEpoch, runView, store]);
+  }, [viewArgsKey, cabinetTreeEpoch, scopeKey, reloadEpoch, dataEpoch, runView, store]);
 
   // 侧栏标签计数与单击筛选同一口径：父标签并入后代
   const tagGroups = useMemo(
     (): [number, number[]][] => tagList.map((tag) => [tag.id, [...(descendantsMap.get(tag.id) ?? new Set([tag.id]))]]),
     [tagList, descendantsMap],
   );
-  // 首屏后预建搜索索引已由 view_query 完成（同一索引）；计数与失效提示
+  // 搜索加速表由首屏采样完成后的 search_warm 预建（见 mainPerf），这里只拉计数与失效提示。
+  // 等首屏 view_query 完成后再拉：library_stats 会在索引锁上走完全库，与首屏抢锁会拖慢首卡出现。
   useEffect(() => {
+    if (!listReady) return;
     let cancelled = false;
     void db.libraryStats(tagGroups)
       .then(async (next) => {
@@ -272,7 +317,7 @@ export function useItems() {
     return () => {
       cancelled = true;
     };
-  }, [dataEpoch, store, tagGroups]);
+  }, [listReady, dataEpoch, store, tagGroups]);
 
   useEffect(() => {
     let cancelled = false;

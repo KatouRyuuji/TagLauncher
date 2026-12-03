@@ -9,16 +9,14 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
-import { observeFirstItemPaint } from "./lib/startupTiming";
-// 本地打包字体（OFL）：UI = Noto Sans SC（可变字重）、正文 = LXGW WenKai（仅 regular，
-// 约 4.6MB 分片按 unicode-range 按需加载）、等宽 = Cascadia Code（latin 子集）
+import { loadSecondaryFonts } from "./lib/secondaryFonts";
+// UI 字体必须在首卡之前：卡片/侧栏用 Noto Sans SC。正文与等宽见 loadSecondaryFonts。
 import "@fontsource-variable/noto-sans-sc";
-import "lxgw-wenkai-webfont/lxgwwenkai-regular.css";
-import "@fontsource/cascadia-code/latin-400.css";
 import "./index.css";
 
-// 冷启动计时终点（E2E 用）：须在首次渲染前开始观察
-observeFirstItemPaint();
+// 空库没有首卡标记：稍后再加载正文/等宽字体，避免在等待首屏查询的空闲间隙抢主线程。
+window.addEventListener("tl:first-items-marked", () => loadSecondaryFonts(), { once: true });
+window.setTimeout(() => loadSecondaryFonts(), 4000);
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

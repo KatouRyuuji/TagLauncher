@@ -35,6 +35,18 @@ test("按页对齐补取可视区间，已缓存的页不重取；可视页先�
   assert.deepEqual(b.calls.slice(3).map((c) => [c[0], c.length]), [[251, 50], [201, 100]], "跳转：可视页在前，上一页与下一页合并在后");
 });
 
+test("setIds 可附带首页对象：立刻能读到 at(0)，ensureRange 不再为首页发取页", async () => {
+  const b = backend(200);
+  const store = new ItemStore(b.fetch);
+  const primed = Array.from({ length: PAGE_SIZE }, (_, i) => make(i + 1));
+  store.setIds(Array.from({ length: 200 }, (_, i) => i + 1), primed);
+  assert.equal(store.getSnapshot().at(0)?.id, 1);
+  assert.equal(store.fetchedItems, PAGE_SIZE);
+  store.ensureRange(0, 30);
+  await tick();
+  assert.deepEqual(b.calls.map((c) => [c[0], c.length]), [[51, PAGE_SIZE]], "首页已在，只预取下一页");
+});
+
 test("取页到达只通知数据订阅者、不换视图快照；ID/写入变化换快照", async () => {
   const b = backend(100);
   const store = new ItemStore(b.fetch);
