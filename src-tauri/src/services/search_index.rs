@@ -74,12 +74,73 @@ impl Record {
     }
 }
 
+/// 归一化路径哈希索引：64 位 FNV-1a 映射首个槽位（冲突或同路径多行落入 overflow），
+/// 让预览路径归属核对在 O(路径深度) ~5 次常数哈希查找内完成。
+#[derive(Default)]
+struct PathLookup {
+    primary: HashMap<u64, u32>,
+    overflow: HashMap<u64, Vec<u32>>,
+}
+
+#[inline]
+fn hash_norm_path_bytes(raw: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in raw {
+        let nb = if b == b'/' { b'\\' } else { b.to_ascii_lowercase() };
+        h ^= nb as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+impl PathLookup {
+    fn build(records: &[Record]) -> Self {
+        let mut primary = HashMap::with_capacity(records.len());
+        let mut overflow: HashMap<u64, Vec<u32>> = HashMap::new();
+        for (idx, rec) in records.iter().enumerate() {
+            let trimmed = rec.path.trim().trim_end_matches(['\\', '/']).as_bytes();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let h = hash_norm_path_bytes(trimmed);
+            let slot = idx as u32;
+            if let std::collections::hash_map::Entry::Vacant(v) = primary.entry(h) {
+                v.insert(slot);
+            } else {
+                overflow.entry(h).or_default().push(slot);
+            }
+        }
+        Self { primary, overflow }
+    }
+
+    #[inline]
+    fn find_matching<F>(&self, hash: u64, mut pred: F) -> Option<usize>
+    where
+        F: FnMut(usize) -> bool,
+    {
+        let first = *self.primary.get(&hash)? as usize;
+        if pred(first) {
+            return Some(first);
+        }
+        if let Some(rest) = self.overflow.get(&hash) {
+            for &idx in rest {
+                let i = idx as usize;
+                if pred(i) {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+}
+
 /// 不可变只读快照：一旦构建完成即可在锁外跨线程无竞争并发读取。
 struct Snapshot {
     entries: Arc<Vec<Entry>>,
     views: Arc<Vec<ViewEntry>>,
     names_lower: Arc<Vec<Box<str>>>,
     records: Arc<Vec<Record>>,
+    path_lookup: Arc<PathLookup>,
     tag_info: Arc<HashMap<i64, Tag>>,
     pos: Arc<HashMap<i64, usize>>,
     synonyms: Arc<Synonyms>,
@@ -230,6 +291,7 @@ impl Inner {
             views: Arc::clone(&prev.views),
             names_lower: Arc::clone(&prev.names_lower),
             records: Arc::clone(&prev.records),
+            path_lookup: Arc::clone(&prev.path_lookup),
             tag_info: Arc::clone(&prev.tag_info),
             pos: Arc::clone(&prev.pos),
             synonyms: Arc::clone(syn),
@@ -366,6 +428,7 @@ impl Inner {
             self.accel_building_sig = None;
         }
 
+        let path_lookup = Arc::new(PathLookup::build(&records));
         let entries = Arc::new(entries);
         let views = Arc::new(views);
         let names_lower = Arc::new(names_lower);
@@ -426,6 +489,7 @@ impl Inner {
             views,
             names_lower,
             records,
+            path_lookup,
             tag_info,
             pos,
             synonyms: Arc::clone(syn),
@@ -935,6 +999,62 @@ impl SearchIndex {
             search_ms,
             assemble_ms,
         })
+    }
+
+    /// 核对预览或打开的目标路径是否属于库内已登记对象（等于某对象路径，或落在某已登记文件夹对象之下）。
+    /// 直接在无锁内存快照上做零分配字节比对与 O(1) 分隔符剪枝，免除 50,000 行全表 SQL 扫描与写库锁竞争。
+    pub fn registered_preview_owner(
+        &self,
+        conn: &Connection,
+        path: &str,
+        load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
+    ) -> Result<Option<String>, String> {
+        if crate::commands::object_preview_commands::has_relative_segment(path) {
+            return Ok(None);
+        }
+        let snap = {
+            let mut inner = self.lock();
+            inner.ensure_fresh(conn, load_synonyms)?
+        };
+        let trimmed = path.trim().trim_end_matches(['\\', '/']).as_bytes();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let lookup = &snap.path_lookup;
+        let records = &snap.records;
+        let views = &snap.views;
+
+        // 1) O(1) 精确对象路径命中
+        let full_hash = hash_norm_path_bytes(trimmed);
+        if let Some(idx) = lookup.find_matching(full_hash, |i| {
+            crate::commands::object_preview_commands::paths_equal(&records[i].path, path)
+        }) {
+            return Ok(Some(records[idx].path.to_string()));
+        }
+
+        // 2) O(路径深度) 由浅入深检查所有祖先目录前缀是否命中已登记文件夹对象
+        for pos in 1..trimmed.len() {
+            let b = trimmed[pos];
+            if b != b'\\' && b != b'/' {
+                continue;
+            }
+            let prefix = &trimmed[..pos];
+            let end = prefix
+                .iter()
+                .rposition(|&c| c != b'\\' && c != b'/')
+                .map_or(0, |p| p + 1);
+            if end == 0 {
+                continue;
+            }
+            let p_hash = hash_norm_path_bytes(&prefix[..end]);
+            if let Some(idx) = lookup.find_matching(p_hash, |i| {
+                views[i].item_type == "folder"
+                    && crate::commands::object_preview_commands::is_under_dir(&records[i].path, path)
+            }) {
+                return Ok(Some(records[idx].path.to_string()));
+            }
+        }
+        Ok(None)
     }
 
     pub fn stats(&self) -> IndexStats {

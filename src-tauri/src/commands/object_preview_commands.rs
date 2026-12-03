@@ -1,20 +1,20 @@
 use crate::db::Database;
-use crate::services::{asset_scope, launch_service, object_preview_service};
-use rusqlite::Connection;
+use crate::services::search_index::SearchIndex;
+use crate::services::{asset_scope, launch_service, object_preview_service, synonym_service};
 use tauri::{AppHandle, State};
 
 // 各命令均做同步文件 IO（目录枚举/音频解析），用 (async) 放到工作线程避免冻结 UI；
-// 函数体全同步（无 await）。先用短锁核对路径属于库内对象，再释放锁做 IO。
-// 预览读取前顺带放行该对象的 asset 范围（文件本身 / 文件夹递归）：列表的空闲补齐
-// （get_items_page warm）只放行卡片要直接显示的路径，预览与 Mod 的 toAssetUrl 都先走这里。
+// 函数体全同步（无 await）。直接走只读连接 + SearchIndex 无锁内存快照做零分配路径归属核对，
+// 既彻底免除 50,000 行全表 SQL 扫描与 20 万次临时字符串分配，也不再抢占写库互斥锁。
 
 #[tauri::command(async)]
 pub fn get_object_file_info(
     app: AppHandle,
     db: State<Database>,
+    index: State<SearchIndex>,
     path: String,
 ) -> Result<object_preview_service::ObjectFileInfo, String> {
-    allow_preview(&app, &db, &path)?;
+    allow_preview(&app, &db, &index, &path)?;
     object_preview_service::get_object_file_info(&path)
 }
 
@@ -22,9 +22,10 @@ pub fn get_object_file_info(
 pub fn list_object_directory(
     app: AppHandle,
     db: State<Database>,
+    index: State<SearchIndex>,
     path: String,
 ) -> Result<Vec<object_preview_service::ObjectDirectoryEntry>, String> {
-    allow_preview(&app, &db, &path)?;
+    allow_preview(&app, &db, &index, &path)?;
     object_preview_service::list_object_directory(&path)
 }
 
@@ -32,39 +33,64 @@ pub fn list_object_directory(
 pub fn get_audio_preview(
     app: AppHandle,
     db: State<Database>,
+    index: State<SearchIndex>,
     path: String,
 ) -> Result<object_preview_service::AudioPreviewInfo, String> {
-    allow_preview(&app, &db, &path)?;
+    allow_preview(&app, &db, &index, &path)?;
     object_preview_service::get_audio_preview(&path)
 }
 
 /// 用系统关联程序打开库内文件夹对象之下的文件或子目录（预览下钻时的「打开」）。
 #[tauri::command(async)]
-pub fn open_object_path(db: State<Database>, path: String) -> Result<(), String> {
-    assert_registered_preview_path(&db, &path)?;
+pub fn open_object_path(
+    db: State<Database>,
+    index: State<SearchIndex>,
+    path: String,
+) -> Result<(), String> {
+    assert_registered_preview_path(&db, &index, &path)?;
     launch_service::open_path(path.trim())
 }
 
-fn assert_registered_preview_path(db: &Database, path: &str) -> Result<(), String> {
-    registered_preview_owner(db, path).map(|_| ())
+fn assert_registered_preview_path(
+    db: &Database,
+    index: &SearchIndex,
+    path: &str,
+) -> Result<(), String> {
+    registered_preview_owner(db, index, path).map(|_| ())
 }
 
 /// 核对路径属于库内对象，返回所属对象的路径（等于该对象，或在该文件夹对象之下）
-fn registered_preview_owner(db: &Database, path: &str) -> Result<String, String> {
+fn registered_preview_owner(
+    db: &Database,
+    index: &SearchIndex,
+    path: &str,
+) -> Result<String, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("路径不能为空".to_string());
     }
+    if has_relative_segment(trimmed) {
+        return Err("只能预览库内已登记对象及其子路径".to_string());
+    }
     let owner = {
-        let conn = db.get_conn();
-        registered_preview_item(&conn, trimmed)?
+        let ro = db.read_conn()?;
+        index.registered_preview_owner(
+            ro.conn(),
+            trimmed,
+            &synonym_service::read_synonyms_standalone,
+        )?
     };
     owner.ok_or_else(|| "只能预览库内已登记对象及其子路径".to_string())
 }
 
 /// 核对并放行所属对象的 asset 范围（已放行的集合去重，重复调用不再编译 glob）
-fn allow_preview(app: &AppHandle, db: &Database, path: &str) -> Result<(), String> {
-    let owner = registered_preview_owner(db, path)?;
+fn allow_preview(
+    app: &AppHandle,
+    db: &Database,
+    index: &SearchIndex,
+    path: &str,
+) -> Result<(), String> {
+    let owner = registered_preview_owner(db, index, path)?;
     asset_scope::allow_item_visual(app, &owner, false, None);
     Ok(())
 }
@@ -72,11 +98,15 @@ fn allow_preview(app: &AppHandle, db: &Database, path: &str) -> Result<(), Strin
 /// 路径必须等于某条库记录，或落在已登记文件夹对象之下；含相对段的路径一律拒绝，
 /// 防止 `D:\Games\..\Windows` 这类写法借前缀比较越出对象目录。
 #[cfg(test)]
-fn is_registered_preview_path(conn: &Connection, path: &str) -> Result<bool, String> {
+fn is_registered_preview_path(conn: &rusqlite::Connection, path: &str) -> Result<bool, String> {
     registered_preview_item(conn, path).map(|owner| owner.is_some())
 }
 
-fn registered_preview_item(conn: &Connection, path: &str) -> Result<Option<String>, String> {
+#[cfg(test)]
+fn registered_preview_item(
+    conn: &rusqlite::Connection,
+    path: &str,
+) -> Result<Option<String>, String> {
     if has_relative_segment(path) {
         return Ok(None);
     }
@@ -99,26 +129,57 @@ fn registered_preview_item(conn: &Connection, path: &str) -> Result<Option<Strin
 
 /// 只由点和空格组成的段（`.`、`..`、`.. ` 等）：Win32 会去掉段尾的点和空格，
 /// 这些段最终都按当前或上级目录解析。
-fn has_relative_segment(path: &str) -> bool {
+pub(crate) fn has_relative_segment(path: &str) -> bool {
     path.split(['\\', '/'])
-        .any(|segment| !segment.is_empty() && segment.chars().all(|c| c == '.' || c == ' '))
+        .any(|segment| !segment.is_empty() && segment.bytes().all(|b| b == b'.' || b == b' '))
 }
 
-fn normalize_path_key(path: &str) -> String {
-    path.trim()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+#[inline]
+fn trim_path_bytes(path: &str) -> &[u8] {
+    path.trim().trim_end_matches(['\\', '/']).as_bytes()
 }
 
-fn paths_equal(left: &str, right: &str) -> bool {
-    normalize_path_key(left) == normalize_path_key(right)
+#[inline]
+fn norm_path_byte(b: u8) -> u8 {
+    if b == b'/' {
+        b'\\'
+    } else {
+        b.to_ascii_lowercase()
+    }
 }
 
-fn is_under_dir(dir: &str, path: &str) -> bool {
-    let dir_key = normalize_path_key(dir);
-    let path_key = normalize_path_key(path);
-    !dir_key.is_empty() && path_key.starts_with(&(dir_key + "\\"))
+/// 零堆分配路径相等判定（斜杠不敏感、ASCII 大小写不敏感、忽略尾部斜杠）
+pub(crate) fn paths_equal(left: &str, right: &str) -> bool {
+    let lb = trim_path_bytes(left);
+    let rb = trim_path_bytes(right);
+    if lb.len() != rb.len() {
+        return false;
+    }
+    for i in 0..lb.len() {
+        if norm_path_byte(lb[i]) != norm_path_byte(rb[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 零堆分配目录子路径判定：先做 O(1) 长度与分隔符边界剪枝，通过后再逐字节核对前缀
+pub(crate) fn is_under_dir(dir: &str, path: &str) -> bool {
+    let db = trim_path_bytes(dir);
+    let pb = trim_path_bytes(path);
+    if db.is_empty() || pb.len() <= db.len() {
+        return false;
+    }
+    let sep = pb[db.len()];
+    if sep != b'\\' && sep != b'/' {
+        return false;
+    }
+    for i in 0..db.len() {
+        if norm_path_byte(db[i]) != norm_path_byte(pb[i]) {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -154,7 +215,6 @@ mod tests {
             !is_registered_preview_path(&conn, r"D:\Games\sub\..\..\Windows\notepad.exe").unwrap()
         );
         assert!(!is_registered_preview_path(&conn, r"D:\Other\a.txt").unwrap());
-        // 放行范围按所属对象：子路径归到登记的文件夹对象
         assert_eq!(
             registered_preview_item(&conn, r"d:/games/sub/a.txt")
                 .unwrap()

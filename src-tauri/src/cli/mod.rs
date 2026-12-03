@@ -49,17 +49,36 @@ pub fn collect_stats(conn: &rusqlite::Connection) -> Result<CliStats, String> {
     let scalar = |sql: &str| -> Result<i64, String> {
         conn.query_row(sql, [], |r| r.get(0)).map_err(|e| e.to_string())
     };
+    // 单趟扫描 items 表同时聚合各类型计数、总数与收藏数（替代原先 3 次全表扫描）
     let mut stmt = conn
-        .prepare("SELECT COALESCE(type, 'exe'), COUNT(*) FROM items GROUP BY type ORDER BY COUNT(*) DESC")
+        .prepare(
+            "SELECT COALESCE(type, 'exe'), COUNT(*), \
+             COALESCE(SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END), 0) \
+             FROM items GROUP BY type ORDER BY COUNT(*) DESC",
+        )
         .map_err(|e| e.to_string())?;
-    let by_type = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-        .map_err(|e| e.to_string())?
-        .filter_map(|r| r.ok())
-        .collect();
+    let mut total_items = 0i64;
+    let mut total_favorites = 0i64;
+    let mut by_type = Vec::new();
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        if let Ok((t, cnt, fav)) = row {
+            total_items += cnt;
+            total_favorites += fav;
+            by_type.push((t, cnt));
+        }
+    }
     Ok(CliStats {
-        items: scalar("SELECT COUNT(*) FROM items")?,
-        favorites: scalar("SELECT COUNT(*) FROM items WHERE is_favorite = 1")?,
+        items: total_items,
+        favorites: total_favorites,
         tags: scalar("SELECT COUNT(*) FROM tags")?,
         cabinets: scalar("SELECT COUNT(*) FROM cabinets")?,
         by_type,

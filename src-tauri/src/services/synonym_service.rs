@@ -78,6 +78,30 @@ fn merge_groups(builtin: &[Vec<String>], file_groups: Vec<Vec<String>>) -> Vec<V
     merged
 }
 
+/// 无 `AppHandle` 场景（如 `tl tui` 或路径核对首次唤醒索引）的同义词加载器：
+/// 优先合并可执行文件旁或 `%APPDATA%` / `%LOCALAPPDATA%\com.taglauncher.app` 下的 `synonyms.json`，否则回退内置同义词。
+pub fn read_synonyms_standalone() -> Vec<Vec<String>> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("synonyms.json"));
+        }
+    }
+    for env_key in ["APPDATA", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            candidates.push(PathBuf::from(base).join("com.taglauncher.app").join("synonyms.json"));
+        }
+    }
+    for candidate in candidates {
+        if let Ok(content) = std::fs::read_to_string(&candidate) {
+            if let Ok(file_groups) = serde_json::from_str::<Vec<Vec<String>>>(&content) {
+                return merge_groups(builtin_groups(), file_groups);
+            }
+        }
+    }
+    builtin_groups().to_vec()
+}
+
 /// 读取并返回 `(epoch, 合并后的同义词组)`：
 /// - 500ms 窗口内直接命中内存缓存（零磁盘 IO、零 JSON 解析）；
 /// - 超过窗口后仅做一次 `fs::metadata` 校验 `(len, mtime)`，仅当磁盘文件实际变更时才重新解析并递增 `epoch`，
@@ -113,11 +137,9 @@ pub fn read_synonyms_cached(app: &AppHandle) -> Result<(u64, Arc<Vec<Vec<String>
     }
 
     let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let file_groups: Vec<Vec<String>> =
-        serde_json::from_str(&content).map_err(|e| e.to_string())?;
+    let file_groups: Vec<Vec<String>> = serde_json::from_str(&content).unwrap_or_default();
     let merged = Arc::new(merge_groups(builtin_groups(), file_groups));
-    let next_epoch = guard.as_ref().map_or(1, |c| c.epoch.wrapping_add(1));
-
+    let next_epoch = guard.as_ref().map_or(1, |c| c.epoch + 1);
     *guard = Some(CachedSynonyms {
         path,
         file_len,
@@ -126,11 +148,10 @@ pub fn read_synonyms_cached(app: &AppHandle) -> Result<(u64, Arc<Vec<Vec<String>
         epoch: next_epoch,
         groups: Arc::clone(&merged),
     });
-
     Ok((next_epoch, merged))
 }
 
-/// 读取同义词（合并内置词库与用户词库）
+/// 读取同义词列表（内置 + 用户文件合并去重，不覆盖用户自定义）。
 pub fn read_synonyms(app: &AppHandle) -> Result<Vec<Vec<String>>, String> {
     let (_, groups) = read_synonyms_cached(app)?;
     Ok((*groups).clone())

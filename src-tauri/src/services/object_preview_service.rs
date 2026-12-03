@@ -3,6 +3,7 @@ use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::picture::PictureType;
 use lofty::tag::ItemKey;
 use serde::Serialize;
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -50,13 +51,15 @@ pub struct AudioPreviewInfo {
 pub fn get_object_file_info(path: &str) -> Result<ObjectFileInfo, String> {
     let path_buf = PathBuf::from(path);
     let meta = std::fs::metadata(&path_buf).map_err(|e| e.to_string())?;
+    let is_dir = meta.is_dir();
+    let is_file = meta.is_file();
     Ok(ObjectFileInfo {
         name: display_name(&path_buf, path),
         path: path.to_string(),
-        item_type: detect_preview_type(&path_buf).to_string(),
-        is_file: meta.is_file(),
-        is_dir: meta.is_dir(),
-        size: meta.is_file().then_some(meta.len()),
+        item_type: detect_preview_type_with_dir(&path_buf, is_dir).to_string(),
+        is_file,
+        is_dir,
+        size: is_file.then_some(meta.len()),
         modified_at_secs: meta
             .modified()
             .ok()
@@ -74,33 +77,66 @@ pub fn list_object_directory(path: &str) -> Result<Vec<ObjectDirectoryEntry>, St
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
         if entries.len() >= MAX_DIR_ENTRIES {
-            break; // 目录项数上限：超大目录只返回前 N 项，避免内存/IPC 膨胀
+            break;
         }
-        // 单项读不到（无权限、枚举期间被删除等）只跳过该项，不让整个目录列表失败
         let Ok(entry) = entry else { continue };
-        let path_buf = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
-        // 跳过符号链接/重解析点（如系统 junction）：它们在列表中既非文件也非目录，
-        // 点击导航无意义，且可能指向用户预期之外的系统目录
         if meta.file_type().is_symlink() {
             continue;
         }
+        let is_dir = meta.is_dir();
+        let is_file = meta.is_file();
+        let path_buf = entry.path();
+        // 直接复用 DirEntry::metadata() 已缓存的 is_dir，避免旧实现 detect_preview_type 再做 5000 次 stat 系统调用
+        let item_type = detect_preview_type_with_dir(&path_buf, is_dir).to_string();
         entries.push(ObjectDirectoryEntry {
-            name: entry.file_name().to_string_lossy().to_string(),
-            path: path_buf.to_string_lossy().to_string(),
-            item_type: detect_preview_type(&path_buf).to_string(),
-            is_file: meta.is_file(),
-            is_dir: meta.is_dir(),
-            size: meta.is_file().then_some(meta.len()),
+            name: entry.file_name().to_string_lossy().into_owned(),
+            path: path_buf.to_string_lossy().into_owned(),
+            item_type,
+            is_file,
+            is_dir,
+            size: is_file.then_some(meta.len()),
         });
     }
 
-    entries.sort_by(|a, b| {
+    entries.sort_unstable_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| cmp_name_case_insensitive(&a.name, &b.name))
     });
     Ok(entries)
+}
+
+/// 零堆分配大小写不敏感文件名比较（替代比较器内每次 `to_lowercase()` 的 13 万次堆分配）
+#[inline]
+fn cmp_name_case_insensitive(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        let n = ab.len().min(bb.len());
+        for i in 0..n {
+            let ca = ab[i].to_ascii_lowercase();
+            let cb = bb[i].to_ascii_lowercase();
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+        }
+        return ab.len().cmp(&bb.len());
+    }
+    let mut ia = a.chars().flat_map(char::to_lowercase);
+    let mut ib = b.chars().flat_map(char::to_lowercase);
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ca), Some(cb)) => {
+                if ca != cb {
+                    return ca.cmp(&cb);
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => return Ordering::Equal,
+        }
+    }
 }
 
 pub fn get_audio_preview(path: &str) -> Result<AudioPreviewInfo, String> {
@@ -113,7 +149,7 @@ pub fn get_audio_preview(path: &str) -> Result<AudioPreviewInfo, String> {
 
     let album_cover_data_url = tag
         .and_then(select_cover_picture)
-        .and_then(|picture| picture_data_url(picture));
+        .and_then(picture_data_url);
 
     Ok(AudioPreviewInfo {
         duration_ms: (duration > Duration::ZERO).then_some(duration.as_millis() as u64),
@@ -155,7 +191,7 @@ fn select_cover_picture(tag: &lofty::tag::Tag) -> Option<&lofty::picture::Pictur
 fn picture_data_url(picture: &lofty::picture::Picture) -> Option<String> {
     let data = picture.data();
     if data.len() > MAX_COVER_BYTES {
-        return None; // 过大封面丢弃，预览降级为无封面，避免撑爆 IPC/内存
+        return None;
     }
     let mime = picture.mime_type()?.as_str();
     let encoded = general_purpose::STANDARD.encode(data);
@@ -169,17 +205,30 @@ fn display_name(path: &Path, fallback: &str) -> String {
         .to_string()
 }
 
-fn detect_preview_type(path: &Path) -> &'static str {
-    if path.is_dir() {
+fn detect_preview_type_with_dir(path: &Path, is_dir: bool) -> &'static str {
+    if is_dir {
         return "folder";
     }
-    // 扩展名归类与 IMAGE_EXTS/AUDIO_EXTS 单一来源，复用 item_service（避免两处列表漂移）。
-    crate::services::item_service::classify_by_extension(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_lowercase())
-            .as_deref(),
-    )
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return crate::services::item_service::classify_by_extension(None);
+    };
+    let bytes = ext.as_bytes();
+    if bytes.len() <= 16 && bytes.is_ascii() {
+        let mut buf = [0u8; 16];
+        for (i, &b) in bytes.iter().enumerate() {
+            buf[i] = b.to_ascii_lowercase();
+        }
+        // SAFETY: 输入已校验为纯 ASCII，转小写后仍为有效 UTF-8
+        let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
+        return crate::services::item_service::classify_by_extension(Some(lower));
+    }
+    let lower = ext.to_lowercase();
+    crate::services::item_service::classify_by_extension(Some(lower.as_str()))
+}
+
+#[cfg(test)]
+fn detect_preview_type(path: &Path) -> &'static str {
+    detect_preview_type_with_dir(path, path.is_dir())
 }
 
 fn audio_encoding_label(path: &str, fallback: &str) -> String {

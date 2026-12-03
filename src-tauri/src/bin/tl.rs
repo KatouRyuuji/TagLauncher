@@ -1,9 +1,11 @@
 //! tl —— TagLauncher 全功能命令行。
 //!
-//! 直连与 GUI 相同的 SQLite 实库（WAL 下并发安全），覆盖搜索/启动/标签/收藏/
-//! 文件柜等核心功能；`--json` 全局开关输出机器可读 JSON，供脚本与 AI 消费。
+//! 直连与 GUI 相同的 SQLite 实库（WAL 下并发安全，只读查询走 `query_conn` 不阻塞 GUI 写事务），
+//! 覆盖搜索/启动/标签/收藏/文件柜等核心功能；`--json` 全局开关输出机器可读 JSON，供脚本与 AI 消费。
 
 use clap::{Parser, Subcommand};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
 use tag_launcher_lib::cli;
 use tag_launcher_lib::models::{Cabinet, ItemWithTags};
 use tag_launcher_lib::services::{
@@ -128,9 +130,9 @@ fn run(args: CliArgs) -> Result<(), String> {
         Cmd::Tui => return cli::tui::run(),
         Cmd::Search { query, type_filter, limit } => {
             let db = cli::open_db()?;
-            let conn = db.get_conn();
-            let mut items = search_service::search_items(&conn, &query, &[])?;
-            drop(conn);
+            let ro = db.query_conn()?;
+            let mut items = search_service::search_items(ro.conn(), &query, &[])?;
+            drop(ro);
             if let Some(t) = type_filter {
                 items.retain(|it| it.item.item_type == t);
             }
@@ -139,17 +141,16 @@ fn run(args: CliArgs) -> Result<(), String> {
         }
         Cmd::List { limit } => {
             let db = cli::open_db()?;
-            let conn = db.get_conn();
-            let mut items = item_service::get_items(&conn)?;
-            drop(conn);
-            items.truncate(limit);
+            let ro = db.query_conn()?;
+            let items = item_service::get_items_limited(ro.conn(), limit)?;
+            drop(ro);
             print_items(&items, json)?;
         }
         Cmd::Get { id } => {
             let db = cli::open_db()?;
-            let conn = db.get_conn();
-            let item = item_service::get_item(&conn, id)?;
-            drop(conn);
+            let ro = db.query_conn()?;
+            let item = item_service::get_item(ro.conn(), id)?;
+            drop(ro);
             if json {
                 println!("{}", serde_json::to_string_pretty(&item).map_err(|e| e.to_string())?);
             } else {
@@ -175,8 +176,6 @@ fn run(args: CliArgs) -> Result<(), String> {
                     eprintln!("  失败: {} ({})", f.path, f.error);
                 }
             }
-            // 部分失败也按错误退出（退出码 1、stderr「错误: …」），与其它子命令约定一致；
-            // --json 时 stdout 仍是完整结果（含 failed 明细），脚本可据退出码判断后再读明细。
             if !result.failed.is_empty() {
                 return Err(format!("{} 个路径添加失败（共 {} 个）", result.failed.len(), result.failed.len() + result.items.len()));
             }
@@ -197,17 +196,18 @@ fn run(args: CliArgs) -> Result<(), String> {
         }
         Cmd::Launch { target } => {
             let db = cli::open_db()?;
-            let conn = db.get_conn();
             let id = match target.parse::<i64>() {
                 Ok(id) => id,
                 Err(_) => {
-                    let items = search_service::search_items(&conn, &target, &[])?;
+                    let ro = db.query_conn()?;
+                    let items = search_service::search_items(ro.conn(), &target, &[])?;
                     items
                         .first()
                         .map(|it| it.item.id)
                         .ok_or_else(|| format!("没有找到匹配「{target}」的对象"))?
                 }
             };
+            let conn = db.get_conn();
             let name = item_service::get_item(&conn, id)?.item.name;
             launch_service::launch_item(&conn, id)?;
             drop(conn);
@@ -219,19 +219,22 @@ fn run(args: CliArgs) -> Result<(), String> {
         }
         Cmd::Tag(tag_cmd) => {
             let db = cli::open_db()?;
-            let conn = db.get_conn();
             match tag_cmd {
                 TagCmd::List => {
-                    let tags = tag_service::get_tags(&conn)?;
+                    let ro = db.query_conn()?;
+                    let tags = tag_service::get_tags(ro.conn())?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&tags).map_err(|e| e.to_string())?);
                     } else {
+                        let stdout = io::stdout();
+                        let mut out = io::BufWriter::new(stdout.lock());
                         for t in &tags {
-                            println!("#{}\t{}\t{}", t.id, t.name, t.color);
+                            writeln!(out, "#{}\t{}\t{}", t.id, t.name, t.color).map_err(|e| e.to_string())?;
                         }
                     }
                 }
                 TagCmd::Add { name, color } => {
+                    let conn = db.get_conn();
                     let tag = tag_service::add_tag(&conn, &name, &color)?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&tag).map_err(|e| e.to_string())?);
@@ -240,12 +243,13 @@ fn run(args: CliArgs) -> Result<(), String> {
                     }
                 }
                 TagCmd::Set { item_id, names } => {
+                    let conn = db.get_conn();
                     let all = tag_service::get_tags(&conn)?;
-                    let mut ids = Vec::new();
+                    let mut ids = Vec::with_capacity(names.len());
                     for name in &names {
                         let tag = all
                             .iter()
-                            .find(|t| t.name.eq_ignore_ascii_case(name))
+                            .find(|t| t.name.eq_ignore_ascii_case(name) || t.name.to_lowercase() == name.to_lowercase())
                             .ok_or_else(|| format!("标签「{name}」不存在（用 tl tag add 先创建）"))?;
                         ids.push(tag.id);
                     }
@@ -257,6 +261,7 @@ fn run(args: CliArgs) -> Result<(), String> {
                     }
                 }
                 TagCmd::Clear { item_id } => {
+                    let conn = db.get_conn();
                     tag_service::set_item_tags(&conn, item_id, &[])?;
                     if json {
                         let empty: Vec<i64> = Vec::new();
@@ -283,23 +288,27 @@ fn run(args: CliArgs) -> Result<(), String> {
         }
         Cmd::Cabinet(cabinet_cmd) => {
             let db = cli::open_db()?;
-            let conn = db.get_conn();
             match cabinet_cmd {
                 CabinetCmd::List => {
-                    let cabinets = cabinet_service::get_cabinets(&conn)?;
+                    let ro = db.query_conn()?;
+                    let cabinets = cabinet_service::get_cabinets(ro.conn())?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&cabinets).map_err(|e| e.to_string())?);
                     } else {
+                        let stdout = io::stdout();
+                        let mut out = io::BufWriter::new(stdout.lock());
                         for (c, depth) in cabinet_tree(&cabinets) {
-                            println!("{}#{}\t{}", "  ".repeat(depth), c.id, c.name);
+                            writeln!(out, "{}#{}\t{}", "  ".repeat(depth), c.id, c.name).map_err(|e| e.to_string())?;
                         }
                     }
                 }
                 CabinetCmd::Items { id, only_self } => {
-                    let items = cabinet_service::get_cabinet_items(&conn, id, !only_self)?;
+                    let ro = db.query_conn()?;
+                    let items = cabinet_service::get_cabinet_items(ro.conn(), id, !only_self)?;
                     print_items(&items, json)?;
                 }
                 CabinetCmd::Move { id, parent } => {
+                    let conn = db.get_conn();
                     cabinet_service::set_cabinet_parent(&conn, id, parent)?;
                     match parent {
                         Some(p) => println!("已把文件柜 #{id} 移到 #{p} 下"),
@@ -310,8 +319,8 @@ fn run(args: CliArgs) -> Result<(), String> {
         }
         Cmd::Stats => {
             let db = cli::open_db()?;
-            let conn = db.get_conn();
-            let stats = cli::collect_stats(&conn)?;
+            let ro = db.query_conn()?;
+            let stats = cli::collect_stats(ro.conn())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&stats).map_err(|e| e.to_string())?);
             } else {
@@ -325,28 +334,34 @@ fn run(args: CliArgs) -> Result<(), String> {
     Ok(())
 }
 
-/// 文件柜按父子关系深度优先展开（同级保持 get_cabinets 的顺序）；父不存在或成环的柜按顶层输出。
+/// 文件柜按父子关系 O(C) 深度优先展开（同级保持 get_cabinets 的顺序）；父不存在或成环的柜按顶层输出。
 fn cabinet_tree(cabinets: &[Cabinet]) -> Vec<(&Cabinet, usize)> {
-    let ids: std::collections::HashSet<i64> = cabinets.iter().map(|c| c.id).collect();
+    let ids: HashSet<i64> = cabinets.iter().map(|c| c.id).collect();
+    let mut children: HashMap<Option<i64>, Vec<&Cabinet>> = HashMap::new();
+    for c in cabinets {
+        let p = c.parent_id.filter(|&pid| pid != c.id && ids.contains(&pid));
+        children.entry(p).or_default().push(c);
+    }
+
     let mut out = Vec::with_capacity(cabinets.len());
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::with_capacity(cabinets.len());
     fn walk<'a>(
-        all: &'a [Cabinet],
+        children: &HashMap<Option<i64>, Vec<&'a Cabinet>>,
         parent: Option<i64>,
         depth: usize,
-        ids: &std::collections::HashSet<i64>,
-        seen: &mut std::collections::HashSet<i64>,
+        seen: &mut HashSet<i64>,
         out: &mut Vec<(&'a Cabinet, usize)>,
     ) {
-        for c in all {
-            let p = c.parent_id.filter(|p| ids.contains(p));
-            if p == parent && seen.insert(c.id) {
-                out.push((c, depth));
-                walk(all, Some(c.id), depth + 1, ids, seen, out);
+        if let Some(list) = children.get(&parent) {
+            for &c in list {
+                if seen.insert(c.id) {
+                    out.push((c, depth));
+                    walk(children, Some(c.id), depth + 1, seen, out);
+                }
             }
         }
     }
-    walk(cabinets, None, 0, &ids, &mut seen, &mut out);
+    walk(&children, None, 0, &mut seen, &mut out);
     for c in cabinets {
         if seen.insert(c.id) {
             out.push((c, 0));
@@ -360,9 +375,24 @@ fn print_items(items: &[ItemWithTags], json: bool) -> Result<(), String> {
         println!("{}", serde_json::to_string_pretty(items).map_err(|e| e.to_string())?);
         return Ok(());
     }
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut tag_buf = String::new();
     for it in items {
-        let tags = it.tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(",");
-        println!("#{}\t{}\t{}\t{}\t{}", it.item.id, it.item.item_type, it.item.name, tags, it.item.path);
+        tag_buf.clear();
+        for (i, t) in it.tags.iter().enumerate() {
+            if i > 0 {
+                tag_buf.push(',');
+            }
+            tag_buf.push_str(&t.name);
+        }
+        writeln!(
+            out,
+            "#{}\t{}\t{}\t{}\t{}",
+            it.item.id, it.item.item_type, it.item.name, tag_buf, it.item.path
+        )
+        .map_err(|e| e.to_string())?;
     }
+    out.flush().map_err(|e| e.to_string())?;
     Ok(())
 }

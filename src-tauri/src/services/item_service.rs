@@ -949,6 +949,25 @@ pub fn get_items(conn: &Connection) -> Result<Vec<ItemWithTags>, String> {
     tag_service::items_with_tags(conn, items)
 }
 
+/// 按默认顺序限量获取前 `limit` 个项目（供 `tl list --limit` 避免在 50k 对象库上全表水合后再截断）。
+pub fn get_items_limited(conn: &Connection, limit: usize) -> Result<Vec<ItemWithTags>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {} FROM items ORDER BY {} LIMIT ?1",
+        ITEM_COLS, ITEM_ORDER
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let items: Vec<Item> = stmt
+        .query_map([limit as i64], item_from_row)
+        .map_err(|e| e.to_string())?
+        .filter_map(skip_err_with_log("get_items_limited"))
+        .collect();
+
+    tag_service::items_with_tags(conn, items)
+}
+
 /// 在锁外为列表补齐自动可视路径（图标/封面）。
 pub fn fill_visuals(app: &AppHandle, items: &mut [ItemWithTags]) {
     for iwt in items.iter_mut() {
