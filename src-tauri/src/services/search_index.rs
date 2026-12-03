@@ -452,7 +452,7 @@ pub struct ViewRequest {
     pub refreeze: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewResponse {
     pub ids: Vec<i64>,
