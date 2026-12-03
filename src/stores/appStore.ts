@@ -190,6 +190,8 @@ interface AppState {
   tags: Tag[];
   tagRelations: TagRelation[];
   cabinets: Cabinet[];
+  /** 侧栏文件柜列表至少拉取过一次（成功或失败）。柜视图用它区分「首次水合」与之后的树变化。 */
+  cabinetsHydrated: boolean;
 
   // ---- 筛选状态（标签 / 文件柜可叠加，收藏、最近使用与其余互斥） ----
   /** 正选标签：结果须同时包含全部已选标签（AND） */
@@ -352,6 +354,7 @@ export const useAppStore = create<AppState>((set, get) => {
   tags: [],
   tagRelations: [],
   cabinets: [],
+  cabinetsHydrated: false,
   selectedTagIds: [],
   excludedTagIds: [],
   selectedCabinetId: null,

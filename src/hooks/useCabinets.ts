@@ -34,6 +34,9 @@ export function useCabinets() {
       console.error("Failed to load cabinets:", e);
       // 后端故障不得静默呈现为「暂无文件柜」假象（对齐 useItems 的错误提示范式）
       showToast(`加载文件柜列表失败：${e instanceof Error ? e.message : String(e)}`, "error");
+    } finally {
+      // 与 setCabinets 同一轮提交：柜视图据此把「空列表→首份快照」当成水合，而不是树被用户改了。
+      useAppStore.setState({ cabinetsHydrated: true });
     }
   }, [setCabinets]);
 

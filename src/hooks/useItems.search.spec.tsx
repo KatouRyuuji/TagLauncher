@@ -2,6 +2,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useItems } from "./useItems";
 import { useAppStore } from "../stores/appStore";
+import { resetBootViewQueryForTests } from "../lib/viewQueryBootstrap";
 import type { ItemWithTags } from "../types";
 import * as db from "../lib/db";
 
@@ -32,7 +33,8 @@ describe("对象搜索（后端索引）与筛选", () => {
     vi.clearAllMocks();
     fake.items = fixtures;
     fake.cabinets = new Map();
-    useAppStore.setState({ searchQuery: "", searchMode: "all", selectedTagIds: [], excludedTagIds: [], selectedCabinetId: null, showFavorites: false, showRecent: false, typeFilter: "all", hideMissing: false, showNestedContents: false, libraryBrowseRoot: null, libraryBrowseDir: null, sortMode: "smart", tagRelations: [], tagFilterMode: "descendants" });
+    resetBootViewQueryForTests();
+    useAppStore.setState({ searchQuery: "", searchMode: "all", selectedTagIds: [], excludedTagIds: [], selectedCabinetId: null, showFavorites: false, showRecent: false, typeFilter: "all", hideMissing: false, showNestedContents: false, libraryBrowseRoot: null, libraryBrowseDir: null, sortMode: "smart", tagRelations: [], tagFilterMode: "descendants", cabinets: [], cabinetsHydrated: false });
   });
 
   it("并发找回共享结果，扫描错误保留为失败状态并允许重试", async () => {
