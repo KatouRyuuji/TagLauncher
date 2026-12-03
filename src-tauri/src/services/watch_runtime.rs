@@ -32,6 +32,8 @@ pub struct FolderWatchHub {
 
 struct HubInner {
     stop: Arc<AtomicBool>,
+    wake_tx: Option<Sender<(usize, DebounceEventResult)>>,
+    done_rx: Option<Receiver<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -40,6 +42,8 @@ impl FolderWatchHub {
         Self {
             inner: Mutex::new(HubInner {
                 stop: Arc::new(AtomicBool::new(false)),
+                wake_tx: None,
+                done_rx: None,
                 worker: None,
             }),
         }
@@ -50,10 +54,18 @@ impl FolderWatchHub {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        // 只发停止信号不等待：旧线程可能正在做大目录补扫，等它会卡住调用方命令；
-        // 它在当前批次后自行退出，与新线程短暂重叠时入库按路径幂等。
+        // 发停止信号并投递唤醒消息，让旧线程无需傻等 1s WAKE_INTERVAL 立即退出。
         inner.stop.store(true, Ordering::SeqCst);
+        if let Some(tx) = inner.wake_tx.take() {
+            let _ = tx.send((usize::MAX, Ok(Vec::new())));
+        }
+        inner.done_rx.take();
         inner.worker.take();
+
+        if crate::lifecycle::is_shutting_down() || crate::db::writes_frozen() {
+            return;
+        }
+
         let stop = Arc::new(AtomicBool::new(false));
         inner.stop = stop.clone();
 
@@ -65,8 +77,34 @@ impl FolderWatchHub {
         if roots.is_empty() {
             return;
         }
+        let (tx, rx): (Sender<(usize, DebounceEventResult)>, Receiver<_>) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        inner.wake_tx = Some(tx.clone());
+        inner.done_rx = Some(done_rx);
         let app = app.clone();
-        inner.worker = Some(thread::spawn(move || worker_loop(app, roots, stop)));
+        inner.worker = Some(thread::spawn(move || {
+            worker_loop(app, roots, stop, tx, rx);
+            let _ = done_tx.send(());
+        }));
+    }
+
+    /// 退出或重启前同步停止全部文件夹监视并释放底层系统目录句柄（带 800ms 有界超时防离线网络盘卡死关机）。
+    pub fn shutdown(&self) {
+        let done_rx = {
+            let mut inner = match self.inner.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            inner.stop.store(true, Ordering::SeqCst);
+            if let Some(tx) = inner.wake_tx.take() {
+                let _ = tx.send((usize::MAX, Ok(Vec::new())));
+            }
+            inner.worker.take();
+            inner.done_rx.take()
+        };
+        if let Some(rx) = done_rx {
+            let _ = rx.recv_timeout(Duration::from_millis(800));
+        }
     }
 }
 
@@ -175,7 +213,10 @@ fn check_or_scan_root(
             FULL_SCAN_INTERVAL
         };
 
-    if was_unattached || polling_fallback || force_rescan {
+    if (was_unattached || polling_fallback || force_rescan)
+        && !crate::lifecycle::is_shutting_down()
+        && !crate::db::writes_frozen()
+    {
         let db = app.state::<Database>();
         match watch_service::scan_root(&db, state.key) {
             Ok(result) => emit_imported(app, result.created_count),
@@ -184,8 +225,13 @@ fn check_or_scan_root(
     }
 }
 
-fn worker_loop(app: AppHandle, roots: Vec<(RootKey, String)>, stop: Arc<AtomicBool>) {
-    let (tx, rx): (Sender<(usize, DebounceEventResult)>, Receiver<_>) = mpsc::channel();
+fn worker_loop(
+    app: AppHandle,
+    roots: Vec<(RootKey, String)>,
+    stop: Arc<AtomicBool>,
+    tx: Sender<(usize, DebounceEventResult)>,
+    rx: Receiver<(usize, DebounceEventResult)>,
+) {
     let now = Instant::now();
     let mut states: Vec<RootState> = roots
         .into_iter()
@@ -197,20 +243,38 @@ fn worker_loop(app: AppHandle, roots: Vec<(RootKey, String)>, stop: Arc<AtomicBo
         })
         .collect();
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire)
+        && !crate::lifecycle::is_shutting_down()
+        && !crate::db::writes_frozen()
+    {
         for (index, state) in states.iter_mut().enumerate() {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Acquire)
+                || crate::lifecycle::is_shutting_down()
+                || crate::db::writes_frozen()
+            {
                 break;
             }
             if Instant::now() >= state.next_scan {
                 check_or_scan_root(&app, state, index, &tx, false);
             }
         }
+        if stop.load(Ordering::Acquire)
+            || crate::lifecycle::is_shutting_down()
+            || crate::db::writes_frozen()
+        {
+            break;
+        }
         let (index, result) = match rx.recv_timeout(WAKE_INTERVAL) {
             Ok(message) => message,
             Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
         };
+        if stop.load(Ordering::Acquire)
+            || crate::lifecycle::is_shutting_down()
+            || crate::db::writes_frozen()
+        {
+            break;
+        }
         let Some(state) = states.get_mut(index) else {
             continue;
         };
@@ -222,7 +286,11 @@ fn worker_loop(app: AppHandle, roots: Vec<(RootKey, String)>, stop: Arc<AtomicBo
             );
             check_or_scan_root(&app, state, index, &tx, true);
         }
-        if !plan.import.is_empty() {
+        if !plan.import.is_empty()
+            && !stop.load(Ordering::Acquire)
+            && !crate::lifecycle::is_shutting_down()
+            && !crate::db::writes_frozen()
+        {
             let db = app.state::<Database>();
             match watch_service::import_event_paths(&db, state.key, &plan.import) {
                 Ok(result) => emit_imported(&app, result.created_count),
@@ -231,11 +299,15 @@ fn worker_loop(app: AppHandle, roots: Vec<(RootKey, String)>, stop: Arc<AtomicBo
                 }
             }
         }
-        if plan.reconcile {
+        if plan.reconcile
+            && !stop.load(Ordering::Acquire)
+            && !crate::lifecycle::is_shutting_down()
+            && !crate::db::writes_frozen()
+        {
             reconcile_runtime::request_reconcile(&app, true);
         }
     }
-    // states 析构时各 Debouncer 停止并释放系统句柄
+    drop(states);
 }
 
 #[cfg(test)]

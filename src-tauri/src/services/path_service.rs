@@ -1,4 +1,6 @@
+use crate::extensions::fs_util;
 use std::path::PathBuf;
+use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
 #[derive(Clone)]
@@ -20,6 +22,13 @@ impl AppPaths {
         ] {
             std::fs::create_dir_all(dir).map_err(|e| format!("无法创建目录 {:?}: {}", dir, e))?;
         }
+        // 启动期顺手清理上次崩溃/硬断电遗留的陈旧临时文件（满 10 分钟未修改）
+        let stale_age = Duration::from_secs(600);
+        fs_util::cleanup_stale_temp_files(&self.root_dir, stale_age);
+        fs_util::cleanup_stale_temp_files(&self.save_dir, stale_age);
+        fs_util::cleanup_stale_temp_files(&self.save_dir.join("Backups"), stale_age);
+        fs_util::cleanup_stale_temp_files(&self.save_dir.join("item-icons"), stale_age);
+        fs_util::cleanup_stale_temp_files(&self.themes_dir, stale_age);
         Ok(())
     }
 }
@@ -100,7 +109,7 @@ pub fn read_data_dir_redirect(root_dir: &std::path::Path) -> Result<Option<PathB
     }))
 }
 
-/// 写入或清除数据目录重定向配置（原子写：先写临时文件再重命名）。
+/// 写入或清除数据目录重定向配置（断电安全原子写：临时文件 `sync_all` 刷盘后 `WRITE_THROUGH` 原子替换）。
 pub fn write_data_dir_redirect(
     root_dir: &std::path::Path,
     save_dir: Option<&std::path::Path>,
@@ -108,9 +117,12 @@ pub fn write_data_dir_redirect(
     let target = root_dir.join(DATA_REDIRECT_FILE);
     match save_dir {
         None => {
-            if target.exists() {
-                std::fs::remove_file(&target).map_err(|e| format!("清除数据目录配置失败: {}", e))?;
+            match std::fs::remove_file(&target) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("清除数据目录配置失败: {}", e)),
             }
+            let _ = std::fs::remove_file(root_dir.join(format!("{}.tmp", DATA_REDIRECT_FILE)));
             Ok(())
         }
         Some(dir) => {
@@ -118,14 +130,14 @@ pub fn write_data_dir_redirect(
                 save_dir: dir.to_string_lossy().to_string(),
             })
             .map_err(|e| e.to_string())?;
-            let tmp = root_dir.join(format!("{}.tmp", DATA_REDIRECT_FILE));
-            std::fs::write(&tmp, json).map_err(|e| format!("写入数据目录配置失败: {}", e))?;
-            std::fs::rename(&tmp, &target).map_err(|e| format!("写入数据目录配置失败: {}", e))?;
+            fs_util::atomic_write_str(&target, &json)
+                .map_err(|e| format!("写入数据目录配置失败: {}", e))?;
+            // 顺手清理旧版遗留的固定名临时文件
+            let _ = std::fs::remove_file(root_dir.join(format!("{}.tmp", DATA_REDIRECT_FILE)));
             Ok(())
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -154,7 +166,11 @@ mod tests {
         let original = std::fs::read(&file).unwrap();
         let err = read_data_dir_redirect(&root).unwrap_err();
         assert!(err.contains("已损坏") || err.contains("已保留原文件"), "{err}");
-        assert_eq!(std::fs::read(&file).unwrap(), original, "损坏配置不得改写或改用另一库");
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            original,
+            "损坏配置不得改写或改用另一库"
+        );
 
         std::fs::write(&file, "{\n  \"save_dir\": \"   \"\n}\n").unwrap();
         let err = read_data_dir_redirect(&root).unwrap_err();
@@ -164,6 +180,16 @@ mod tests {
         write_data_dir_redirect(&root, Some(&root.join("CustomSave"))).unwrap();
         let got = read_data_dir_redirect(&root).unwrap().expect("valid");
         assert_eq!(got, root.join("CustomSave"));
+
+        // 覆盖更新与清除幂等性验证
+        write_data_dir_redirect(&root, Some(&root.join("CustomSave2"))).unwrap();
+        assert_eq!(
+            read_data_dir_redirect(&root).unwrap().expect("valid2"),
+            root.join("CustomSave2")
+        );
+        write_data_dir_redirect(&root, None).unwrap();
+        write_data_dir_redirect(&root, None).unwrap();
+        assert_eq!(read_data_dir_redirect(&root).unwrap(), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

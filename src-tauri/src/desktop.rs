@@ -580,8 +580,14 @@ fn create_tray(app: &AppHandle, menu: &Menu<tauri::Wry>) -> Result<(), String> {
                     }
                 });
             }
-            // 真正退出：走正常退出流程（RunEvent::Exit 里的清理照常执行）
-            MENU_QUIT => app.exit(0),
+            // 真正退出：先执行幂等优雅收尾再退出事件循环，杜绝残留在途线程或托盘幽灵图标
+            MENU_QUIT => {
+                crate::lifecycle::shutdown_gracefully(
+                    app,
+                    crate::lifecycle::ShutdownReason::NormalExit,
+                );
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -603,8 +609,18 @@ fn create_tray(app: &AppHandle, menu: &Menu<tauri::Wry>) -> Result<(), String> {
         .map_err(|e| format!("创建托盘图标失败：{e}"))
 }
 
+/// 退出或重启前显式移除系统托盘图标，避免任务栏残留悬停才消失的幽灵图标。
+pub fn shutdown_tray(app: &AppHandle) {
+    if let Some(tray) = app.remove_tray_by_id(TRAY_ID) {
+        let _ = tray.set_visible(false);
+    }
+}
+
 /// 设置变化后重建托盘菜单并广播（钉住视图等模块用）
 pub fn refresh_tray(app: &AppHandle) {
+    if crate::lifecycle::is_shutting_down() {
+        return;
+    }
     sync_tray(app);
 }
 

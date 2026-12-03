@@ -515,10 +515,7 @@ pub fn write_mod_file(
         ));
     }
     let path = resolve_mod_file_path(&registry, &mod_id, &relative_path)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&path, content).map_err(|e| e.to_string())
+    fs_util::atomic_write_str(&path, &content)
 }
 
 #[tauri::command]
@@ -536,10 +533,7 @@ pub fn write_mod_file_bytes(
         ));
     }
     let path = resolve_mod_file_path(&registry, &mod_id, &relative_path)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())
+    fs_util::atomic_write_bytes(&path, &bytes)
 }
 
 #[tauri::command]
@@ -555,9 +549,13 @@ pub fn list_mod_files(
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(&path).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') && name.contains(".tl-") && name.ends_with(".tmp") {
+            continue;
+        }
         let meta = entry.metadata().map_err(|e| e.to_string())?;
         entries.push(ModFileEntry {
-            name: entry.file_name().to_string_lossy().to_string(),
+            name,
             is_file: meta.is_file(),
             is_dir: meta.is_dir(),
         });
@@ -641,11 +639,19 @@ pub fn import_mod(
         }
     }
 
-    if let Err(e) = fs_util::copy_dir_all(&source, &target) {
-        // 清理半截目录：复制中途失败时 target 已部分创建，不清理会让重试被
-        // 上方"已存在"检查阻塞。尽力而为，清理失败不掩盖原始错误。
-        let _ = std::fs::remove_dir_all(&target);
+    let stage_dir = mods_dir.join(format!(
+        ".mod-import-{}-{}",
+        std::process::id(),
+        manifest.id
+    ));
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    if let Err(e) = fs_util::copy_dir_all(&source, &stage_dir) {
+        let _ = std::fs::remove_dir_all(&stage_dir);
         return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&stage_dir, &target) {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(format!("导入 mod 落位失败: {}", e));
     }
 
     // 与启动发现路径（lib.rs）同一共用版本兼容判定，不再硬编码 true。
@@ -715,6 +721,19 @@ pub fn export_mod(
         }
     }
 
-    fs_util::copy_dir_all(&mod_path, &target)?;
+    let stage_dir = PathBuf::from(&target_dir).join(format!(
+        ".mod-export-{}-{}",
+        std::process::id(),
+        mod_id
+    ));
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    if let Err(e) = fs_util::copy_dir_all(&mod_path, &stage_dir) {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&stage_dir, &target) {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(format!("导出 mod 落位失败: {}", e));
+    }
     Ok(target.to_string_lossy().to_string())
 }

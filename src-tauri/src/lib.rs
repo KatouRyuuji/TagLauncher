@@ -1,5 +1,6 @@
 mod collect;
 mod collect_forward;
+pub mod lifecycle;
 mod menu_delivery;
 mod commands;
 mod data_sync;
@@ -275,21 +276,52 @@ pub fn run() {
                     }
                 }
             }
-            // 快速搜索窗不会真正关闭（Alt+F4 也只是收起），下次唤出复用
+            // 快速搜索窗在日常使用中不真正关闭（Alt+F4 也只是收起），但进入应用退出或系统关机时必须直接放行销毁
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == quick::QUICK_LABEL {
-                    api.prevent_close();
-                    // 钉住视图表面上 Alt+F4 不关（在设置 / 托盘里关闭钉住视图）
-                    if pin::surface() == pin::Surface::Search {
-                        quick::hide(window.app_handle());
+                    if lifecycle::should_prevent_window_close() {
+                        api.prevent_close();
+                        // 钉住视图表面上 Alt+F4 不关（在设置 / 托盘里关闭钉住视图）
+                        if pin::surface() == pin::Surface::Search {
+                            quick::hide(window.app_handle());
+                        }
                     }
                     return;
                 }
             }
-            // 主窗真正关闭（关闭行为 = 退出）：一并销毁隐藏的快速搜索窗，否则它会让进程留在后台
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    if lifecycle::should_prevent_window_close()
+                        && window
+                            .app_handle()
+                            .try_state::<desktop::DesktopState>()
+                            .is_some_and(|s| s.close_to_tray())
+                    {
+                        api.prevent_close();
+                        if let Some(w) = window.app_handle().get_webview_window("main") {
+                            desktop::hide_main_to_tray(&w);
+                        } else {
+                            let _ = window.hide();
+                        }
+                    } else {
+                        // 主窗口即将真正关闭退出：趁窗口尚未销毁先标记退出态并保存窗口几何状态
+                        let _ = tauri_plugin_window_state::AppHandleExt::save_window_state(
+                            window.app_handle(),
+                            WINDOW_STATE_FLAGS,
+                        );
+                        lifecycle::begin_shutdown();
+                    }
+                }
+            }
+            // 主窗真正销毁（关闭行为 = 退出）：执行全量优雅收尾并明确结束进程，
+            // 杜绝隐藏快速窗、原生探头把手窗口或延迟线程把进程留在后台成为僵尸进程
             if let tauri::WindowEvent::Destroyed = event {
                 if window.label() == "main" {
-                    quick::destroy_window(window.app_handle());
+                    lifecycle::shutdown_gracefully(
+                        window.app_handle(),
+                        lifecycle::ShutdownReason::MainWindowClosed,
+                    );
+                    window.app_handle().exit(0);
                 }
                 // 完成通知接在 Builder 全局监听（窗口对外暴露前已安装）。
                 // 不在 build() 之后再异步加 per-window Destroyed 监听。
@@ -297,24 +329,10 @@ pub fn run() {
                     quick::notify_quick_destroyed();
                 }
             }
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main"
-                    && window
-                        .app_handle()
-                        .try_state::<desktop::DesktopState>()
-                        .is_some_and(|s| s.close_to_tray())
-                {
-                    api.prevent_close();
-                    if let Some(w) = window.app_handle().get_webview_window("main") {
-                        desktop::hide_main_to_tray(&w);
-                    } else {
-                        let _ = window.hide();
-                    }
-                }
-            }
         })
         .setup(|app| {
             quick::note_ui_thread();
+            lifecycle::install_os_session_guard(app.handle().clone());
             #[cfg(windows)]
             crate::idle_diag::install(app.handle().clone());
             if let Some(window) = app.get_webview_window("main") {
@@ -486,7 +504,11 @@ pub fn run() {
             if verify_boot_db {
                 let verify_handle = app.handle().clone();
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(8));
+                    if !lifecycle::sleep_or_shutdown(std::time::Duration::from_secs(8))
+                        || db::writes_frozen()
+                    {
+                        return;
+                    }
                     let db = verify_handle.state::<Database>();
                     if let Err(e) = db.verify_quick_check_readonly() {
                         log::error!("[db] 冷启动后置完整性复核未通过: {e}");
@@ -518,8 +540,11 @@ pub fn run() {
             {
                 let first = app.handle().clone();
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                    services::reconcile_runtime::request_reconcile(&first, true);
+                    if lifecycle::sleep_or_shutdown(std::time::Duration::from_secs(2))
+                        && !db::writes_frozen()
+                    {
+                        services::reconcile_runtime::request_reconcile(&first, true);
+                    }
                 });
                 services::reconcile_runtime::spawn_periodic(&app.handle());
             }
@@ -529,7 +554,11 @@ pub fn run() {
                 let auto = app.handle().clone();
                 let backups_dir = app_paths.save_dir.join("Backups");
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    if !lifecycle::sleep_or_shutdown(std::time::Duration::from_secs(10))
+                        || db::writes_frozen()
+                    {
+                        return;
+                    }
                     let db = auto.state::<Database>();
                     if let Err(e) = commands::data_commands::run_auto_backup(&db, &backups_dir) {
                         log::error!("[backup] 自动备份失败: {e}");
@@ -721,18 +750,16 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
-        .run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
-                clear_recent_on_exit(app);
-                if let Some(db) = app.try_state::<Database>() {
-                    db.mark_clean_shutdown();
-                }
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                lifecycle::shutdown_gracefully(app, lifecycle::ShutdownReason::NormalExit);
             }
+            _ => {}
         });
 }
 
-/// 设置「退出时清除最近使用」开启时，在正常退出时清除。
-fn clear_recent_on_exit(app: &tauri::AppHandle) {
+/// 设置「退出时清除最近使用」开启时，在正常退出或系统关机时清除。
+pub(crate) fn clear_recent_on_exit(app: &tauri::AppHandle) {
     let Some(db) = app.try_state::<Database>() else {
         return;
     };

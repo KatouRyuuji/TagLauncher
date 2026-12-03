@@ -1,3 +1,4 @@
+use crate::extensions::fs_util;
 use rusqlite::Connection;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -23,6 +24,8 @@ pub struct Database {
     next_query_slot: AtomicUsize,
     /// 冷启动是否因干净退出哨兵跳过了同步 `PRAGMA quick_check`（跳过时在启动稳定后后台补检一次）
     skipped_boot_quick_check: AtomicBool,
+    /// 是否已执行关闭收尾（阻止关闭期间重新打开只读连接或重复 checkpoint）
+    shutting_down: AtomicBool,
 }
 
 impl Database {
@@ -36,6 +39,7 @@ impl Database {
             query_pool: std::array::from_fn(|_| Mutex::new(None)),
             next_query_slot: AtomicUsize::new(0),
             skipped_boot_quick_check: AtomicBool::new(skipped_quick_check),
+            shutting_down: AtomicBool::new(false),
         };
         db.init()?;
         Ok(db)
@@ -67,23 +71,58 @@ impl Database {
         self.skipped_boot_quick_check.load(Ordering::Relaxed)
     }
 
-    /// 后台只读完整性巡检（供快速冷启动后延迟异步调用，不阻塞写连接与首屏）。
+    /// 后台独立连接完整性巡检（供快速冷启动后延迟异步调用，不占用 `self.conn` 写锁、不阻塞首屏）：
+    /// 注意：SQLite FTS5 虚表（`items_fts`）在 `SQLITE_OPEN_READ_ONLY` / `query_only = ON` 连接上执行
+    /// `PRAGMA quick_check` 会报错 `"unable to validate the inverted index ... attempt to write a readonly database"`，
+    /// 故此处打开短生命周期的独立普通连接执行无写入校验（与 `validate_importable_db` 同口径），检毕即释放。
     pub fn verify_quick_check_readonly(&self) -> Result<(), String> {
-        let ro = self.query_conn()?;
+        if self.shutting_down.load(Ordering::Acquire) || super::writes_frozen() {
+            return Ok(());
+        }
+        let checker = Connection::open(&self.path)
+            .map_err(|e| format!("打开后台巡检连接失败：{e}"))?;
+        let _ = checker.busy_timeout(BUSY_TIMEOUT);
         let res: Result<String, rusqlite::Error> =
-            ro.conn().query_row("PRAGMA quick_check", [], |r| r.get(0));
+            checker.query_row("PRAGMA quick_check", [], |r| r.get(0));
         if is_corruption(&res) {
             return Err(format!("后台数据库完整性校验异常: {:?}", res));
         }
         res.map(|_| ()).map_err(|e| e.to_string())
     }
 
-    /// 正常退出时记录干净退出哨兵并尝试归并 WAL，加速下一次冷启动。
-    pub fn mark_clean_shutdown(&self) {
-        if super::writes_frozen() {
+    /// 显式关闭全部只读连接（`read` 版本探针 + 4 路 `query_pool`）：
+    /// 释放 256MB mmap 映射与 WAL 读快照游标，确保后续整库覆盖（Online Backup）或
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` 能将 `-wal` 彻底截断归零而无句柄争用。
+    pub fn close_readers(&self) {
+        {
+            let mut read_guard = self.read.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = read_guard.take();
+        }
+        for slot in &self.query_pool {
+            let mut pool_guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = pool_guard.take();
+        }
+    }
+
+    /// 幂等优雅关库收尾（正常退出、系统关机 `WM_ENDSESSION`、重启及 `Drop` 兜底共用）：
+    /// 1. 置 `shutting_down` 并先排空关闭全部只读连接（释放 mmap 与 WAL 读游标）；
+    /// 2. 未冻结时执行 `PRAGMA optimize`，并以 `synchronous = FULL` 强刷 `db.clean_shutdown = '1'`；
+    /// 3. 执行 `PRAGMA wal_checkpoint(TRUNCATE)` 将 `-wal` 归并截断为 0 字节，抵抗关机瞬间硬断电并加速下次冷启动。
+    pub fn shutdown(&self) {
+        if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.close_readers();
         let conn = self.get_conn();
+        if super::writes_frozen() {
+            let _ = conn.execute_batch(
+                "PRAGMA query_only = OFF;
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 PRAGMA query_only = ON;",
+            );
+            return;
+        }
+        let _ = conn.execute_batch("PRAGMA optimize; PRAGMA synchronous = FULL;");
         let _ = conn.execute(
             "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, '1')",
             [CLEAN_SHUTDOWN_META_KEY],
@@ -91,11 +130,28 @@ impl Database {
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
-    /// 冻结写入：置全局冻结标志（各写入口据此返回友好报错），并把实库连接切为 query_only
+    /// 兼容原调用名：委托给完整幂等收尾 [`Database::shutdown`]。
+    pub fn mark_clean_shutdown(&self) {
+        self.shutdown();
+    }
+
+    /// 冻结写入（切换数据目录 / 导入数据 / 云恢复后待重启窗口）：
+    /// 冻结前先关闭旧只读连接池，并将当前实库（如刚覆盖写入的新库）以 `synchronous = FULL` 标记干净、
+    /// 执行 `wal_checkpoint(TRUNCATE)` 刷入主文件，再置全局冻结标志与 `query_only = ON`——
+    /// 即使在点击重启前遭遇断电或强杀，新导入/恢复的数据也已 100% 落入主库文件。
     pub fn freeze_writes(&self) {
+        self.close_readers();
         super::freeze_writes();
         let conn = self.get_conn();
-        let _ = conn.execute_batch("PRAGMA query_only = ON");
+        let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, '1')",
+            [CLEAN_SHUTDOWN_META_KEY],
+        );
+        let _ = conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA query_only = ON;",
+        );
     }
 
     /// 获取数据库写连接（自动加锁）
@@ -105,6 +161,9 @@ impl Database {
 
     /// 写连接的 `PRAGMA data_version`：只在**其他连接**（含其他进程，如 tl）提交后变化。
     pub fn try_write_data_version(&self) -> Option<i64> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
         let conn = match self.conn.try_lock() {
             Ok(c) => c,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
@@ -115,7 +174,13 @@ impl Database {
 
     /// 专用只读连接（保持单连接单调 `PRAGMA data_version` 语义）。
     pub fn read_conn(&self) -> Result<ReadConn<'_>, String> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("数据库正在关闭".to_string());
+        }
         let mut guard = self.read.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("数据库正在关闭".to_string());
+        }
         if guard.is_none() {
             *guard = Some(open_read_only(&self.path).map_err(|e| format!("打开只读连接失败：{e}"))?);
         }
@@ -124,10 +189,16 @@ impl Database {
 
     /// 4 路并发只读查询连接池：优先抢占空闲槽位，彻底避免读命令被后台写事务或慢查询串行阻塞。
     pub fn query_conn(&self) -> Result<ReadConn<'_>, String> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("数据库正在关闭".to_string());
+        }
         let start = self.next_query_slot.fetch_add(1, Ordering::Relaxed);
         for offset in 0..QUERY_POOL_SIZE {
             let idx = (start + offset) % QUERY_POOL_SIZE;
             if let Ok(mut guard) = self.query_pool[idx].try_lock() {
+                if self.shutting_down.load(Ordering::Acquire) {
+                    return Err("数据库正在关闭".to_string());
+                }
                 if guard.is_none() {
                     *guard = Some(
                         open_read_only(&self.path).map_err(|e| format!("打开只读查询连接失败：{e}"))?,
@@ -140,6 +211,9 @@ impl Database {
         let mut guard = self.query_pool[idx]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("数据库正在关闭".to_string());
+        }
         if guard.is_none() {
             *guard =
                 Some(open_read_only(&self.path).map_err(|e| format!("打开只读查询连接失败：{e}"))?);
@@ -151,6 +225,14 @@ impl Database {
     pub fn read_data_version(&self) -> Result<i64, String> {
         let guard = self.read_conn()?;
         data_version(guard.conn()).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        // RAII 安全网：CLI 子命令退出、测试作用域结束或未显式调用 shutdown 的提前析构路径，
+        // 统一先关闭全部只读连接再释放主写连接，避免留存未截断的 -wal/-shm。
+        self.close_readers();
     }
 }
 
@@ -253,9 +335,12 @@ const RECOVERY_BACKUP_PREFIXES: [&str; 4] = [
     "taglauncher_backup_",
 ];
 
-fn latest_recovery_backup(backups_dir: &Path) -> Option<std::path::PathBuf> {
-    std::fs::read_dir(backups_dir)
-        .ok()?
+/// 按时间戳从新到旧列出全部备份候选（仅做文件名筛选与排序，供自愈恢复逐一校验健康度）。
+fn sorted_recovery_candidates(backups_dir: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(backups_dir) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(String, std::path::PathBuf)> = entries
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().to_str()?.to_string();
@@ -266,16 +351,69 @@ fn latest_recovery_backup(backups_dir: &Path) -> Option<std::path::PathBuf> {
                 .to_string();
             Some((stamp, e.path()))
         })
-        .max()
-        .map(|(_, path)| path)
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().map(|(_, path)| path).collect()
+}
+
+/// 校验备份候选是否为非空、包含有效 `schema_version` 且通过 `PRAGMA quick_check` 的健康 TagLauncher 数据库。
+/// 防止历史断电残留的 0 字节文件或损坏备份被误选用于覆盖实库（否则会初始化成空白库丢失用户数据）。
+fn is_healthy_backup_candidate(candidate: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(candidate) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    let Ok(conn) = Connection::open(candidate) else {
+        return false;
+    };
+    let _ = conn.busy_timeout(Duration::from_secs(2));
+    let version: u32 = conn
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM app_meta WHERE key='schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if version == 0 {
+        return false;
+    }
+    conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+        .map(|s| s == "ok")
+        .unwrap_or(false)
+}
+
+/// 从备份目录中选出最新的**健康**安全备份（若最新一份损坏或为 0 字节，自动回退次新健康备份）。
+fn latest_healthy_recovery_backup(backups_dir: &Path) -> Option<std::path::PathBuf> {
+    for candidate in sorted_recovery_candidates(backups_dir) {
+        if is_healthy_backup_candidate(&candidate) {
+            return Some(candidate);
+        }
+        log::warn!("[db] 跳过损坏或未完成的备份候选 {:?}", candidate);
+    }
+    None
 }
 
 fn recover_from_safety_backup(path: &Path) {
     let Some(dir) = path.parent() else { return };
-    let Some(backup) = latest_recovery_backup(&dir.join(BACKUPS_DIR_NAME)) else {
-        log::error!("[db] 实库 {:?} 打开/完整性校验失败，且无备份可自愈", path);
+    let Some(backup) = latest_healthy_recovery_backup(&dir.join(BACKUPS_DIR_NAME)) else {
+        log::error!("[db] 实库 {:?} 打开/完整性校验失败，且无健康备份可自愈", path);
         return;
     };
+
+    // 先把健康备份复制到同目录临时恢复文件并刷盘，确认落盘无误后再改名损坏实库并原子替换，
+    // 防止恢复拷贝途中再次断电导致实库缺失或半截。
+    let recovering_tmp = path.with_file_name("taglauncher.db.recovering.tmp");
+    let _ = std::fs::remove_file(&recovering_tmp);
+    let stage_ok = std::fs::copy(&backup, &recovering_tmp)
+        .map_err(|e| e.to_string())
+        .and_then(|_| fs_util::sync_file_data(&recovering_tmp));
+    if let Err(e) = stage_ok {
+        let _ = std::fs::remove_file(&recovering_tmp);
+        log::error!("[db] 暂存健康备份 {:?} 失败({})，放弃自愈", backup, e);
+        return;
+    }
 
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -288,6 +426,7 @@ fn recover_from_safety_backup(path: &Path) {
     ));
     let path_str = path.to_string_lossy().to_string();
     if let Err(e) = std::fs::rename(path, &corrupt) {
+        let _ = std::fs::remove_file(&recovering_tmp);
         log::error!("[db] 损坏实库改名留存失败({})，放弃自愈", e);
         return;
     }
@@ -300,13 +439,14 @@ fn recover_from_safety_backup(path: &Path) {
             }
         }
     }
-    match std::fs::copy(&backup, path) {
-        Ok(_) => log::warn!(
-            "[db] 实库损坏，已用安全备份 {:?} 自愈恢复；损坏文件留存为 {:?}",
-            backup, corrupt
+    match fs_util::atomic_replace_file(&recovering_tmp, path) {
+        Ok(()) => log::warn!(
+            "[db] 实库损坏，已用健康安全备份 {:?} 自愈恢复；损坏文件留存为 {:?}",
+            backup,
+            corrupt
         ),
         Err(e) => {
-            log::error!("[db] 从安全备份 {:?} 恢复失败: {}", backup, e);
+            log::error!("[db] 从安全备份 {:?} 落位恢复失败: {}", backup, e);
             let _ = std::fs::rename(&corrupt, path);
         }
     }
@@ -331,19 +471,35 @@ mod tests {
         let db = Database::new(&path).expect("db");
         let w0 = db.try_write_data_version().expect("write dv");
         let r0 = db.read_data_version().expect("read dv");
-        db.get_conn().execute("INSERT INTO tags (name) VALUES ('own')", []).unwrap();
-        assert_eq!(db.try_write_data_version(), Some(w0), "自身提交不改变写连接 data_version");
+        db.get_conn()
+            .execute("INSERT INTO tags (name) VALUES ('own')", [])
+            .unwrap();
+        assert_eq!(
+            db.try_write_data_version(),
+            Some(w0),
+            "自身提交不改变写连接 data_version"
+        );
         let r1 = db.read_data_version().unwrap();
         assert_ne!(r1, r0, "只读连接应看到写连接的提交");
         {
             let other = Connection::open(&path).unwrap();
             other.busy_timeout(BUSY_TIMEOUT).unwrap();
-            other.execute("INSERT INTO tags (name) VALUES ('external')", []).unwrap();
+            other
+                .execute("INSERT INTO tags (name) VALUES ('external')", [])
+                .unwrap();
         }
-        assert_ne!(db.try_write_data_version(), Some(w0), "外部提交改变写连接 data_version");
+        assert_ne!(
+            db.try_write_data_version(),
+            Some(w0),
+            "外部提交改变写连接 data_version"
+        );
         assert_ne!(db.read_data_version().unwrap(), r1);
         let held = db.get_conn();
-        assert_eq!(db.try_write_data_version(), None, "写连接被占用时立即返回 None");
+        assert_eq!(
+            db.try_write_data_version(),
+            None,
+            "写连接被占用时立即返回 None"
+        );
         drop(held);
         drop(db);
         let p = path.to_string_lossy().to_string();
@@ -353,30 +509,53 @@ mod tests {
     }
 
     #[test]
-    fn read_and_query_pool_connections_see_commits_and_reject_writes() {
+    fn read_and_query_pool_connections_see_commits_and_shutdown_truncates_wal() {
         let path = temp_db("ro");
         let db = Database::new(&path).expect("db");
-        db.get_conn().execute("INSERT INTO tags (name) VALUES ('可见')", []).unwrap();
+        db.get_conn()
+            .execute("INSERT INTO tags (name) VALUES ('可见')", [])
+            .unwrap();
         {
             let ro = db.read_conn().expect("open ro");
-            let n: i64 = ro.conn().query_row("SELECT COUNT(*) FROM tags WHERE name='可见'", [], |r| r.get(0)).unwrap();
+            let n: i64 = ro
+                .conn()
+                .query_row("SELECT COUNT(*) FROM tags WHERE name='可见'", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(n, 1);
-            assert!(ro.conn().execute("INSERT INTO tags (name) VALUES ('x')", []).is_err(), "只读连接必须拒绝写入");
+            assert!(
+                ro.conn()
+                    .execute("INSERT INTO tags (name) VALUES ('x')", [])
+                    .is_err(),
+                "只读连接必须拒绝写入"
+            );
         }
-        // 验证 4 路并发只读查询池可同时持有多把连接而不阻塞写连接
-        {
-            let q1 = db.query_conn().expect("q1");
-            let q2 = db.query_conn().expect("q2");
-            let n1: i64 = q1.conn().query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0)).unwrap();
-            let n2: i64 = q2.conn().query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0)).unwrap();
-            assert_eq!(n1, n2);
+        // 打开全部 4 路并发只读查询连接池，模拟真实运行态高并发读后立即关机退出
+        for _ in 0..QUERY_POOL_SIZE {
+            let q = db.query_conn().expect("q");
+            let n: i64 = q
+                .conn()
+                .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1);
         }
-        // 验证干净退出哨兵快速路径
         assert!(!db.skipped_boot_quick_check());
-        db.mark_clean_shutdown();
+        // 即使先前已打开过 read 与 4 路 query_pool，shutdown 也会先排空关闭只读连接再做 TRUNCATE checkpoint
+        db.shutdown();
+        assert!(
+            wal_absent_or_empty(&path),
+            "优雅关库后 -wal 必须被截断归零"
+        );
+        assert!(
+            db.query_conn().is_err(),
+            "已关库实例不得再次打开新的只读连接"
+        );
         drop(db);
+
         let db2 = Database::new(&path).expect("reopen clean db");
-        assert!(db2.skipped_boot_quick_check(), "干净退出且空 WAL 时冷启动跳过阻塞 quick_check");
+        assert!(
+            db2.skipped_boot_quick_check(),
+            "干净退出且空 WAL 时冷启动跳过阻塞 quick_check"
+        );
         db2.verify_quick_check_readonly().expect("后台完整性复核通过");
         drop(db2);
         let p = path.to_string_lossy().to_string();
@@ -390,17 +569,28 @@ mod tests {
         let mut path = std::env::temp_dir();
         path.push(format!("tl_dbinit_{}.db", std::process::id()));
         let p = path.to_string_lossy().to_string();
-        for f in [p.clone(), format!("{p}-wal"), format!("{p}-shm"), format!("{p}.pre-v5.bak")] {
+        for f in [
+            p.clone(),
+            format!("{p}-wal"),
+            format!("{p}-shm"),
+            format!("{p}.pre-v5.bak"),
+        ] {
             let _ = std::fs::remove_file(&f);
         }
 
         {
             let db = Database::new(&path).expect("init real file db");
             let conn = db.get_conn();
-            let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(mode.to_lowercase(), "wal");
             let ver: String = conn
-                .query_row("SELECT value FROM app_meta WHERE key='schema_version'", [], |r| r.get(0))
+                .query_row(
+                    "SELECT value FROM app_meta WHERE key='schema_version'",
+                    [],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(ver, super::migrations::latest_schema_version().to_string());
             let cols: i64 = conn
@@ -411,50 +601,72 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(cols, 3);
-            conn.execute("INSERT INTO items (name, path, type) VALUES ('t', 'D:\\t.exe', 'exe')", [])
+            conn.execute(
+                "INSERT INTO items (name, path, type) VALUES ('t', 'D:\\t.exe', 'exe')",
+                [],
+            )
+            .unwrap();
+            let cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
                 .unwrap();
-            let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
             assert_eq!(cnt, 1);
         }
 
-        for f in [p.clone(), format!("{p}-wal"), format!("{p}-shm"), format!("{p}.pre-v5.bak")] {
+        for f in [
+            p.clone(),
+            format!("{p}-wal"),
+            format!("{p}-shm"),
+            format!("{p}.pre-v5.bak"),
+        ] {
             let _ = std::fs::remove_file(&f);
         }
     }
 
     #[test]
-    fn database_new_recovers_corrupt_db_from_safety_backup() {
+    fn database_new_recovers_corrupt_db_skipping_newer_corrupt_or_empty_backups() {
         let base = std::env::temp_dir().join(format!("tl_recover_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let backups = base.join(BACKUPS_DIR_NAME);
         std::fs::create_dir_all(&backups).unwrap();
-        let backup = backups.join("taglauncher_pre_import_20260101_000000_000.db");
+
+        // 次新但健康的备份
+        let healthy = backups.join("taglauncher_pre_import_20260101_000000_000.db");
         {
-            let db = Database::new(&backup).expect("seed backup db");
+            let db = Database::new(&healthy).expect("seed backup db");
             db.get_conn()
                 .execute(
                     "INSERT INTO items (name, path, type) VALUES ('survivor', 'D:\\s.exe', 'exe')",
                     [],
                 )
                 .unwrap();
+            db.shutdown();
         }
+        // 更新但因崩溃/断电留下的 0 字节与损坏备份：自愈时必须自动跳过，回退到健康备份！
+        std::fs::write(
+            backups.join("taglauncher_auto_20260201_000000_000.db"),
+            b"",
+        )
+        .unwrap();
+        std::fs::write(
+            backups.join("taglauncher_backup_20260301_000000_000.db"),
+            b"corrupt-partial-backup",
+        )
+        .unwrap();
+
         let live = base.join("taglauncher.db");
         std::fs::write(&live, b"not a sqlite database at all").unwrap();
 
-        let db = Database::new(&live).expect("应从安全备份自愈恢复");
+        let db = Database::new(&live).expect("应跳过损坏的新备份并从次新健康备份自愈恢复");
         let name: String = db
             .get_conn()
             .query_row("SELECT name FROM items", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(name, "survivor", "恢复后应读到备份中的数据");
-        let leftover = std::fs::read_dir(&base)
-            .unwrap()
-            .flatten()
-            .any(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("taglauncher.db.corrupt-")
-            });
+        assert_eq!(name, "survivor", "恢复后应读到健康备份中的数据而非空白库");
+        let leftover = std::fs::read_dir(&base).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("taglauncher.db.corrupt-")
+        });
         assert!(leftover, "损坏原文件应改名留存为 .corrupt-*");
 
         let _ = std::fs::remove_dir_all(&base);
@@ -505,7 +717,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let live = base.join("taglauncher.db");
-        Database::new(&live).expect("seed live db");
+        let db = Database::new(&live).expect("seed live db");
+        db.shutdown();
         (base, live)
     }
 
@@ -555,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_recovery_backup_compares_timestamps_across_kinds() {
+    fn sorted_recovery_candidates_orders_timestamps_across_kinds() {
         let dir = std::env::temp_dir().join(format!("tl_latest_backup_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -570,11 +783,14 @@ mod tests {
             std::fs::write(dir.join(name), b"").unwrap();
         }
 
-        let latest = latest_recovery_backup(&dir).unwrap();
+        let ordered = sorted_recovery_candidates(&dir);
+        assert_eq!(ordered.len(), 4);
         assert_eq!(
-            latest.file_name().unwrap(),
+            ordered[0].file_name().unwrap(),
             "taglauncher_backup_20260302_000000_000.db"
         );
+        // 0 字节文件不得被选为健康恢复源
+        assert!(latest_healthy_recovery_backup(&dir).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

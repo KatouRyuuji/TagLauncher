@@ -4,9 +4,16 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import "./quick.css";
 import { QuickApp } from "./QuickApp";
+import { QuickErrorBoundary } from "./QuickErrorBoundary";
+
+window.addEventListener("unhandledrejection", (event) => {
+  console.error("[QuickWindow] 未捕获的异步异常:", event.reason);
+});
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <QuickApp />
+    <QuickErrorBoundary>
+      <QuickApp />
+    </QuickErrorBoundary>
   </React.StrictMode>,
 );

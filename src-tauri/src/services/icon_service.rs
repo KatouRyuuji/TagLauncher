@@ -59,7 +59,11 @@ fn ensure_cache_index_loaded(cache_dir: &Path) {
     if let Ok(entries) = std::fs::read_dir(cache_dir) {
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str() {
-                if !name.ends_with(".none") && !name.ends_with(".pending") {
+                if !name.starts_with('.')
+                    && !name.ends_with(".none")
+                    && !name.ends_with(".pending")
+                    && !name.ends_with(".tmp")
+                {
                     w.files.insert(name.into());
                 }
             }
@@ -255,7 +259,7 @@ pub fn clear_none_markers(app: &AppHandle) -> Result<(), String> {
         if is_none_marker {
             let _ = std::fs::remove_file(&path);
         } else if let Some(name) = entry.file_name().to_str() {
-            if !name.ends_with(".pending") {
+            if !name.starts_with('.') && !name.ends_with(".pending") && !name.ends_with(".tmp") {
                 fresh_files.insert(name.into());
             }
         }
@@ -321,7 +325,7 @@ fn audio_cover_cached_path(cache_dir: &Path, key: &str, input_path: &str) -> Opt
     };
     let file_name = format!("{key}-cover.{ext}");
     let output_path = cache_dir.join(&file_name);
-    std::fs::write(&output_path, bytes).ok()?;
+    crate::extensions::fs_util::atomic_write_bytes(&output_path, &bytes).ok()?;
     record_cached_file(&file_name);
     Some(output_path)
 }

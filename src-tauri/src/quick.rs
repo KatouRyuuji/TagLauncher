@@ -323,6 +323,9 @@ pub fn ensure_window(app: &AppHandle) -> Result<WebviewWindow, String> {
 
 fn ensure_window_now(app: &AppHandle) -> Result<WebviewWindow, EnsureError> {
     debug_assert!(on_lifecycle_worker());
+    if crate::lifecycle::is_shutting_down() {
+        return Err(EnsureError::Other("应用正在退出".to_string()));
+    }
     let present = quick_window(app);
     let state = destroy_state();
     match ensure_action(present.is_some(), state) {
@@ -341,6 +344,9 @@ fn ensure_window_now(app: &AppHandle) -> Result<WebviewWindow, EnsureError> {
 }
 
 fn ensure_window_precreate(app: &AppHandle, scheduled: u64) -> Result<(), String> {
+    if crate::lifecycle::is_shutting_down() {
+        return Ok(());
+    }
     if !on_lifecycle_worker() {
         let handle = app.clone();
         return call_lifecycle(move || ensure_window_precreate(&handle, scheduled))?;
@@ -628,9 +634,28 @@ fn destroy_window_owned(app: &AppHandle, collect_cleanup: bool) {
     dispatch_destroy(app, &window, token);
 }
 
+/// 应用退出收尾：取消一切预创建/低内存定时器并立即隐藏销毁快速搜索窗。
+pub fn shutdown_now(app: &AppHandle) {
+    VISIBILITY_GEN.fetch_add(1, Ordering::SeqCst);
+    PRECREATE_GEN.fetch_add(1, Ordering::SeqCst);
+    set_intended_visible(false);
+    if let Some(window) = quick_window(app) {
+        #[cfg(windows)]
+        if let Ok(h) = window.hwnd() {
+            crate::dwm_backdrop::clear(h.0 as isize);
+            unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+                ShowWindow(h.0 as _, SW_HIDE);
+            }
+        }
+        let _ = window.hide();
+        let _ = window.destroy();
+    }
+}
+
 /// 功能开启时延迟预创建（后台线程，不阻塞启动）；关闭时销毁。
 pub fn sync_window(app: &AppHandle, enabled: bool) {
-    if !enabled {
+    if !enabled || crate::lifecycle::is_shutting_down() {
         PRECREATE_GEN.fetch_add(1, Ordering::SeqCst);
         destroy_window(app);
         return;
@@ -657,7 +682,7 @@ fn wait_precreate_delay() {
         hook();
         return;
     }
-    std::thread::sleep(PRECREATE_DELAY);
+    let _ = crate::lifecycle::sleep_or_shutdown(PRECREATE_DELAY);
 }
 
 /// 延迟结束后若代数已变（关闭或新一轮 sync），不再创建窗口。

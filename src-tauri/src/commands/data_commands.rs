@@ -10,12 +10,12 @@
 // ============================================================================
 
 use crate::db::Database;
+use crate::extensions::fs_util;
 use crate::services::path_service;
 use rusqlite::backup::Backup;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use tauri::State;
-use tauri_plugin_window_state::AppHandleExt;
 
 const DB_FILE_NAME: &str = "taglauncher.db";
 const BACKUPS_DIR_NAME: &str = "Backups";
@@ -173,10 +173,11 @@ pub fn backup_data(app: tauri::AppHandle, db: State<Database>) -> Result<String,
 /// 自动本地备份：最新自动备份不存在或已满 24h 时快照一份，然后按 BACKUP_RETENTION 清理旧备份。
 /// 写入冻结（切换目录 / 导入 / 恢复后待重启）时不做任何事。返回新写入的备份路径。
 pub fn run_auto_backup(db: &Database, backups_dir: &Path) -> Result<Option<PathBuf>, String> {
-    if crate::db::writes_frozen() {
+    if crate::db::writes_frozen() || crate::lifecycle::is_shutting_down() {
         return Ok(None);
     }
     std::fs::create_dir_all(backups_dir).map_err(|e| format!("无法创建备份目录: {}", e))?;
+    fs_util::cleanup_stale_temp_files(backups_dir, std::time::Duration::from_secs(600));
     let due = match backup_files(backups_dir, AUTO_BACKUP_PREFIX).first() {
         // 时钟回拨导致修改时间在未来时按到期处理，宁可多备份一次
         Some(latest) => std::fs::metadata(latest)
@@ -247,11 +248,39 @@ pub fn export_data(
     if target == live_path {
         return Err("导出目标不能是当前正在使用的数据库文件".to_string());
     }
+    export_sanitized_db(&db, &target)
+}
+
+/// 崩溃与同步盘安全的脱敏导出：
+/// 先把实库快照到系统私有临时文件并完成 `DELETE ai.*/sync.* + VACUUM` 物理脱敏，
+/// 再拷贝到目标同目录唯一临时文件、`sync_all()` 刷盘后原子落位到 `target`。
+/// 全程绝不在用户指定的目标目录（可能位于 OneDrive/Dropbox/共享盘）暴露哪怕一毫秒的未脱敏明文副本，
+/// 即使导出中途进程崩溃或断电，也不会在目标路径留下半截或含密钥的文件。
+pub fn export_sanitized_db(db: &Database, target: &Path) -> Result<(), String> {
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建导出目录: {}", e))?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("无法创建导出目录: {}", e))?;
+        }
     }
-    snapshot_live_db(&db, &target)?;
-    strip_sensitive_keys(&target)
+    let staged = std::env::temp_dir().join(format!(
+        "taglauncher_export_{}_{}.db",
+        std::process::id(),
+        utc_timestamp_compact()
+    ));
+    let _staged_guard = StagedFile(staged.clone());
+    snapshot_live_db(db, &staged)?;
+    strip_sensitive_keys(&staged)?;
+
+    let sibling_tmp = fs_util::unique_sibling_temp_path(target);
+    if let Err(e) = std::fs::copy(&staged, &sibling_tmp) {
+        let _ = std::fs::remove_file(&sibling_tmp);
+        return Err(format!("无法写入导出临时文件 {:?}: {}", sibling_tmp, e));
+    }
+    if let Err(e) = fs_util::sync_file_data(&sibling_tmp) {
+        let _ = std::fs::remove_file(&sibling_tmp);
+        return Err(e);
+    }
+    fs_util::atomic_replace_file(&sibling_tmp, target)
 }
 
 /// 导入数据：校验来源库 → 自动备份当前库 → 覆盖当前库文件。
@@ -419,11 +448,11 @@ impl Drop for StagedFile {
 /// 重启应用（数据目录切换 / 导入完成后调用）。
 #[tauri::command]
 pub fn restart_app(app: tauri::AppHandle) {
-    // 主线程上的 restart 不经过 RunEvent::Exit，单实例锁不会自动释放；
-    // 先释放，否则新进程会被当作第二个实例直接退出
+    // 主线程上的 restart 不经过 RunEvent::Exit：
+    // 先执行统一优雅收尾（停止目录监视释放句柄、卸载钩子、保存窗口状态、排空只读池并归并 WAL），
+    // 再释放单实例锁拉起新实例，杜绝旧进程句柄与新进程争用。
+    crate::lifecycle::shutdown_gracefully(&app, crate::lifecycle::ShutdownReason::Restart);
     tauri_plugin_single_instance::destroy(&app);
-    // 同理，窗口状态也要先落盘
-    let _ = app.save_window_state(crate::WINDOW_STATE_FLAGS);
     app.restart();
 }
 
@@ -434,11 +463,27 @@ pub fn restart_app(app: tauri::AppHandle) {
 /// 把当前打开的库在线快照到目标文件（页级一致，不依赖 WAL checkpoint）。
 /// pub 以便集成测试验证备份/导出的整库快照原语（命令层带 State，测其内部逻辑函数）。
 pub fn snapshot_live_db(db: &Database, target: &Path) -> Result<(), String> {
-    let live = db.get_conn();
-    let mut dst =
-        Connection::open(target).map_err(|e| format!("无法创建目标数据库 {:?}: {}", target, e))?;
-    let backup = Backup::new(&live, &mut dst).map_err(|e| format!("备份失败: {}", e))?;
-    run_backup_with_timeout(&backup).map_err(|e| format!("备份失败: {}", e))
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("无法创建目标目录 {:?}: {}", parent, e))?;
+        }
+    }
+    // 统一先快照到同目录唯一临时文件 → 关闭句柄 → sync_all 刷盘 → 原子落位终名，
+    // 保证一键备份、导入/云恢复安全备份、自动备份与迁移快照在崩溃或断电时均不会留下半截 .db。
+    let temp = fs_util::unique_sibling_temp_path(target);
+    let temp_guard = StagedFile(temp.clone());
+    {
+        let live = db.get_conn();
+        let mut dst = Connection::open(&temp)
+            .map_err(|e| format!("无法创建目标临时数据库 {:?}: {}", temp, e))?;
+        let backup = Backup::new(&live, &mut dst).map_err(|e| format!("备份失败: {}", e))?;
+        run_backup_with_timeout(&backup).map_err(|e| format!("备份失败: {}", e))?;
+    }
+    fs_util::sync_file_data(&temp)?;
+    fs_util::atomic_replace_file(&temp, target)?;
+    drop(temp_guard);
+    Ok(())
 }
 
 /// 执行 Backup 并带累计超时。
@@ -481,6 +526,9 @@ pub fn strip_sensitive_keys(db_file: &Path) -> Result<(), String> {
 /// 只在内部短暂持有 db 锁，调用方保证前后不重叠持锁。
 /// pub 以便集成测试验证导入覆盖与"从安全备份回滚"这一原语。
 pub fn overwrite_live_from(db: &Database, source: &Path) -> Result<(), String> {
+    // 整库覆盖前先排空并关闭本实例全部只读连接（释放 256MB mmap 与 WAL 共享读游标），
+    // 避免覆盖页与只读池内存映射冲突。
+    db.close_readers();
     let src_conn = Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("无法打开来源数据库: {}", e))?;
     let mut live = db.get_conn();

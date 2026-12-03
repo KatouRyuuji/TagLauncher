@@ -22,6 +22,9 @@ pub fn discover_mods(mods_dir: &Path) -> (Vec<(ModManifest, PathBuf)>, Vec<ModLo
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "unknown".to_string());
+        if dir_name.starts_with('.') {
+            continue;
+        }
 
         let manifest_path = path.join("manifest.json");
         if !manifest_path.exists() {

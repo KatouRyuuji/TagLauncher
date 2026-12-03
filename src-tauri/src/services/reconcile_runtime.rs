@@ -80,6 +80,15 @@ const APPLY_CHUNK_SIZE: usize = 500;
 /// 同步跑一遍对账（调用方须在工作线程；慢盘/网络盘可能耗时秒级以上）。
 /// 服务层行为零改动：快照/计划/回写与过期守卫全部沿用。
 pub fn run_sweep(app: &AppHandle) -> Result<ReconcileSummary, String> {
+    if crate::lifecycle::is_shutting_down() || crate::db::writes_frozen() {
+        return Ok(ReconcileSummary {
+            changed: false,
+            marked_missing: 0,
+            relocated: 0,
+            cleared: 0,
+            elapsed_ms: 0,
+        });
+    }
     let started = Instant::now();
     let scheduler = app.state::<ReconcileScheduler>();
     let _sweep = scheduler
@@ -106,6 +115,9 @@ pub fn run_sweep(app: &AppHandle) -> Result<ReconcileSummary, String> {
     let writes = item_service::plan_reconcile(snapshot);
     let mut applied = 0usize;
     for chunk in writes.chunks(APPLY_CHUNK_SIZE) {
+        if crate::lifecycle::is_shutting_down() || crate::db::writes_frozen() {
+            return Ok(summarize(&writes[..applied], started.elapsed()));
+        }
         let result = {
             let conn = db.get_conn();
             item_service::apply_reconcile(&conn, chunk)
@@ -135,6 +147,9 @@ pub fn run_sweep(app: &AppHandle) -> Result<ReconcileSummary, String> {
 /// 调度一次后台对账。force 绕过 60s 节流；节流窗口内返回 false。
 /// 对账在跑时：普通请求丢弃，强制请求登记 pending_force、在跑完立即补一轮。
 pub fn request_reconcile(app: &AppHandle, force: bool) -> bool {
+    if crate::lifecycle::is_shutting_down() || crate::db::writes_frozen() {
+        return false;
+    }
     let scheduler = app.state::<ReconcileScheduler>();
     {
         let _gate = scheduler
@@ -180,8 +195,11 @@ pub fn request_reconcile(app: &AppHandle, force: bool) -> bool {
                 .gate
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // 在跑期间登记的强制请求：in_flight 保持 true，立即补一轮
-            if scheduler.pending_force.swap(false, Ordering::SeqCst) {
+            // 在跑期间登记的强制请求：未进入退出/冻结时立即补一轮
+            if scheduler.pending_force.swap(false, Ordering::SeqCst)
+                && !crate::lifecycle::is_shutting_down()
+                && !crate::db::writes_frozen()
+            {
                 continue;
             }
             scheduler.in_flight.store(false, Ordering::SeqCst);
@@ -203,12 +221,15 @@ impl Drop for ResetOnPanic<'_> {
     }
 }
 
-/// 60s 周期源：应用生命周期内常驻，节流窗口内自动跳过。
+/// 60s 周期源：应用生命周期内常驻，节流窗口内自动跳过；收到退出信号立即唤醒结束。
 pub fn spawn_periodic(app: &AppHandle) {
     let handle = app.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(THROTTLE);
-        request_reconcile(&handle, false);
+    std::thread::spawn(move || {
+        while crate::lifecycle::sleep_or_shutdown(THROTTLE) {
+            if !crate::db::writes_frozen() {
+                request_reconcile(&handle, false);
+            }
+        }
     });
 }
 

@@ -1,11 +1,170 @@
-//! 目录复制共用工具：mod 导入/导出与主题包安装统一复用，
-//! 保证「不跟随链接/重解析点」与「源/目标嵌套」两处防御口径单一来源。
+//! 目录复制与崩溃/断电安全原子写共用工具：
+//! - mod 导入/导出与主题包安装统一复用目录复制与嵌套检测，保证「不跟随链接/重解析点」与「源/目标嵌套」单一来源；
+//! - 配置文件、同义词、Mod 文件、主题文件、数据库备份快照统一复用「同目录唯一临时文件 → `sync_all` 刷盘 →
+//!   `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` 原子落位」，杜绝进程崩溃或直接断电留下半截/零字节文件。
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Windows 重解析点（junction / symlink）属性位（FILE_ATTRIBUTE_REPARSE_POINT）。
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+/// 生成与 `target` 同目录（同一文件系统/卷）的唯一临时文件路径，确保重命名是纯元数据原子操作。
+pub fn unique_sibling_temp_path(target: &Path) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let base_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file");
+    let temp_name = format!(".{base_name}.tl-{pid}-{seq}.tmp");
+    match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(temp_name),
+        _ => PathBuf::from(temp_name),
+    }
+}
+
+/// 将已存在的文件数据与元数据刷入持久存储（Windows 下调用 `FlushFileBuffers`）。
+pub fn sync_file_data(path: &Path) -> Result<(), String> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("打开待刷盘文件 {:?} 失败: {}", path, e))?;
+    file.sync_all()
+        .map_err(|e| format!("刷盘文件 {:?} 失败: {}", path, e))
+}
+
+/// 将同卷临时文件原子替换到 `target`（支持覆盖已有目标文件，并在 Windows 上穿透写回目录项）。
+/// 失败时自动清理 `src_temp`。
+pub fn atomic_replace_file(src_temp: &Path, target: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
+        let src_w: Vec<u16> = src_temp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let code = unsafe { GetLastError() };
+        let _ = std::fs::remove_file(src_temp);
+        Err(format!(
+            "原子替换文件 {:?} 失败（Win32 错误码 {}）",
+            target, code
+        ))
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = std::fs::rename(src_temp, target) {
+            let _ = std::fs::remove_file(src_temp);
+            return Err(format!("原子替换文件 {:?} 失败: {}", target, e));
+        }
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 崩溃与断电安全的字节原子写入：
+/// 1. 确保父目录存在；
+/// 2. 写入同目录唯一临时文件并调用 `sync_all()` 刷入物理介质；
+/// 3. 关闭文件句柄后原子替换目标路径；任一步失败均不破坏目标原文件并清理临时文件。
+pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("无法创建父目录 {:?}: {}", parent, e))?;
+        }
+    }
+    let temp = unique_sibling_temp_path(target);
+    let write_res = (|| -> Result<(), String> {
+        let mut file = std::fs::File::create(&temp)
+            .map_err(|e| format!("创建临时文件 {:?} 失败: {}", temp, e))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("写入临时文件 {:?} 失败: {}", temp, e))?;
+        file.sync_all()
+            .map_err(|e| format!("刷盘临时文件 {:?} 失败: {}", temp, e))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
+    }
+    atomic_replace_file(&temp, target)
+}
+
+/// 崩溃与断电安全的 UTF-8 文本原子写入。
+pub fn atomic_write_str(target: &Path, content: &str) -> Result<(), String> {
+    atomic_write_bytes(target, content.as_bytes())
+}
+
+/// 清理指定目录下因历史崩溃/硬断电遗留的陈旧临时文件（`.tl-*-*.tmp`、`*.db.tmp`、`*.pending`、`datapath.json.tmp`）。
+/// 仅删除修改时间早于 `max_age` 的文件，绝不干扰并发或正在进行的写入。
+pub fn cleanup_stale_temp_files(dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let is_temp = (name.starts_with('.') && name.contains(".tl-") && name.ends_with(".tmp"))
+            || name.ends_with(".db.tmp")
+            || name.ends_with(".pending")
+            || name == "datapath.json.tmp"
+            || name.starts_with("taglauncher.db.migrating")
+            || name.starts_with("taglauncher.db.recovering");
+        if !is_temp {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map_or(false, |age| age >= max_age);
+        if is_stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
 
 /// 判断目录项是否为链接/重解析点（复制时不跟随、遇到即跳过）。
 /// Windows 上 junction 的 file_type().is_symlink() 为 false，必须用
@@ -93,5 +252,59 @@ fn canonicalize_lenient(path: &Path) -> Result<PathBuf, String> {
             }
             _ => return Ok(path.to_path_buf()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_creates_overwrites_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "tl_atomic_fs_{}_{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("配置_测试.json");
+        atomic_write_str(&target, "{\"v\":1}").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"v\":1}");
+
+        // 覆盖已有文件
+        atomic_write_str(&target, "{\"v\":2,\"msg\":\"断电安全\"}").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "{\"v\":2,\"msg\":\"断电安全\"}"
+        );
+
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["配置_测试.json".to_string()]);
+
+        // 验证残留临时文件清理只清理超时临时文件，不误删正式文件
+        let stale_tmp = dir.join(".配置_测试.json.tl-999-1.tmp");
+        let fresh_tmp = dir.join("taglauncher_auto_1.db.tmp");
+        std::fs::write(&stale_tmp, b"orphan").unwrap();
+        std::fs::write(&fresh_tmp, b"in-progress").unwrap();
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(7200);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale_tmp)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        cleanup_stale_temp_files(&dir, Duration::from_secs(600));
+        assert!(!stale_tmp.exists(), "超时孤儿临时文件应被清理");
+        assert!(fresh_tmp.exists(), "未超时的在途临时文件不得误删");
+        assert!(target.exists(), "正式文件不得受影响");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

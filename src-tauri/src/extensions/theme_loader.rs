@@ -212,6 +212,13 @@ pub fn load_custom_themes(themes_dir: &Path) -> CustomThemesResult {
     };
 
     for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
         let path = entry.path();
         let manifest_path = if path.is_dir() {
             path.join("theme.json")
@@ -333,35 +340,64 @@ pub fn install_theme_file(
         // 源与目标互相包含时替换语义不成立或会自我递归，必须逐一区分处理。
         match fs_util::detect_dir_nesting(source_path, &target_path)? {
             fs_util::DirNesting::Same => {
-                // 源即目标（对已安装的主题包再次导入）：跳过删除与拷贝，
-                // 直接重写 theme.json 完成再注册。
+                // 源即目标（对已安装的主题包再次导入）：跳过删除与拷贝，原子重写 theme.json。
                 let payload = theme_to_pretty_json(&theme)?;
-                std::fs::write(target_path.join("theme.json"), payload)
+                fs_util::atomic_write_str(&target_path.join("theme.json"), &payload)
                     .map_err(|e| format!("无法写入主题文件: {}", e))?;
             }
             fs_util::DirNesting::SourceContainsTarget => {
-                // 源是目标的祖先（如把主题根目录本身当主题包导入）：继续执行会把整个
-                // 主题目录搬进其子目录，明确拒绝。
                 return Err("不能把主题目录的父目录作为主题包导入".to_string());
             }
             fs_util::DirNesting::TargetContainsSource => {
-                // 源在目标内（已安装主题包里的子目录）：替换式删除会连源一起删掉，明确拒绝。
                 return Err("不能把已安装主题目录内的子目录作为主题包导入".to_string());
             }
             fs_util::DirNesting::Disjoint => {
-                if replaced {
-                    std::fs::remove_dir_all(&target_path)
-                        .map_err(|e| format!("无法替换主题包: {}", e))?;
+                // 先完整拷贝并刷盘到同级暂存目录，成功后再替换旧目录：
+                // 避免拷贝中途失败或进程崩溃把用户原本已安装的旧主题包误删。
+                let stage_dir = themes_dir.join(format!(
+                    ".theme-stage-{}-{}",
+                    std::process::id(),
+                    file_stem
+                ));
+                let backup_dir = themes_dir.join(format!(
+                    ".theme-prev-{}-{}",
+                    std::process::id(),
+                    file_stem
+                ));
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                let _ = std::fs::remove_dir_all(&backup_dir);
+                let stage_res = (|| -> Result<(), String> {
+                    fs_util::copy_dir_all(source_path, &stage_dir)?;
+                    let payload = theme_to_pretty_json(&theme)?;
+                    fs_util::atomic_write_str(&stage_dir.join("theme.json"), &payload)
+                        .map_err(|e| format!("无法写入主题文件: {}", e))
+                })();
+                if let Err(e) = stage_res {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return Err(e);
                 }
-                fs_util::copy_dir_all(source_path, &target_path)?;
-                let payload = theme_to_pretty_json(&theme)?;
-                std::fs::write(target_path.join("theme.json"), payload)
-                    .map_err(|e| format!("无法写入主题文件: {}", e))?;
+                if replaced {
+                    if let Err(e) = std::fs::rename(&target_path, &backup_dir) {
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                        return Err(format!("无法替换主题包: {}", e));
+                    }
+                }
+                if let Err(e) = std::fs::rename(&stage_dir, &target_path) {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    if replaced {
+                        let _ = std::fs::rename(&backup_dir, &target_path);
+                    }
+                    return Err(format!("无法落位主题包: {}", e));
+                }
+                if replaced {
+                    let _ = std::fs::remove_dir_all(&backup_dir);
+                }
             }
         }
     } else {
         let payload = theme_to_pretty_json(&theme)?;
-        std::fs::write(&target_path, payload).map_err(|e| format!("无法写入主题文件: {}", e))?;
+        fs_util::atomic_write_str(&target_path, &payload)
+            .map_err(|e| format!("无法写入主题文件: {}", e))?;
     }
 
     Ok(ThemeInstallResult {
@@ -383,10 +419,8 @@ pub fn export_theme_file(
         .unwrap_or_else(|| format!("{}.json", sanitize_theme_file_stem(&theme.id)));
     let json = theme_to_pretty_json(&theme)?;
 
-    if let Some(parent) = target_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建导出目录: {}", e))?;
-    }
-    std::fs::write(target_path, &json).map_err(|e| format!("无法写入导出文件: {}", e))?;
+    fs_util::atomic_write_str(target_path, &json)
+        .map_err(|e| format!("无法写入导出文件: {}", e))?;
 
     Ok(ThemeExportPayload {
         theme,

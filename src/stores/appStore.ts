@@ -330,8 +330,11 @@ interface AppState {
   clearWorkspaceFilters: () => void;
 }
 
+let hasUnflushedPrefs = false;
+
 export const useAppStore = create<AppState>((set, get) => {
   const persistNow = () => {
+    hasUnflushedPrefs = false;
     const state = get();
     persistWorkspacePrefs({
       viewMode: state.viewMode,
@@ -550,8 +553,10 @@ export const useAppStore = create<AppState>((set, get) => {
     set({ cardSizeScale: next });
     // 同步写 CSS 变量：ItemGrid 的列数重算 effect 运行于本次渲染之后，读取的已是新值
     applyCardSizeVars(next, get().iconSizeScale);
-    // 滑杆拖动期 rAF 节流调用传 persist:false，松手才序列化（拖一次只写一次盘）
+    // 滑杆拖动期 rAF 节流调用传 persist:false，松手才序列化（拖一次只写一次盘）；
+    // 若拖动中途触发窗口关闭或系统关机，由 pagehide/beforeunload 兜底刷盘。
     if (options?.persist !== false) persistNow();
+    else hasUnflushedPrefs = true;
   },
   setIconSizeScale: (scale, options) => {
     const next = clampSizeScale(scale, ICON_SIZE_SCALE_RANGE);
@@ -559,6 +564,7 @@ export const useAppStore = create<AppState>((set, get) => {
     set({ iconSizeScale: next });
     applyCardSizeVars(get().cardSizeScale, next);
     if (options?.persist !== false) persistNow();
+    else hasUnflushedPrefs = true;
   },
   persistWorkspacePrefsNow: () => {
     persistNow();
@@ -639,3 +645,13 @@ export const useAppStore = create<AppState>((set, get) => {
   },
   };
 });
+
+if (typeof window !== "undefined") {
+  const flushDirtyPrefsOnClose = () => {
+    if (hasUnflushedPrefs) {
+      useAppStore.getState().persistWorkspacePrefsNow();
+    }
+  };
+  window.addEventListener("pagehide", flushDirtyPrefsOnClose);
+  window.addEventListener("beforeunload", flushDirtyPrefsOnClose);
+}

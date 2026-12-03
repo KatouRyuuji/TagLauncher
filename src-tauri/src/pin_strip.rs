@@ -683,8 +683,34 @@ pub fn handle_text_runs(
     runs
 }
 
+/// 退出或重启收尾：隐藏并销毁原生探头把手窗口，确保无顶层 Win32 窗口残留。
+pub fn destroy(app: &AppHandle) {
+    #[cfg(windows)]
+    {
+        let hwnd = {
+            let mut s = lock();
+            s.visible = false;
+            s.hover = false;
+            std::mem::replace(&mut s.hwnd, 0)
+        };
+        if hwnd == 0 {
+            return;
+        }
+        if crate::quick::current_thread_is_ui() {
+            win::destroy_hwnd(hwnd);
+        } else {
+            let _ = app.run_on_main_thread(move || win::destroy_hwnd(hwnd));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+}
+
 #[cfg(windows)]
 fn apply(app: &AppHandle) {
+    if crate::lifecycle::is_shutting_down() {
+        return;
+    }
     let (hwnd, creating) = {
         let s = lock();
         (s.hwnd, s.creating)
@@ -730,8 +756,9 @@ mod win {
         TrackMouseEvent, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowLongW, GetWindowRect, LoadCursorW,
-        RegisterClassW, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongW,
+        GetWindowRect, LoadCursorW, RegisterClassW, SetWindowLongW, SetWindowPos, ShowWindow,
+        GWL_EXSTYLE, HWND_TOPMOST,
         IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND,
         WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW, WS_EX_LAYERED,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -865,6 +892,15 @@ mod win {
                 present(h);
             } else {
                 ShowWindow(h, SW_HIDE);
+            }
+        }
+    }
+
+    pub fn destroy_hwnd(hwnd: isize) {
+        if hwnd != 0 {
+            unsafe {
+                ShowWindow(hwnd as HWND, SW_HIDE);
+                let _ = DestroyWindow(hwnd as HWND);
             }
         }
     }

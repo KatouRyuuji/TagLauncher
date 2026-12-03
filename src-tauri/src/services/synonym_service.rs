@@ -1,3 +1,4 @@
+use crate::extensions::fs_util;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -26,7 +27,7 @@ fn builtin_groups() -> &'static [Vec<String>] {
         .as_slice()
 }
 
-/// 解析同义词文件路径
+/// 解析同义词文件路径（首次落盘统一走断电安全原子写，避免启动瞬间崩溃留下半截 JSON）。
 fn resolve_synonyms_path(app: &AppHandle, default_content: &str) -> Result<PathBuf, String> {
     let exe_path = std::env::current_exe()
         .map_err(|e| e.to_string())?
@@ -37,7 +38,7 @@ fn resolve_synonyms_path(app: &AppHandle, default_content: &str) -> Result<PathB
     if exe_path.exists() {
         return Ok(exe_path);
     }
-    if std::fs::write(&exe_path, default_content).is_ok() {
+    if fs_util::atomic_write_str(&exe_path, default_content).is_ok() {
         return Ok(exe_path);
     }
 
@@ -49,7 +50,7 @@ fn resolve_synonyms_path(app: &AppHandle, default_content: &str) -> Result<PathB
 
     let fallback_path = app_data_dir.join("synonyms.json");
     if !fallback_path.exists() {
-        std::fs::write(&fallback_path, default_content).map_err(|e| e.to_string())?;
+        fs_util::atomic_write_str(&fallback_path, default_content)?;
     }
     Ok(fallback_path)
 }
@@ -137,7 +138,16 @@ pub fn read_synonyms_cached(app: &AppHandle) -> Result<(u64, Arc<Vec<Vec<String>
     }
 
     let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let file_groups: Vec<Vec<String>> = serde_json::from_str(&content).unwrap_or_default();
+    let file_groups: Vec<Vec<String>> = match serde_json::from_str(&content) {
+        Ok(groups) => groups,
+        Err(e) => {
+            log::warn!(
+                "[synonyms] 用户同义词文件 {:?} JSON 格式异常，已回退内置同义词且不覆盖原文件: {e}",
+                path
+            );
+            Vec::new()
+        }
+    };
     let merged = Arc::new(merge_groups(builtin_groups(), file_groups));
     let next_epoch = guard.as_ref().map_or(1, |c| c.epoch + 1);
     *guard = Some(CachedSynonyms {

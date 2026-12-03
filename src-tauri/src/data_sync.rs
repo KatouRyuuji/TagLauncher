@@ -79,12 +79,19 @@ impl VersionTracker {
 static WAKE: OnceLock<Mutex<Sender<()>>> = OnceLock::new();
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static READ_WARNED: AtomicBool = AtomicBool::new(false);
+static STOPPED: AtomicBool = AtomicBool::new(false);
 
-/// 立即检测一次（窗口获焦、唤出时调用）。检测线程未启动时无操作。
+/// 立即检测一次（窗口获焦、唤出时调用）。检测线程未启动或已停止时无操作。
 pub fn poke() {
     if let Some(tx) = WAKE.get() {
         let _ = tx.lock().unwrap_or_else(|p| p.into_inner()).send(());
     }
+}
+
+/// 停止数据同步轮询线程并立即唤醒使其退出，防止关库期间继续打开只读连接。
+pub fn shutdown() {
+    STOPPED.store(true, Ordering::SeqCst);
+    poke();
 }
 
 fn now_ms() -> u64 {
@@ -118,6 +125,9 @@ fn poll_interval(app: &AppHandle) -> Duration {
 
 /// 检测一轮：有变化时广播并返回来源。
 pub fn check_once(app: &AppHandle, tracker: &mut VersionTracker) -> Option<ChangeOrigin> {
+    if STOPPED.load(Ordering::Acquire) || crate::lifecycle::is_shutting_down() {
+        return None;
+    }
     let db = app.try_state::<Database>()?;
     let read = match db.read_data_version() {
         Ok(v) => v,
@@ -164,6 +174,9 @@ pub fn start(app: &AppHandle) {
             let mut interval = poll_interval(&app);
             let mut ticks: u32 = 0;
             loop {
+                if STOPPED.load(Ordering::Acquire) || crate::lifecycle::is_shutting_down() {
+                    return;
+                }
                 let woken = match rx.recv_timeout(interval) {
                     Ok(()) => {
                         // 合并短时间内的多次唤醒
@@ -173,6 +186,9 @@ pub fn start(app: &AppHandle) {
                     Err(RecvTimeoutError::Timeout) => false,
                     Err(RecvTimeoutError::Disconnected) => return,
                 };
+                if STOPPED.load(Ordering::Acquire) || crate::lifecycle::is_shutting_down() {
+                    return;
+                }
                 check_once(&app, &mut tracker);
                 ticks = ticks.wrapping_add(1);
                 if woken || interval == HIDDEN_INTERVAL || ticks % VISIBILITY_EVERY == 0 {

@@ -503,7 +503,9 @@ pub fn init(app: &AppHandle) {
         let _ = std::thread::Builder::new()
             .name("tl-pin-init".into())
             .spawn(move || {
-                std::thread::sleep(Duration::from_millis(1500));
+                if !crate::lifecycle::sleep_or_shutdown(Duration::from_millis(1500)) {
+                    return;
+                }
                 if let Err(e) = restore(&app) {
                     log::warn!("[pin] {e}");
                 }
@@ -1351,7 +1353,7 @@ fn set_foreground_hook(app: &AppHandle, on: bool) {
     {
         let _ = HOOK_APP.set(app.clone());
         let install = move || {
-            use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
+            use windows_sys::Win32::UI::Accessibility::SetWinEventHook;
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
                 WINEVENT_OUTOFCONTEXT,
@@ -1385,24 +1387,49 @@ fn set_foreground_hook(app: &AppHandle, on: bool) {
                     )
                 };
                 MOVE_HOOK.store(m as isize, Ordering::SeqCst);
-            } else if !on && current != 0 {
-                // SAFETY：current / MOVE_HOOK 是本线程装的钩子
-                unsafe {
-                    UnhookWinEvent(current as _);
-                    let m = MOVE_HOOK.swap(0, Ordering::SeqCst);
-                    if m != 0 {
-                        UnhookWinEvent(m as _);
-                    }
-                }
-                HOOK.store(0, Ordering::SeqCst);
+            } else if !on {
+                unhook_win_events_on_ui_thread();
             }
         };
-        if let Err(e) = app.run_on_main_thread(install) {
+        if crate::quick::current_thread_is_ui() {
+            install();
+        } else if let Err(e) = app.run_on_main_thread(install) {
             log::warn!("[pin] 前台事件钩子切换失败：{e}");
         }
     }
     #[cfg(not(windows))]
     let _ = (app, on);
+}
+
+#[cfg(windows)]
+fn unhook_win_events_on_ui_thread() {
+    use windows_sys::Win32::UI::Accessibility::UnhookWinEvent;
+    let h = HOOK.swap(0, Ordering::SeqCst);
+    let m = MOVE_HOOK.swap(0, Ordering::SeqCst);
+    unsafe {
+        if h != 0 {
+            UnhookWinEvent(h as _);
+        }
+        if m != 0 {
+            UnhookWinEvent(m as _);
+        }
+    }
+}
+
+/// 退出或重启收尾：终止抽屉动画与轮询线程，卸载前台/拖动 WinEvent 钩子并销毁原生探头把手窗口。
+pub fn shutdown(app: &AppHandle) {
+    ANIM_GEN.fetch_add(1, Ordering::SeqCst);
+    MOVE_GEN.fetch_add(1, Ordering::SeqCst);
+    LEAVE_GEN.fetch_add(1, Ordering::SeqCst);
+    set_caption_drag(false);
+    {
+        let mut r = rt();
+        r.dragging = false;
+        r.surface = Surface::Search;
+        r.drawer = DrawerState::Collapsed;
+    }
+    set_foreground_hook(app, false);
+    crate::pin_strip::destroy(app);
 }
 
 // ── 钉住顶栏原生拖动（WM_NCHITTEST → HTCAPTION） ──
