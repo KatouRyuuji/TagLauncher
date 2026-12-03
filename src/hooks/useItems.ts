@@ -196,7 +196,9 @@ export function useItems() {
   // 只用语义化参数触发查询：启动时 tags/relations/cabinets 到达会换掉 descendantsMap /
   // cabinetTreeKey 引用，但默认「全部」视图的后端参数不变。若因引用变化重发，
   // 在途的首屏 view_query 会被 latestOnly 丢掉，首屏要再等一轮。
+  // 柜视图例外：父柜成员含子孙，树变化时 cabinetId 等参数不变，仍须重查。
   const viewArgsKey = JSON.stringify(viewArgs);
+  const cabinetTreeTrigger = scope === "cabinet" ? cabinetTreeKey : "";
   const [listReady, setListReady] = useState(false);
   /** 视图内名称跳转（typeahead）：后端在同一组视图参数下找，不重拍冻结键 */
   const typeahead = useCallback(
@@ -247,7 +249,7 @@ export function useItems() {
           setListReady(true);
         }
       });
-  }, [viewArgsKey, scopeKey, reloadEpoch, dataEpoch, runView, store]);
+  }, [viewArgsKey, cabinetTreeTrigger, scopeKey, reloadEpoch, dataEpoch, runView, store]);
 
   // 侧栏标签计数与单击筛选同一口径：父标签并入后代
   const tagGroups = useMemo(

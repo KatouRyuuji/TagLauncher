@@ -194,6 +194,23 @@ describe("外部改名后的界面刷新", () => {
     expect(db.viewQuery).toHaveBeenLastCalledWith(expect.objectContaining({ selectedGroups: [[1, 2]] }));
   });
 
+  it("柜视图下文件柜树变化会重查（父柜成员含子孙，参数里的 cabinetId 不变）", async () => {
+    useAppStore.setState({ selectedCabinetId: 7 });
+    const { result } = renderHook(useItems);
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    vi.mocked(db.viewQuery).mockClear();
+    act(() => {
+      useAppStore.setState({
+        cabinets: [
+          { id: 7, name: "父", color: "#000", created_at: "2026-01-01", folder_path: null, folder_truncated: false, folder_state: null, parent_id: null },
+          { id: 8, name: "子", color: "#000", created_at: "2026-01-01", folder_path: null, folder_truncated: false, folder_state: null, parent_id: 7 },
+        ],
+      });
+    });
+    await waitFor(() => expect(db.viewQuery).toHaveBeenCalledTimes(1));
+    expect(db.viewQuery).toHaveBeenLastCalledWith(expect.objectContaining({ scope: "cabinet", cabinetId: 7 }));
+  });
+
   it("libraryStats 等首屏 view_query 完成后再拉，避免和首屏抢索引锁", async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
