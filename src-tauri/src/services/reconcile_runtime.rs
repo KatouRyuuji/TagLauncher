@@ -124,8 +124,10 @@ pub fn run_sweep(app: &AppHandle) -> Result<ReconcileSummary, String> {
             ));
         }
         applied += chunk.len();
-        // 块间让出全局锁：大批量回写（如整盘失效）不再阻塞读取
-        std::thread::yield_now();
+        // 块间真实让出全局写锁 2ms（Windows 下 yield_now 在无同核就绪线程时立即返回会饿死并发请求）
+        if applied < writes.len() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
     Ok(summarize(&writes, started.elapsed()))
 }

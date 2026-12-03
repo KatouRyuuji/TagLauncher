@@ -481,7 +481,18 @@ pub fn run() {
                 }
             }
 
+            let verify_boot_db = database.skipped_boot_quick_check();
             app.manage(database);
+            if verify_boot_db {
+                let verify_handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(8));
+                    let db = verify_handle.state::<Database>();
+                    if let Err(e) = db.verify_quick_check_readonly() {
+                        log::error!("[db] 冷启动后置完整性复核未通过: {e}");
+                    }
+                });
+            }
             app.manage(services::search_index::SearchIndex::default());
             data_sync::start(app.handle());
             app.manage(registry);
@@ -713,6 +724,9 @@ pub fn run() {
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 clear_recent_on_exit(app);
+                if let Some(db) = app.try_state::<Database>() {
+                    db.mark_clean_shutdown();
+                }
             }
         });
 }

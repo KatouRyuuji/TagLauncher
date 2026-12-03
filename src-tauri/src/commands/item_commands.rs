@@ -103,8 +103,8 @@ pub fn get_items(
     include_visuals: Option<bool>,
 ) -> Result<Vec<ItemWithTags>, String> {
     let mut items = {
-        let conn = db.get_conn();
-        item_service::get_items(&conn)?
+        let ro = db.query_conn()?;
+        item_service::get_items(ro.conn())?
     };
     if include_visuals.unwrap_or(true) {
         item_service::fill_visuals(&app, &mut items);
@@ -157,8 +157,8 @@ pub struct ItemVisual {
 #[tauri::command(async)]
 pub fn get_item_visual(app: AppHandle, db: State<Database>, id: i64) -> Result<ItemVisual, String> {
     let mut item = {
-        let conn = db.get_conn();
-        item_service::select_item_by_id(&conn, id)?
+        let ro = db.query_conn()?;
+        item_service::select_item_by_id(ro.conn(), id)?
     };
     if !item.is_missing {
         crate::services::icon_service::fill_item_visual(&app, &mut item);
@@ -181,8 +181,8 @@ pub fn get_item_visual(app: AppHandle, db: State<Database>, id: i64) -> Result<I
 pub fn get_item(app: AppHandle, db: State<Database>, id: i64) -> Result<ItemWithTags, String> {
     // 锁内只取数据，释放锁后再补图标（PowerShell/文件 IO），避免阻塞其它命令。
     let mut item = {
-        let conn = db.get_conn();
-        item_service::get_item(&conn, id)?
+        let ro = db.query_conn()?;
+        item_service::get_item(ro.conn(), id)?
     };
     item_service::fill_visuals(&app, std::slice::from_mut(&mut item));
     crate::services::asset_scope::allow_items(&app, std::slice::from_ref(&item));
@@ -198,8 +198,8 @@ pub fn get_items_by_ids(
     include_visuals: Option<bool>,
 ) -> Result<Vec<ItemWithTags>, String> {
     let mut items = {
-        let conn = db.get_conn();
-        item_service::get_items_by_ids(&conn, &ids)?
+        let ro = db.query_conn()?;
+        item_service::get_items_by_ids(ro.conn(), &ids)?
     };
     if include_visuals.unwrap_or(true) {
         item_service::fill_visuals(&app, &mut items);

@@ -146,30 +146,41 @@ fn emit_imported(app: &AppHandle, created_count: usize) {
     }
 }
 
-/// 全量补扫一个根：离线时跳过；在线但未挂上通知时先尝试挂载。
-fn full_scan(
+/// 检查或补扫一个监视根：
+/// - 首次挂载、通知溢出（`force_rescan == true`）或降级为轮询模式（`debouncer.is_none()`）时执行全量扫描；
+/// - 当系统通知（`ReadDirectoryChangesW`）已健康挂载且无溢出时，仅做轻量目录在线探活，不再每 600s 盲扫数万文件。
+fn check_or_scan_root(
     app: &AppHandle,
     state: &mut RootState,
     index: usize,
     tx: &Sender<(usize, DebounceEventResult)>,
+    force_rescan: bool,
 ) {
     let online = state.path.is_dir();
-    if online && state.debouncer.is_none() {
+    if !online {
+        // 根目录离线（如移动硬盘拔出）：释放旧监视句柄，待盘重新接入时重新挂载并补扫
+        state.debouncer = None;
+        state.next_scan = Instant::now() + FULL_SCAN_INTERVAL;
+        return;
+    }
+    let was_unattached = state.debouncer.is_none();
+    if was_unattached {
         attach(state, index, tx);
     }
+    let polling_fallback = state.debouncer.is_none();
     state.next_scan = Instant::now()
-        + if online && state.debouncer.is_none() {
+        + if polling_fallback {
             POLL_INTERVAL
         } else {
             FULL_SCAN_INTERVAL
         };
-    if !online {
-        return;
-    }
-    let db = app.state::<Database>();
-    match watch_service::scan_root(&db, state.key) {
-        Ok(result) => emit_imported(app, result.created_count),
-        Err(error) => log::warn!("[folder-watch] {} 补扫失败: {error}", state.key),
+
+    if was_unattached || polling_fallback || force_rescan {
+        let db = app.state::<Database>();
+        match watch_service::scan_root(&db, state.key) {
+            Ok(result) => emit_imported(app, result.created_count),
+            Err(error) => log::warn!("[folder-watch] {} 补扫失败: {error}", state.key),
+        }
     }
 }
 
@@ -192,7 +203,7 @@ fn worker_loop(app: AppHandle, roots: Vec<(RootKey, String)>, stop: Arc<AtomicBo
                 break;
             }
             if Instant::now() >= state.next_scan {
-                full_scan(&app, state, index, &tx);
+                check_or_scan_root(&app, state, index, &tx, false);
             }
         }
         let (index, result) = match rx.recv_timeout(WAKE_INTERVAL) {
@@ -206,10 +217,10 @@ fn worker_loop(app: AppHandle, roots: Vec<(RootKey, String)>, stop: Arc<AtomicBo
         let plan = plan_events(result);
         if plan.rescan {
             log::warn!(
-                "[folder-watch] {} 变更通知溢出或报错，安排全量补扫",
+                "[folder-watch] {} 变更通知溢出或报错，立即执行全量补扫",
                 state.key
             );
-            state.next_scan = Instant::now();
+            check_or_scan_root(&app, state, index, &tx, true);
         }
         if !plan.import.is_empty() {
             let db = app.state::<Database>();

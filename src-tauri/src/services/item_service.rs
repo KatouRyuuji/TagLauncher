@@ -29,6 +29,7 @@ pub fn item_from_row(row: &rusqlite::Row) -> rusqlite::Result<Item> {
         path: row.get(2)?,
         item_type: row.get(3)?,
         icon_path: row.get(4)?,
+        auto_icon_path: None,
         created_at: row.get(5)?,
         last_used_at: row.get(6)?,
         is_favorite: fav != 0,
@@ -66,7 +67,7 @@ fn row_identity(volume_serial: Option<i64>, file_id_hex: Option<String>) -> Opti
 /// 按 id 取回单个 Item。
 pub(crate) fn select_item_by_id(conn: &Connection, id: i64) -> Result<Item, String> {
     let sql = format!("SELECT {} FROM items WHERE id = ?1", ITEM_COLS);
-    conn.prepare(&sql)
+    conn.prepare_cached(&sql)
         .map_err(|e| e.to_string())?
         .query_row([id], item_from_row)
         .map_err(|e| e.to_string())
@@ -297,8 +298,34 @@ fn path_file_times(path: &str) -> FileTimes {
     std::fs::metadata(path).map(|m| file_times(&m)).unwrap_or((None, None))
 }
 
-/// 采集单文件元数据（纯文件系统/FFI 访问，不触碰数据库）。
+/// 采集单文件元数据（优先走单句柄 `probe_path_fast`，把 6 次 stat/open 系统调用收敛为 1 次）。
 fn collect_add_meta(path: &str) -> AddFileMeta {
+    if let Some(probe) = file_identity::probe_path_fast(path) {
+        let item_type = if probe.is_dir {
+            "folder"
+        } else {
+            classify_by_extension(
+                Path::new(path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_lowercase())
+                    .as_deref(),
+            )
+        };
+        let sig = if !probe.is_dir && !probe.is_cloud_placeholder && probe.size > 0 {
+            file_identity::compute_signature(path)
+        } else {
+            None
+        };
+        return AddFileMeta {
+            path: path.to_string(),
+            name: get_name(path),
+            item_type,
+            identity: probe.identity,
+            sig,
+            times: (probe.fs_created_at, probe.fs_modified_at),
+        };
+    }
     AddFileMeta {
         path: path.to_string(),
         name: get_name(path),
@@ -307,6 +334,48 @@ fn collect_add_meta(path: &str) -> AddFileMeta {
         sig: file_identity::compute_signature(path),
         times: path_file_times(path),
     }
+}
+
+fn probe_import_entry(path: String) -> Result<AddFileMeta, AddItemFailure> {
+    if path.trim().is_empty() {
+        return Err(AddItemFailure {
+            path,
+            error: "路径不能为空".to_string(),
+        });
+    }
+    if let Some(probe) = file_identity::probe_path_fast(&path) {
+        let item_type = if probe.is_dir {
+            "folder"
+        } else {
+            classify_by_extension(
+                Path::new(&path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_lowercase())
+                    .as_deref(),
+            )
+        };
+        let sig = if !probe.is_dir && !probe.is_cloud_placeholder && probe.size > 0 {
+            file_identity::compute_signature(&path)
+        } else {
+            None
+        };
+        return Ok(AddFileMeta {
+            name: get_name(&path),
+            path,
+            item_type,
+            identity: probe.identity,
+            sig,
+            times: (probe.fs_created_at, probe.fs_modified_at),
+        });
+    }
+    if std::fs::symlink_metadata(&path).is_err() {
+        return Err(AddItemFailure {
+            path,
+            error: "路径不存在".to_string(),
+        });
+    }
+    Ok(collect_add_meta(&path))
 }
 
 /// 添加项目：以文件身份(卷序列号+文件ID)为唯一键去重；取不到身份时回退按 path 去重。
@@ -331,9 +400,12 @@ fn add_one_with_meta(conn: &Connection, meta: &AddFileMeta) -> Result<(Item, boo
     if let Some(idn) = identity {
         // 连同既有记录的路径与内容签名一起取出：签名用于二次校验，路径用于区分冲突情形。
         let existing: Option<(i64, String, Option<i64>, Option<i64>, Option<i64>)> = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT id, path, sig_size, sig_head, sig_tail FROM items \
                  WHERE volume_serial = ?1 AND file_id = ?2",
+            )
+            .map_err(|e| e.to_string())?
+            .query_row(
                 params![idn.volume_serial as i64, idn.file_id_hex()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
@@ -401,11 +473,9 @@ fn add_one_with_meta(conn: &Connection, meta: &AddFileMeta) -> Result<(Item, boo
     // 取到身份时身份查询必然 miss，若跳过 path 去重会重复 INSERT 同路径行
     // （v005 起 path 无唯一约束，数据库层面不再兜底）。
     let existing_by_path: Option<(i64, Option<String>)> = conn
-        .query_row(
-            "SELECT id, file_id FROM items WHERE path = ?1",
-            [path],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .prepare_cached("SELECT id, file_id FROM items WHERE path = ?1")
+        .map_err(|e| e.to_string())?
+        .query_row([path], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .map_err(|e| e.to_string())?;
 
@@ -453,10 +523,12 @@ fn add_one_with_meta(conn: &Connection, meta: &AddFileMeta) -> Result<(Item, boo
         Some(i) => (Some(i.volume_serial as i64), Some(i.file_id_hex())),
         None => (None, None),
     };
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO items (name, path, type, volume_serial, file_id, sig_size, sig_head, sig_tail, \
          fs_created_at, fs_modified_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
+    )
+    .map_err(|e| e.to_string())?
+    .execute(params![
             name,
             path,
             item_type,
@@ -559,26 +631,42 @@ pub fn add_items_with_context(
         };
     }
 
-    // ① 锁外采集（含空路径预检，非法项不进写库段）
-    let mut metas = Vec::with_capacity(paths.len());
+    // ① 锁外并行采集（批量导入 ≥ 8 条时启用最多 8 路工作线程并发采样文件身份与首尾哈希，严格保持输入顺序）
+    let probed_results: Vec<Result<AddFileMeta, AddItemFailure>> = if paths.len() < 8 {
+        paths.into_iter().map(probe_import_entry).collect()
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4)
+            .min(paths.len());
+        let chunk_size = paths.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in paths.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .cloned()
+                        .map(probe_import_entry)
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut merged = Vec::with_capacity(paths.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    merged.extend(part);
+                }
+            }
+            merged
+        })
+    };
+    let mut metas = Vec::with_capacity(probed_results.len());
     let mut failed = Vec::new();
-    for path in paths {
-        if path.trim().is_empty() {
-            failed.push(AddItemFailure {
-                path,
-                error: "路径不能为空".to_string(),
-            });
-            continue;
+    for res in probed_results {
+        match res {
+            Ok(m) => metas.push(m),
+            Err(f) => failed.push(f),
         }
-        // 不存在的路径不入库（拖放/命令行都走这里）：否则会以普通对象落库且无失败反馈（BUG-14）
-        if std::fs::symlink_metadata(&path).is_err() {
-            failed.push(AddItemFailure {
-                path,
-                error: "路径不存在".to_string(),
-            });
-            continue;
-        }
-        metas.push(collect_add_meta(&path));
     }
 
     // ② 锁内单事务批量写库
@@ -1156,59 +1244,161 @@ fn read_reconcile_scope(conn: &Connection, cabinet_id: Option<i64>) -> Result<Ve
 /// 【对账·第二段】不持 DB 锁：对每个对象做 exists()/get_identity(FFI)/compute_signature(读文件)/
 /// resolve_path(FFI 枚举盘符) 等重 IO，产出写入计划。纯文件系统访问，不触碰数据库，
 /// 故可在释放全局 DB 锁后执行——这是把重 IO 移出锁的关键一段。
+enum RowProbeOutcome {
+    Present(Vec<ReconcileWrite>),
+    Missing(ReconcileRow),
+}
+
+fn probe_reconcile_row(row: ReconcileRow) -> RowProbeOutcome {
+    let expected = || ReconcileGuard {
+        path: row.path.clone(),
+        is_missing: row.is_missing,
+    };
+    let has_id = row.volume_serial.is_some() && row.file_id.is_some();
+
+    // 快路径：优先单句柄 `probe_path_fast`（一次系统调用拿到时间戳、身份与云占位标记）
+    if let Some(probe) = file_identity::probe_path_fast(&row.path) {
+        let mut local = Vec::new();
+        let times = (probe.fs_created_at, probe.fs_modified_at);
+        if times != (row.fs_created_at, row.fs_modified_at) {
+            local.push(ReconcileWrite::FileTimes {
+                id: row.id,
+                created: times.0,
+                modified: times.1,
+                expected: expected(),
+            });
+        }
+        if !has_id {
+            if let Some(newid) = probe.identity {
+                local.push(ReconcileWrite::BackfillIdentity {
+                    id: row.id,
+                    volume_serial: newid.volume_serial as i64,
+                    file_id: newid.file_id_hex(),
+                    expected: expected(),
+                });
+            }
+        }
+        if row.sig_size.is_none() && !probe.is_dir && !probe.is_cloud_placeholder && probe.size > 0
+        {
+            if let Some(sig) = file_identity::compute_signature(&row.path) {
+                local.push(ReconcileWrite::BackfillSignature {
+                    id: row.id,
+                    size: sig.size as i64,
+                    head: sig.head_hash as i64,
+                    tail: sig.tail_hash as i64,
+                    expected: expected(),
+                });
+            }
+        }
+        if row.is_missing != 0 {
+            local.push(ReconcileWrite::ClearMissing {
+                id: row.id,
+                expected: expected(),
+            });
+        }
+        return RowProbeOutcome::Present(local);
+    }
+
+    if let Ok(metadata) = std::fs::metadata(&row.path) {
+        let mut local = Vec::new();
+        let (created, modified) = file_times(&metadata);
+        if (created, modified) != (row.fs_created_at, row.fs_modified_at) {
+            local.push(ReconcileWrite::FileTimes {
+                id: row.id,
+                created,
+                modified,
+                expected: expected(),
+            });
+        }
+        if !has_id {
+            if let Some(newid) = file_identity::get_identity(&row.path) {
+                local.push(ReconcileWrite::BackfillIdentity {
+                    id: row.id,
+                    volume_serial: newid.volume_serial as i64,
+                    file_id: newid.file_id_hex(),
+                    expected: expected(),
+                });
+            }
+        }
+        if row.sig_size.is_none() {
+            if let Some(sig) = file_identity::compute_signature(&row.path) {
+                local.push(ReconcileWrite::BackfillSignature {
+                    id: row.id,
+                    size: sig.size as i64,
+                    head: sig.head_hash as i64,
+                    tail: sig.tail_hash as i64,
+                    expected: expected(),
+                });
+            }
+        }
+        if row.is_missing != 0 {
+            local.push(ReconcileWrite::ClearMissing {
+                id: row.id,
+                expected: expected(),
+            });
+        }
+        return RowProbeOutcome::Present(local);
+    }
+
+    RowProbeOutcome::Missing(row)
+}
+
 pub fn plan_reconcile(rows: Vec<ReconcileRow>) -> Vec<ReconcileWrite> {
+    let outcomes: Vec<RowProbeOutcome> = if rows.len() < 32 {
+        rows.into_iter().map(probe_reconcile_row).collect()
+    } else {
+        let total = rows.len();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4)
+            .min(total);
+        let chunk_size = total.div_ceil(workers);
+        let mut iter = rows.into_iter();
+        let mut chunks: Vec<Vec<ReconcileRow>> = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let part: Vec<ReconcileRow> = iter.by_ref().take(chunk_size).collect();
+            if !part.is_empty() {
+                chunks.push(part);
+            }
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|part| {
+                    scope.spawn(move || {
+                        part.into_iter()
+                            .map(probe_reconcile_row)
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut merged = Vec::with_capacity(total);
+            for h in handles {
+                if let Ok(v) = h.join() {
+                    merged.extend(v);
+                }
+            }
+            merged
+        })
+    };
+
     let mut writes = Vec::new();
     let mut resolver = file_identity::FileResolver::default();
-    for row in rows {
-        // metadata() 与 exists() 同一次系统调用（exists 内部即 metadata().is_ok()），顺带取文件时间
-        let metadata = std::fs::metadata(&row.path).ok();
+    for outcome in outcomes {
+        let row = match outcome {
+            RowProbeOutcome::Present(local) => {
+                writes.extend(local);
+                continue;
+            }
+            RowProbeOutcome::Missing(r) => r,
+        };
         let identity = row_identity(row.volume_serial, row.file_id);
-        // 快照随每条写入携带，回写时比对防过期覆盖
         let expected = || ReconcileGuard {
             path: row.path.clone(),
             is_missing: row.is_missing,
         };
 
-        if let Some(metadata) = metadata {
-            let (created, modified) = file_times(&metadata);
-            if (created, modified) != (row.fs_created_at, row.fs_modified_at) {
-                writes.push(ReconcileWrite::FileTimes { id: row.id, created, modified, expected: expected() });
-            }
-            // 口径说明（有意取舍）：路径仍在时不校验"该处文件是否已被替换成另一个文件"
-            // （不比对文件身份），与 resolve_current_path 的身份校验口径不同。对账是每次
-            // 列表刷新都跑的轻量路径，逐对象 FFI 身份比对太贵；被替换的误挂在启动/打开时
-            // 由 resolve_current_path 自愈，此处容忍短暂偏差。
-            if identity.is_none() {
-                // 回填文件ID。唯一冲突=极少数多条记录指向同一物理文件(硬链接/历史重复)，
-                // 由回写阶段记录日志以便排查，不阻断对账（该记录退化为按 path 处理）。
-                if let Some(newid) = file_identity::get_identity(&row.path) {
-                    writes.push(ReconcileWrite::BackfillIdentity {
-                        id: row.id,
-                        volume_serial: newid.volume_serial as i64,
-                        file_id: newid.file_id_hex(),
-                        expected: expected(),
-                    });
-                }
-            }
-            // 惰性回填内容签名（仅文件、一次性）：为跨盘兜底重定位准备弱身份。
-            if row.sig_size.is_none() {
-                if let Some(sig) = file_identity::compute_signature(&row.path) {
-                    writes.push(ReconcileWrite::BackfillSignature {
-                        id: row.id,
-                        size: sig.size as i64,
-                        head: sig.head_hash as i64,
-                        tail: sig.tail_hash as i64,
-                        expected: expected(),
-                    });
-                }
-            }
-            if row.is_missing != 0 {
-                writes.push(ReconcileWrite::ClearMissing {
-                    id: row.id,
-                    expected: expected(),
-                });
-            }
-        } else if let Some(idn) = identity {
+        if let Some(idn) = identity {
             match resolver.resolve(idn, &row.path) {
                 Some(raw_path) => {
                     if let Some(new_path) = accepted_relocate_path(&raw_path) {

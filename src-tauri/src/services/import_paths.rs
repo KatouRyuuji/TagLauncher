@@ -1,7 +1,8 @@
 //! 导入路径预检与文件夹展开。
 //!
-//! 添加对话框需要先知道一批路径里哪些是文件夹；用户选择「加入夹内文件」时，
-//! 再递归收集文件。遍历在锁外做，不碰数据库。
+//! Windows 下采用 `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` 大缓冲批量遍历：
+//! 跳过 NTFS 8.3 短文件名生成，单次内核读取即可就地获得 `cFileName` 与完整文件属性（目录/隐藏/系统/重解析点），
+//! 零逐项 `metadata()` 二次系统调用。
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -98,6 +99,109 @@ pub fn is_skipped_entry(path: &Path) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn walk_files(root: &Path, out: &mut Vec<String>, budget: &mut usize, include_dirs: bool) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
+    };
+    // 云端占位符虽然在 NTFS 下带 REPARSE_POINT 标签，但属于正常文件而非符号链接/目录交接点：
+    // IO_REPARSE_TAG_CLOUD* 高位为 0x9000_xxxx，符号链接与挂载点为 0xA000_000C / 0xA000_0003。
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+    let root_str = root.to_string_lossy();
+    let sep = if root_str.ends_with('\\') || root_str.ends_with('/') {
+        ""
+    } else {
+        "\\"
+    };
+    let pattern_str = format!("{root_str}{sep}*");
+    let pattern: Vec<u16> = std::ffi::OsStr::new(&pattern_str)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe {
+        FindFirstFileExW(
+            pattern.as_ptr(),
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return true;
+    }
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut aborted = false;
+
+    loop {
+        if *budget == 0 {
+            aborted = true;
+            break;
+        }
+        let len = data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.cFileName.len());
+        let name = String::from_utf16_lossy(&data.cFileName[..len]);
+        if name != "." && name != ".." && !should_skip_name(&name) {
+            let attrs = data.dwFileAttributes;
+            let hidden_or_sys = (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0;
+            let is_link = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                && matches!(
+                    data.dwReserved0,
+                    IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+                );
+            if !hidden_or_sys && !is_link {
+                let child = root.join(&name);
+                if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    if include_dirs {
+                        out.push(child.to_string_lossy().into_owned());
+                        *budget = budget.saturating_sub(1);
+                    }
+                    dirs.push(child);
+                } else {
+                    out.push(child.to_string_lossy().into_owned());
+                    *budget = budget.saturating_sub(1);
+                }
+            }
+        }
+
+        let has_next = unsafe { FindNextFileW(handle, &mut data) != 0 };
+        if !has_next {
+            break;
+        }
+    }
+
+    unsafe {
+        let _ = FindClose(handle);
+    }
+    if aborted {
+        return false;
+    }
+
+    for dir in dirs {
+        if *budget == 0 {
+            return false;
+        }
+        if !walk_files(&dir, out, budget, include_dirs) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(windows))]
 fn walk_files(root: &Path, out: &mut Vec<String>, budget: &mut usize, include_dirs: bool) -> bool {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
@@ -157,7 +261,11 @@ fn should_skip_name(name: &str) -> bool {
     }
     matches!(
         lower.as_str(),
-        "desktop.ini" | "thumbs.db" | "ehthumbs.db" | "ehthumbs_vista.db" | "system volume information"
+        "desktop.ini"
+            | "thumbs.db"
+            | "ehthumbs.db"
+            | "ehthumbs_vista.db"
+            | "system volume information"
     )
 }
 
@@ -235,7 +343,10 @@ mod tests {
         assert_eq!(result.paths.len(), 2, "{:?}", result.paths);
         assert!(result.paths.iter().any(|p| p.ends_with("a.mp4")));
         assert!(result.paths.iter().any(|p| p.ends_with("b.png")));
-        assert!(result.paths.iter().all(|p| !p.to_ascii_lowercase().contains("desktop.ini")));
+        assert!(result
+            .paths
+            .iter()
+            .all(|p| !p.to_ascii_lowercase().contains("desktop.ini")));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -252,9 +363,10 @@ mod tests {
             loose.to_string_lossy().to_string(),
             folder.to_string_lossy().to_string(),
         ]);
+        assert!(!result.truncated);
         assert_eq!(result.paths.len(), 2);
-        assert!(result.paths.iter().any(|p| p.ends_with("alone.exe")));
-        assert!(result.paths.iter().any(|p| p.ends_with("in.mp3")));
+        assert!(result.paths[0].ends_with("alone.exe"));
+        assert!(result.paths[1].ends_with("in.mp3"));
         let _ = fs::remove_dir_all(&root);
     }
 }
