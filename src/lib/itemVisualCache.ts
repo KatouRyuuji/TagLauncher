@@ -13,7 +13,7 @@ interface Entry {
 
 const entries = new Map<string, Entry>();
 const MAX_CONCURRENT = 4;
-const MAX_CACHED = 512;
+const MAX_CACHED = 8192;
 let running = 0;
 
 registerPerfStats("itemVisuals", () => {
@@ -29,14 +29,16 @@ registerPerfStats("itemVisuals", () => {
 });
 
 export function itemVisualKey(item: Item): string {
-  return JSON.stringify([item.id, item.path, item.type, item.is_missing, item.icon_path]);
+  return JSON.stringify([item.id, item.path, item.type, item.is_missing, item.icon_path, item.auto_icon_path ?? null]);
 }
 
 /** 自定义图标与图片本身可以直接显示，失效对象保留类型图标。 */
 export function immediateItemVisual(item: Item): string | null | undefined {
   if (item.icon_path?.trim()) return item.icon_path.trim();
   if (item.is_missing) return null;
-  return item.type === "image" ? item.path : undefined;
+  if (item.type === "image") return item.path;
+  if (item.auto_icon_path?.trim()) return item.auto_icon_path.trim();
+  return undefined;
 }
 
 function trimCache() {

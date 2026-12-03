@@ -284,6 +284,8 @@ export interface QuickSearchHit {
   name: string;
   path: string;
   type: ItemWithTags["type"];
+  iconPath?: string | null;
+  autoIconPath?: string | null;
   isFavorite: boolean;
   isMissing: boolean;
   alias?: string | null;
@@ -312,7 +314,8 @@ function hydrateQuickHit(row: QuickSearchHit | ItemWithTags): ItemWithTags {
     name: hit.name,
     path: hit.path,
     type: hit.type,
-    icon_path: null,
+    icon_path: hit.iconPath ?? null,
+    auto_icon_path: hit.autoIconPath ?? null,
     created_at: "",
     last_used_at: undefined,
     is_favorite: hit.isFavorite,

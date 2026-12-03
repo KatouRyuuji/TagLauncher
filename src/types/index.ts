@@ -6,6 +6,8 @@ import type { ContextSelectionInfo } from "../components/ItemCard";
   path: string;
   type: "folder" | "image" | "audio" | "video" | "text" | "document" | "exe" | "bat" | "ps1";
   icon_path?: string | null;
+  /** 后端分页/快搜直出的已缓存自动图标或缩略图路径（与自定义 icon_path 严格隔离） */
+  auto_icon_path?: string | null;
   created_at: string;
   last_used_at?: string;
   is_favorite: boolean;

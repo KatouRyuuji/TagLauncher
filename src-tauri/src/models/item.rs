@@ -11,6 +11,10 @@ pub struct Item {
     #[serde(rename = "type")]
     pub item_type: String,
     pub icon_path: Option<String>,
+    /// 后端在内存分页/快搜阶段直出的已落盘自动图标或缩略图缓存路径；
+    /// 与用户自定义 `icon_path` 严格隔离（不改变右键菜单“清除缩略图”与数据库存储语义）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_icon_path: Option<String>,
     pub created_at: String,
     pub last_used_at: Option<String>,
     pub is_favorite: bool,

@@ -1,21 +1,100 @@
-use crate::models::Item;
+use crate::models::{Item, ItemWithTags};
+#[cfg(target_os = "windows")]
 use crate::services::object_preview_service;
 #[cfg(target_os = "windows")]
 use crate::services::shell_thumbnail;
 #[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::collections::HashSet;
 #[cfg(target_os = "windows")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use tauri::AppHandle;
 
 #[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+static AUTO_ICON_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 #[cfg(target_os = "windows")]
-static AUTO_ICON_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+struct IconCacheIndex {
+    loaded: bool,
+    files: HashSet<Box<str>>,
+}
+
+#[cfg(target_os = "windows")]
+fn cache_index() -> &'static RwLock<IconCacheIndex> {
+    static INDEX: OnceLock<RwLock<IconCacheIndex>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        RwLock::new(IconCacheIndex {
+            loaded: false,
+            files: HashSet::new(),
+        })
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_cache_dir(app: &AppHandle) -> Option<&'static PathBuf> {
+    if let Some(dir) = AUTO_ICON_CACHE_DIR.get() {
+        return Some(dir);
+    }
+    let resolved = crate::services::path_service::resolve_app_paths(app)
+        .ok()?
+        .save_dir
+        .join("item-icons");
+    let _ = std::fs::create_dir_all(&resolved);
+    Some(AUTO_ICON_CACHE_DIR.get_or_init(|| resolved))
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_cache_index_loaded(cache_dir: &Path) {
+    {
+        let r = cache_index().read().unwrap_or_else(|e| e.into_inner());
+        if r.loaded {
+            return;
+        }
+    }
+    let mut w = cache_index().write().unwrap_or_else(|e| e.into_inner());
+    if w.loaded {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(cache_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if !name.ends_with(".none") && !name.ends_with(".pending") {
+                    w.files.insert(name.into());
+                }
+            }
+        }
+    }
+    w.loaded = true;
+}
+
+#[cfg(target_os = "windows")]
+fn record_cached_file(file_name: &str) {
+    let mut w = cache_index().write().unwrap_or_else(|e| e.into_inner());
+    w.files.insert(file_name.into());
+}
+
+/// 跨版本确定性 64-bit FNV-1a 缓存键（仅依赖路径与已知 `fs_modified_at`，热路径零磁盘 stat 系统调用）。
+#[cfg(target_os = "windows")]
+fn item_cache_key(input_path: &str, fs_modified_at: Option<i64>) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in input_path.bytes() {
+        let norm = if b == b'/' {
+            b'\\'
+        } else {
+            b.to_ascii_lowercase()
+        };
+        h ^= u64::from(norm);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    for &b in &fs_modified_at.unwrap_or(-1).to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
 
 /// 判断是否有自定义图标路径
 fn has_icon_path(item: &Item) -> bool {
@@ -25,7 +104,64 @@ fn has_icon_path(item: &Item) -> bool {
         .unwrap_or(false)
 }
 
-/// 计算自动缩略图/图标路径
+/// 零磁盘 IO 快速回填已落盘的自动图标路径（写入 `item.auto_icon_path`，绝不污染自定义 `item.icon_path`）。
+/// 供 `view_query` / `get_items_page` / `quick_search` 分页直出，让前端首帧直接显示已缓存图标，省去逐卡 IPC 往返。
+pub fn fill_cached_auto_visuals_fast(app: &AppHandle, items: &mut [ItemWithTags]) {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(cache_dir) = resolve_cache_dir(app) else {
+            return;
+        };
+        ensure_cache_index_loaded(cache_dir);
+        let idx = cache_index().read().unwrap_or_else(|e| e.into_inner());
+        if idx.files.is_empty() {
+            return;
+        }
+        for row in items.iter_mut() {
+            let item = &mut row.item;
+            if has_icon_path(item) || item.is_missing || item.item_type == "image" {
+                continue;
+            }
+            let key = item_cache_key(&item.path, item.fs_modified_at);
+            if item.item_type == "audio" {
+                for ext in ["jpg", "jpeg", "png", "gif", "bmp", "tiff"] {
+                    let name = format!("{key}-cover.{ext}");
+                    if idx.files.contains(name.as_str()) {
+                        item.auto_icon_path =
+                            Some(cache_dir.join(name).to_string_lossy().into_owned());
+                        break;
+                    }
+                }
+                continue;
+            }
+            if item.item_type == "video" {
+                let vt_name = format!("{key}-vt.png");
+                if idx.files.contains(vt_name.as_str()) {
+                    item.auto_icon_path =
+                        Some(cache_dir.join(vt_name).to_string_lossy().into_owned());
+                    continue;
+                }
+            }
+            let suffix = if is_shortcut_path(&item.path) {
+                "-lnk"
+            } else {
+                "-shell"
+            };
+            let shell_name = format!("{key}{suffix}.png");
+            if idx.files.contains(shell_name.as_str()) {
+                item.auto_icon_path =
+                    Some(cache_dir.join(shell_name).to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, items);
+    }
+}
+
+/// 计算自动缩略图/图标路径（慢路径：缓存未命中时经原生 STA COM 池提取并落盘）。
 fn auto_visual_path(app: &AppHandle, item: &Item) -> Option<String> {
     if item.item_type == "image" {
         return Some(item.path.clone());
@@ -33,45 +169,45 @@ fn auto_visual_path(app: &AppHandle, item: &Item) -> Option<String> {
 
     #[cfg(target_os = "windows")]
     {
-        let resolved = crate::services::path_service::resolve_app_paths(app)
-            .ok()?
-            .save_dir
-            .join("item-icons");
-        let cache_dir = AUTO_ICON_CACHE_DIR.get_or_init(|| resolved);
-        std::fs::create_dir_all(cache_dir).ok()?;
+        let cache_dir = resolve_cache_dir(app)?;
+        ensure_cache_index_loaded(cache_dir);
+        let cache_key = item_cache_key(&item.path, item.fs_modified_at);
 
         if item.item_type == "audio" {
-            if let Some(path) = audio_cover_cached_path(cache_dir, &item.path) {
+            if let Some(path) = audio_cover_cached_path(cache_dir, &cache_key, &item.path) {
                 return Some(path.to_string_lossy().to_string());
             }
             return None;
         }
 
-        // 视频：优先系统缩略图（资源管理器同款首帧画面），取不到再回退关联图标。
-        // 缓存键带 -vt 后缀，与旧版「视频按 exe 归类」时期落的关联图标缓存区分开。
         if item.item_type == "video" {
-            if let Some(path) = video_thumbnail_cached_path(cache_dir, &item.path) {
+            if let Some(path) = video_thumbnail_cached_path(cache_dir, &cache_key, &item.path) {
                 return Some(path.to_string_lossy().to_string());
             }
-            // 缩略图不可用（损坏/无解码器）：回退到关联图标，继续走下方通用流程
         }
 
-        // 快捷方式按目标图标缓存，普通对象按系统图标缓存。
-        let cache_suffix = if is_shortcut_path(&item.path) { "-lnk" } else { "-shell" };
-        let cache_key = icon_cache_key(&item.path);
-        let cached_path = cache_dir.join(format!("{}{}.png", cache_key, cache_suffix));
+        let cache_suffix = if is_shortcut_path(&item.path) {
+            "-lnk"
+        } else {
+            "-shell"
+        };
+        let file_name = format!("{cache_key}{cache_suffix}.png");
+        let cached_path = cache_dir.join(&file_name);
         if cached_path.exists() {
+            record_cached_file(&file_name);
             return Some(cached_path.to_string_lossy().to_string());
         }
 
-        // 失败结果冷却 10 分钟后重试（与视频缩略图同档）；文件大小或修改时间变化时采用新的缓存键。
-        let none_marker = cache_dir.join(format!("{}{}.none", cache_key, cache_suffix));
+        let none_marker = cache_dir.join(format!("{cache_key}{cache_suffix}.none"));
         if none_marker_is_fresh(&none_marker, std::time::Duration::from_secs(600)) {
             return None;
         }
 
         match extract_associated_icon_to_png(&item.path, &cached_path) {
-            Ok(true) => return Some(cached_path.to_string_lossy().to_string()),
+            Ok(true) => {
+                record_cached_file(&file_name);
+                return Some(cached_path.to_string_lossy().to_string());
+            }
             Ok(false) => {
                 let _ = std::fs::write(none_marker, []);
             }
@@ -88,7 +224,7 @@ fn auto_visual_path(app: &AppHandle, item: &Item) -> Option<String> {
     None
 }
 
-/// 为单个项目补齐自动可视路径（图标提取/封面，涉及文件系统与 PowerShell IO，不依赖 DB）。
+/// 为单个项目补齐自动可视路径（供 `get_item_visual` 等显式视觉命令使用）。
 pub fn fill_item_visual(app: &AppHandle, item: &mut Item) {
     if has_icon_path(item) {
         return;
@@ -98,8 +234,7 @@ pub fn fill_item_visual(app: &AppHandle, item: &mut Item) {
     }
 }
 
-/// 手动刷新时清除图标失败标记（.none）：用户点刷新 = 立即重试，不再等负缓存冷却。
-/// 覆盖 shell 图标 / 音频封面 / 视频缩略图三类标记（统一 .none 后缀）。
+/// 手动刷新时清除图标失败标记（.none）并重扫内存缓存集合。
 #[cfg(target_os = "windows")]
 pub fn clear_none_markers(app: &AppHandle) -> Result<(), String> {
     let cache_dir = crate::services::path_service::resolve_app_paths(app)?
@@ -107,8 +242,9 @@ pub fn clear_none_markers(app: &AppHandle) -> Result<(), String> {
         .join("item-icons");
     let entries = match std::fs::read_dir(&cache_dir) {
         Ok(entries) => entries,
-        Err(_) => return Ok(()), // 目录不存在 = 没有标记可清
+        Err(_) => return Ok(()),
     };
+    let mut fresh_files = HashSet::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let is_none_marker = path
@@ -118,8 +254,15 @@ pub fn clear_none_markers(app: &AppHandle) -> Result<(), String> {
             .unwrap_or(false);
         if is_none_marker {
             let _ = std::fs::remove_file(&path);
+        } else if let Some(name) = entry.file_name().to_str() {
+            if !name.ends_with(".pending") {
+                fresh_files.insert(name.into());
+            }
         }
     }
+    let mut w = cache_index().write().unwrap_or_else(|e| e.into_inner());
+    w.files = fresh_files;
+    w.loaded = true;
     Ok(())
 }
 
@@ -138,42 +281,29 @@ fn is_shortcut_path(path: &str) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn icon_cache_key(input_path: &str) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    use std::time::UNIX_EPOCH;
-
-    let mut hasher = DefaultHasher::new();
-    input_path.to_lowercase().hash(&mut hasher);
-
-    if let Ok(meta) = std::fs::metadata(input_path) {
-        meta.len().hash(&mut hasher);
-        if let Ok(modified) = meta.modified() {
-            if let Ok(duration) = modified.duration_since(UNIX_EPOCH) {
-                duration.as_nanos().hash(&mut hasher);
-            }
-        }
-    }
-
-    format!("{:016x}", hasher.finish())
-}
-
-#[cfg(target_os = "windows")]
-fn audio_cover_cached_path(cache_dir: &Path, input_path: &str) -> Option<PathBuf> {
-    let key = icon_cache_key(input_path);
-    let no_cover_marker = cache_dir.join(format!("{}-cover.none", key));
-    if no_cover_marker.exists() {
+fn audio_cover_cached_path(cache_dir: &Path, key: &str, input_path: &str) -> Option<PathBuf> {
+    let no_cover_marker = cache_dir.join(format!("{key}-cover.none"));
+    if none_marker_is_fresh(&no_cover_marker, VIDEO_THUMB_NONE_TTL) {
         return None;
     }
 
     for ext in ["jpg", "jpeg", "png", "gif", "bmp", "tiff"] {
-        let cached = cache_dir.join(format!("{}-cover.{}", key, ext));
+        let file_name = format!("{key}-cover.{ext}");
+        let cached = cache_dir.join(&file_name);
         if cached.exists() {
+            record_cached_file(&file_name);
             return Some(cached);
         }
     }
 
-    let cover = object_preview_service::extract_audio_cover(input_path).ok().flatten();
+    // 云端未水合占位音频：禁止直接打开文件提取内嵌封面，防止触发云盘后台拉取大文件
+    if shell_thumbnail::is_cloud_placeholder(input_path) {
+        return None;
+    }
+
+    let cover = object_preview_service::extract_audio_cover(input_path)
+        .ok()
+        .flatten();
     let Some((mime, bytes)) = cover else {
         let _ = std::fs::write(no_cover_marker, []);
         return None;
@@ -189,8 +319,10 @@ fn audio_cover_cached_path(cache_dir: &Path, input_path: &str) -> Option<PathBuf
             return None;
         }
     };
-    let output_path = cache_dir.join(format!("{}-cover.{}", key, ext));
+    let file_name = format!("{key}-cover.{ext}");
+    let output_path = cache_dir.join(&file_name);
     std::fs::write(&output_path, bytes).ok()?;
+    record_cached_file(&file_name);
     Some(output_path)
 }
 
@@ -213,23 +345,25 @@ fn none_marker_is_fresh(path: &Path, ttl: std::time::Duration) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn video_thumbnail_cached_path(cache_dir: &Path, input_path: &str) -> Option<PathBuf> {
-    let key = icon_cache_key(input_path);
-    let thumb_path = cache_dir.join(format!("{}-vt.png", key));
+fn video_thumbnail_cached_path(cache_dir: &Path, key: &str, input_path: &str) -> Option<PathBuf> {
+    let file_name = format!("{key}-vt.png");
+    let thumb_path = cache_dir.join(&file_name);
     if thumb_path.exists() {
+        record_cached_file(&file_name);
         return Some(thumb_path);
     }
 
-    // 负缓存：取不到系统缩略图时冷却一段时间再试。
-    // Windows 常在资源管理器首次访问后才生成缩略图，永久 .none 会把后补的首帧永远挡掉。
-    let none_marker = cache_dir.join(format!("{}-vt.none", key));
+    let none_marker = cache_dir.join(format!("{key}-vt.none"));
     if none_marker_is_fresh(&none_marker, VIDEO_THUMB_NONE_TTL) {
         return None;
     }
     let _ = std::fs::remove_file(&none_marker);
 
     match shell_thumbnail::save_shell_thumbnail_png(input_path, &thumb_path) {
-        Ok(()) if thumb_path.exists() => Some(thumb_path),
+        Ok(()) if thumb_path.exists() => {
+            record_cached_file(&file_name);
+            Some(thumb_path)
+        }
         _ => {
             let _ = std::fs::write(none_marker, []);
             None
@@ -248,60 +382,8 @@ fn extract_associated_icon_to_png(input_path: &str, output_path: &Path) -> Resul
 
 #[cfg(target_os = "windows")]
 fn extract_shortcut_icon_to_png(input_path: &str, output_path: &Path) -> Result<bool, String> {
-    let in_path = input_path.replace('\'', "''");
-    let out_path = output_path.to_string_lossy().replace('\'', "''");
-    // .lnk 先经 WScript.Shell 解析到目标（或自定义 IconLocation）再取图标：
-    // 直接 ExtractAssociatedIcon(lnk) 会带上 Windows 快捷方式箭头角标。
-    // 解析失败（目标丢失等）回退为对 .lnk 本体取图标。
-    let script = format!(
-        r#"
-$in = '{in_path}';
-$out = '{out_path}';
-Add-Type -AssemblyName System.Drawing;
-try {{
-  if ($in.ToLower().EndsWith('.lnk')) {{
-    try {{
-      $sc = (New-Object -ComObject WScript.Shell).CreateShortcut($in);
-      $resolved = $null;
-      if ($sc.TargetPath -and (Test-Path $sc.TargetPath)) {{ $resolved = $sc.TargetPath }}
-      if (-not $resolved -and $sc.IconLocation) {{
-        $iconFile = ($sc.IconLocation -replace ',\d+$', '').Trim('"');
-        if ($iconFile -and (Test-Path $iconFile)) {{ $resolved = $iconFile }}
-      }}
-      if ($resolved) {{ $in = $resolved }}
-    }} catch {{}}
-  }}
-  $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($in);
-  if ($null -eq $icon) {{ exit 2 }}
-  $bmp = $icon.ToBitmap();
-  $dir = [System.IO.Path]::GetDirectoryName($out);
-  if (-not [string]::IsNullOrWhiteSpace($dir)) {{
-    [System.IO.Directory]::CreateDirectory($dir) | Out-Null
-  }}
-  $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png);
-  $bmp.Dispose();
-  $icon.Dispose();
-  exit 0
-}} catch {{
-  exit 1
-}}
-"#
-    );
-
-    let status = std::process::Command::new("powershell")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &script,
-        ])
-        .status()
-        .map_err(|e| e.to_string())?;
-
-    Ok(status.success() && output_path.exists())
+    shell_thumbnail::save_shortcut_icon_png(input_path, output_path)?;
+    Ok(output_path.exists())
 }
 
 #[cfg(all(test, target_os = "windows"))]
@@ -319,10 +401,7 @@ mod tests {
 
     #[test]
     fn just_written_none_marker_is_fresh() {
-        let p = std::env::temp_dir().join(format!(
-            "tl-none-{}.none",
-            std::process::id()
-        ));
+        let p = std::env::temp_dir().join(format!("tl-none-{}.none", std::process::id()));
         std::fs::write(&p, []).expect("write marker");
         assert!(none_marker_is_fresh(&p, Duration::from_secs(600)));
         assert!(!none_marker_is_fresh(&p, Duration::from_secs(0)));
@@ -330,25 +409,25 @@ mod tests {
     }
 
     #[test]
-    fn native_and_process_icon_extraction_produce_png() {
+    fn native_and_shortcut_icon_extraction_produce_png() {
         let dir = std::env::temp_dir().join(format!("tl-icon-paths-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("图标基准.txt");
         std::fs::write(&file, b"icon benchmark").unwrap();
         let input = file.to_string_lossy();
         let native = dir.join("native.png");
-        let process = dir.join("process.png");
+        let shortcut = dir.join("shortcut.png");
         let started = std::time::Instant::now();
         assert!(super::extract_associated_icon_to_png(&input, &native).unwrap());
         let native_time = started.elapsed();
         let started = std::time::Instant::now();
-        assert!(super::extract_shortcut_icon_to_png(&input, &process).unwrap());
-        let process_time = started.elapsed();
-        for path in [&native, &process] {
+        assert!(super::extract_shortcut_icon_to_png(&input, &shortcut).unwrap());
+        let shortcut_time = started.elapsed();
+        for path in [&native, &shortcut] {
             let bytes = std::fs::read(path).unwrap();
             assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         }
-        eprintln!("icon extraction: native={native_time:?}, process={process_time:?}");
+        eprintln!("icon extraction: native={native_time:?}, shortcut={shortcut_time:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

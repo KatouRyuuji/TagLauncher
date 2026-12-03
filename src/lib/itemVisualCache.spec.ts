@@ -22,6 +22,15 @@ beforeEach(async () => {
 });
 
 describe("可见图标请求", () => {
+  it("后端直出 auto_icon_path 首帧直接返回且自定义 icon_path 优先，无需 IPC", () => {
+    const listener = vi.fn();
+    cache.subscribeItemVisual({ ...item(10), auto_icon_path: "D:/Save/item-icons/cached.png" }, listener);
+    cache.subscribeItemVisual({ ...item(11), icon_path: "D:/custom.png", auto_icon_path: "D:/Save/item-icons/cached.png" }, listener);
+    cache.subscribeItemVisual({ ...item(12), is_missing: true, auto_icon_path: "D:/Save/item-icons/cached.png" }, listener);
+    expect(listener.mock.calls).toEqual([["D:/Save/item-icons/cached.png"], ["D:/custom.png"], [null]]);
+    expect(getVisual).not.toHaveBeenCalled();
+  });
+
   it("自定义图标、图片与失效对象直接返回，无需 IPC", () => {
     const listener = vi.fn();
     cache.subscribeItemVisual({ ...item(1), icon_path: "D:/custom.png" }, listener);
