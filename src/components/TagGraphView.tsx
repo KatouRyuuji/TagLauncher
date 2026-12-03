@@ -69,7 +69,9 @@ export function TagGraphView({ dataEpoch }: TagGraphViewProps) {
     let cancelled = false;
     void libraryStats(tags.map((t) => [t.id, [t.id]]))
       .then((stats) => {
-        if (!cancelled) setDirectCounts(new Map(stats.tagCounts));
+        if (!cancelled && stats && Array.isArray(stats.tagCounts)) {
+          setDirectCounts(new Map(stats.tagCounts));
+        }
       })
       .catch((error: unknown) => console.error("读取标签计数失败:", error));
     return () => {

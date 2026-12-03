@@ -453,6 +453,7 @@ pub fn parse_css_color(css: &str) -> Option<u32> {
 }
 
 /// COLORREF（0x00BBGGRR）相对亮度 0–255（BT.601）
+#[allow(dead_code)]
 pub fn colorref_luma(c: u32) -> u32 {
     let r = c & 0xff;
     let g = (c >> 8) & 0xff;

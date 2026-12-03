@@ -295,6 +295,7 @@ pub(crate) fn should_discard_precreate(scheduled: u64, current: u64, owned_gen: 
 }
 
 /// 代数检查已通过后、登记窗口前再读一次代数。测试可在间隙插入屏障。
+#[cfg(test)]
 pub(crate) fn commit_precreate_after_check(
     scheduled: u64,
     gen: &std::sync::atomic::AtomicU64,
@@ -373,7 +374,7 @@ fn ensure_window_precreate(app: &AppHandle, scheduled: u64) -> Result<(), String
 fn create_quick_window_owned(app: &AppHandle) -> Result<WebviewWindow, String> {
     debug_assert!(on_lifecycle_worker());
     let window_epoch = LIFECYCLE_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-    let mut builder =
+    let builder =
         WebviewWindowBuilder::new(app, QUICK_LABEL, WebviewUrl::App("quick.html".into()))
             .title("TagLauncher 快速搜索")
             .inner_size(QUICK_WIDTH, QUICK_HEIGHT)
@@ -679,6 +680,7 @@ thread_local! {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 fn with_precreate_delay<F, R>(hook: fn(), f: F) -> R
 where
     F: FnOnce() -> R,
@@ -1003,7 +1005,7 @@ mod tests {
 
     #[test]
     fn expired_precreate_does_not_create_after_cancel() {
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::{Arc, Barrier};
         use std::time::Duration;
 
@@ -1057,7 +1059,7 @@ mod tests {
 
     #[test]
     fn precreate_commit_barrier_discards_after_check_before_register() {
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::{Arc, Barrier};
         use std::time::Duration;
 

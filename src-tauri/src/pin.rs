@@ -27,6 +27,7 @@ pub const PIN_ITEMS_LIMIT: usize = 500;
 pub const DRAWER_WIDTH: f64 = 320.0;
 pub const HANDLE_WIDTH: f64 = 68.0;
 pub const HANDLE_HEIGHT: f64 = 148.0;
+#[allow(dead_code)]
 pub const HANDLE_HOVER_WIDTH: f64 = 168.0;
 /// 抽屉面板高度：工作区的 70%，不超过 640 逻辑像素
 const DRAWER_HEIGHT_FRACTION: f64 = 0.7;
@@ -266,6 +267,7 @@ pub fn handle_height(scale: f64) -> u32 {
 }
 
 /// 探头悬停宽度（物理像素）；由 pin_strip 在鼠标进入时使用，不影响 drawer_geometry。
+#[allow(dead_code)]
 pub fn handle_hover_width(scale: f64) -> u32 {
     ((HANDLE_HOVER_WIDTH * scale).round() as u32).max(handle_width(scale))
 }
@@ -287,6 +289,7 @@ pub fn anim_at(from: u32, to: u32, t: f64) -> u32 {
 }
 
 /// 动画第 `step`（1..=steps）步的宽度（ease-out）
+#[allow(dead_code)]
 pub fn anim_width(from: u32, to: u32, step: u32, steps: u32) -> u32 {
     anim_at(from, to, step as f64 / steps.max(1) as f64)
 }
@@ -1471,8 +1474,8 @@ mod caption {
         // SAFETY：只读查询本进程窗口当前 WndProc
         let cur = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
         HookStatus {
-            proc_ours: installed == hwnd as isize && cur == wnd_proc as isize,
-            proc_replaced: installed == hwnd as isize && cur != 0 && cur != wnd_proc as isize,
+            proc_ours: installed == hwnd as isize && cur == wnd_proc as *const () as isize,
+            proc_replaced: installed == hwnd as isize && cur != 0 && cur != wnd_proc as *const () as isize,
         }
     }
 
@@ -1526,7 +1529,7 @@ mod caption {
                 return;
             }
             // SAFETY：hwnd 是本进程 quick 窗口；在主线程替换 WndProc 并保存原指针以便转发
-            let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as isize) };
+            let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as *const () as isize) };
             if prev == 0 {
                 log::warn!("[pin] 安装顶栏拖动 WndProc 失败");
                 return;

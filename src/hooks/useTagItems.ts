@@ -42,8 +42,19 @@ export function useTagItems(
     let cancelled = false;
     void db
       .viewQuery(tagItemsArgs(tagId))
-      .then(async ({ ids }) => {
-        const items = ids.length === 0 ? [] : await db.getItemsByIds(ids.slice(0, limit));
+      .then(async (resp) => {
+        if (!resp || !Array.isArray(resp.ids)) {
+          if (!cancelled) setResult({ count: 0, items: [] });
+          return;
+        }
+        const { ids } = resp;
+        const needed = Math.min(ids.length, limit);
+        const items =
+          needed === 0
+            ? []
+            : Array.isArray(resp.items) && resp.items.length >= needed
+              ? resp.items.slice(0, needed)
+              : await db.getItemsByIds(ids.slice(0, limit));
         if (!cancelled) setResult({ count: ids.length, items });
       })
       .catch((error: unknown) => {

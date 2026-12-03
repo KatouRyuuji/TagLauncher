@@ -47,7 +47,10 @@ export function buildViewQueryArgs(source: ViewArgsSource): Omit<ViewQueryArgs, 
   const hasSearchQuery = source.searchQuery.trim().length > 0;
   const scope = viewScope(source);
   const expand = expandForTagFilter(source.tagFilterMode !== "direct", descendantsMap);
-  const group = (id: number) => (expand ? [...expand(id)] : [id]);
+  const group = (id: number) =>
+    expand ? [...expand(id)].sort((a, b) => a - b) : [id];
+  const canonicalizeTagIds = (ids: number[]) =>
+    Array.from(new Set(ids)).sort((a, b) => a - b);
   const linkedFolder =
     source.selectedCabinetId === null
       ? null
@@ -56,8 +59,8 @@ export function buildViewQueryArgs(source: ViewArgsSource): Omit<ViewQueryArgs, 
     scope,
     cabinetId: scope === "cabinet" ? source.selectedCabinetId : null,
     cabinetOnlySelf: scope === "cabinet" && source.cabinetOnlySelf,
-    selectedGroups: source.selectedTagIds.map(group),
-    excludedGroups: source.excludedTagIds.map(group),
+    selectedGroups: canonicalizeTagIds(source.selectedTagIds).map(group),
+    excludedGroups: canonicalizeTagIds(source.excludedTagIds).map(group),
     typeFilter: source.typeFilter,
     hideMissing: source.hideMissing,
     sortMode: source.sortMode,

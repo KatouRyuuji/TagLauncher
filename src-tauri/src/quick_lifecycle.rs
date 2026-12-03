@@ -35,11 +35,13 @@ pub fn ensure_action(present: bool, state: DestroyState) -> EnsureAction {
     }
 }
 
+#[allow(dead_code)]
 pub fn existing_quick_is_claimable(present: bool, state: DestroyState) -> bool {
     ensure_action(present, state) == EnsureAction::ClaimExisting
 }
 
 /// 调用方在 UI 线程时，不得为了 Destroy / 后续任务而同步阻塞。
+#[allow(dead_code)]
 pub fn may_block_for_ui_progress(caller_is_ui_thread: bool) -> bool {
     !caller_is_ui_thread
 }
@@ -50,6 +52,7 @@ pub fn ui_hide_may_enter_ensure(state: DestroyState) -> bool {
     state == DestroyState::Idle
 }
 
+#[allow(dead_code)]
 pub fn next_state_after_destroy_dispatch(destroy_sent: bool) -> DestroyState {
     if destroy_sent {
         DestroyState::Queued
@@ -59,6 +62,7 @@ pub fn next_state_after_destroy_dispatch(destroy_sent: bool) -> DestroyState {
 }
 
 /// 全局 Builder 级 Destroyed（窗口对外暴露前已安装）。只把 Queued 收成 Idle。
+#[allow(dead_code)]
 pub fn next_state_after_destroyed_event(state: DestroyState) -> DestroyState {
     match state {
         DestroyState::Queued => DestroyState::Idle,
