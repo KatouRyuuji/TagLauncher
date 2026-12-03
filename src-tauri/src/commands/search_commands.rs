@@ -221,10 +221,8 @@ pub fn view_query(
     let ro = db.read_conn()?;
     let req = view_request(ro.conn(), args)?;
     let loader = synonyms_loader(&app);
-    let mut resp = index.view(ro.conn(), &req, &loader)?;
-    let first: Vec<i64> = resp.ids.iter().copied().take(VIEW_FIRST_PAGE).collect();
-    if !first.is_empty() {
-        resp.items = index.items_page(ro.conn(), &first, &loader)?;
+    let resp = index.view_with_first_page(ro.conn(), &req, &loader, VIEW_FIRST_PAGE)?;
+    if !resp.items.is_empty() {
         crate::services::asset_scope::allow_items_for_cards(&app, &resp.items);
     }
     Ok(resp)

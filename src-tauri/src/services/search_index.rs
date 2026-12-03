@@ -599,6 +599,18 @@ impl SearchIndex {
         req: &ViewRequest,
         load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
     ) -> Result<ViewResponse, String> {
+        self.view_with_first_page(conn, req, load_synonyms, 0)
+    }
+
+    /// 与 [`Self::view`] 相同，并在同一把锁里组装首页对象，避免 `view` 与取页之间被
+    /// `library_stats` 等长任务插队。`first_page == 0` 时不组装（typeahead 只用 ID）。
+    pub fn view_with_first_page(
+        &self,
+        conn: &Connection,
+        req: &ViewRequest,
+        load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
+        first_page: usize,
+    ) -> Result<ViewResponse, String> {
         let mut inner = self.lock();
         inner.ensure_fresh(conn, load_synonyms)?;
         if req.refreeze || inner.frozen.is_none() {
@@ -623,11 +635,19 @@ impl SearchIndex {
                 hide_missing: params.hide_missing,
             }),
         };
+        let items = if first_page == 0 || ids.is_empty() {
+            Vec::new()
+        } else {
+            ids.iter()
+                .take(first_page)
+                .filter_map(|id| inner.pos.get(id).copied().map(|i| inner.item_at(i)))
+                .collect()
+        };
         Ok(ViewResponse {
             ids,
             browse_dir,
             library_total: inner.views.len(),
-            items: Vec::new(),
+            items,
         })
     }
 

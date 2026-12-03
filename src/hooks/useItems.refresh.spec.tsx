@@ -167,4 +167,48 @@ describe("外部改名后的界面刷新", () => {
     expect(loadCalls[0][0]).toEqual([n]);
     expect(loadCalls[0][1]).toBe(false);
   });
+
+  it("侧栏标签关系或文件柜列表到达但当前视图参数不变时，不重发 view_query", async () => {
+    const { result } = renderHook(useItems);
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    vi.mocked(db.viewQuery).mockClear();
+    act(() => {
+      useAppStore.setState({
+        tagRelations: [{ parentId: 1, childId: 2 }],
+        cabinets: [{
+          id: 7,
+          name: "柜",
+          color: "#000",
+          created_at: "2026-01-01",
+          folder_path: null,
+          folder_truncated: false,
+          folder_state: null,
+          parent_id: null,
+        }],
+      });
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(db.viewQuery).not.toHaveBeenCalled();
+    act(() => { useAppStore.setState({ selectedTagIds: [1] }); });
+    await waitFor(() => expect(db.viewQuery).toHaveBeenCalledTimes(1));
+    expect(db.viewQuery).toHaveBeenLastCalledWith(expect.objectContaining({ selectedGroups: [[1, 2]] }));
+  });
+
+  it("libraryStats 等首屏 view_query 完成后再拉，避免和首屏抢索引锁", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const real = vi.mocked(db.viewQuery).getMockImplementation()!;
+    vi.mocked(db.viewQuery).mockImplementationOnce(async (args) => {
+      const res = await real(args);
+      await gate;
+      return res;
+    });
+    vi.mocked(db.libraryStats).mockClear();
+    const { result } = renderHook(useItems);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(db.libraryStats).not.toHaveBeenCalled();
+    await act(async () => { release(); });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    await waitFor(() => expect(db.libraryStats).toHaveBeenCalled());
+  });
 });

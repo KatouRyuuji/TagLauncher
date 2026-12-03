@@ -193,6 +193,11 @@ export function useItems() {
   useEffect(() => {
     viewArgsRef.current = viewArgs;
   }, [viewArgs]);
+  // 只用语义化参数触发查询：启动时 tags/relations/cabinets 到达会换掉 descendantsMap /
+  // cabinetTreeKey 引用，但默认「全部」视图的后端参数不变。若因引用变化重发，
+  // 在途的首屏 view_query 会被 latestOnly 丢掉，首屏要再等一轮。
+  const viewArgsKey = JSON.stringify(viewArgs);
+  const [listReady, setListReady] = useState(false);
   /** 视图内名称跳转（typeahead）：后端在同一组视图参数下找，不重拍冻结键 */
   const typeahead = useCallback(
     (text: string) => db.viewTypeahead({ ...viewArgsRef.current, refreeze: false }, text),
@@ -210,7 +215,7 @@ export function useItems() {
     const seq = ++viewSeqRef.current;
     if (queriedScopeRef.current !== scopeKey) pendingRefreezeRef.current = true;
     queriedScopeRef.current = scopeKey;
-    const args = { ...viewArgs, refreeze: pendingRefreezeRef.current };
+    const args = { ...viewArgsRef.current, refreeze: pendingRefreezeRef.current };
     const epoch = reloadEpoch;
     const settle = () => {
       const waiters = reloadWaitersRef.current;
@@ -237,17 +242,22 @@ export function useItems() {
         showToast(args.query ? `搜索失败：${detail}` : `加载对象列表失败：${detail}`, "error");
       })
       .finally(() => {
-        if (seq === viewSeqRef.current) setLoading(false);
+        if (seq === viewSeqRef.current) {
+          setLoading(false);
+          setListReady(true);
+        }
       });
-  }, [viewArgs, scopeKey, reloadEpoch, dataEpoch, runView, store]);
+  }, [viewArgsKey, scopeKey, reloadEpoch, dataEpoch, runView, store]);
 
   // 侧栏标签计数与单击筛选同一口径：父标签并入后代
   const tagGroups = useMemo(
     (): [number, number[]][] => tagList.map((tag) => [tag.id, [...(descendantsMap.get(tag.id) ?? new Set([tag.id]))]]),
     [tagList, descendantsMap],
   );
-  // 搜索加速表由首屏采样完成后的 search_warm 预建（见 mainPerf），这里只拉计数与失效提示
+  // 搜索加速表由首屏采样完成后的 search_warm 预建（见 mainPerf），这里只拉计数与失效提示。
+  // 等首屏 view_query 完成后再拉：library_stats 会在索引锁上走完全库，与首屏抢锁会拖慢首卡出现。
   useEffect(() => {
+    if (!listReady) return;
     let cancelled = false;
     void db.libraryStats(tagGroups)
       .then(async (next) => {
@@ -272,7 +282,7 @@ export function useItems() {
     return () => {
       cancelled = true;
     };
-  }, [dataEpoch, store, tagGroups]);
+  }, [listReady, dataEpoch, store, tagGroups]);
 
   useEffect(() => {
     let cancelled = false;
