@@ -1,6 +1,6 @@
 {
   "name": "tag-launcher",
-  "version": "2.0.0-beta",
+  "version": "2.0.0",
   "description": "用标签、文件柜和搜索管理并启动本地文件的 Windows 桌面应用",
   "type": "module",
   "scripts": {

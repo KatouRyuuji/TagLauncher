@@ -50,14 +50,12 @@
 
 ### 我是用户
 
-当前正式版本是 [2.0.0-beta](https://github.com/KatouRyuuji/TagLauncher/releases/tag/2.0.0-beta)（GitHub 上为正式 Release，不是 Pre-release）。请从 [Releases](https://github.com/KatouRyuuji/TagLauncher/releases) 按设备架构手动下载：
+当前正式稳定版本是 [2.0.0](https://github.com/KatouRyuuji/TagLauncher/releases/tag/2.0.0)（Stable Release）。请从 [Releases](https://github.com/KatouRyuuji/TagLauncher/releases) 按设备架构手动下载：
 
-- **安装包**（NSIS）：`TagLauncher_2.0.0-beta_x64-setup.exe` / `…_arm64-setup.exe`
-- **便携版**（zip，解压即用）：`TagLauncher_2.0.0-beta_x64-portable.zip` / `…_arm64-portable.zip`
+- **安装包**（NSIS）：`TagLauncher_2.0.0_x64-setup.exe` / `…_arm64-setup.exe`
+- **便携版**（zip，解压即用）：`TagLauncher_2.0.0_x64-portable.zip` / `…_arm64-portable.zip`
 
 安装包可选用中文或 English，可选桌面快捷方式。便携版请保留完整目录（含 `tag-launcher.exe`、`tl.exe` 和 `win11-menu/`），不要只拷走单个 exe。数据默认在 `%LOCALAPPDATA%\TagLauncher\Save\`，与解压位置无关。
-
-> 已发布的 2.0.0-beta 安装包是 2026-11-19 的构建。「打开监视或关联柜时，把该根下已有散文件也藏出全部总览」是之后合入 main 的行为，该安装包里还没有；从本仓库后续构建安装后才会生效。
 
 启动后拖入文件或文件夹，即可贴标签、归档并打开。
 
@@ -166,7 +164,7 @@ npm run pack:portable  # 打便携版 zip（build.bat 会在构建后自动完�
 <details>
 <summary><b>更新与平台</b></summary>
 
-- 启动自动检查 GitHub Releases（24h 节流、同版本只提醒一次）；设置页可手动检查，按当前架构直达安装包下载。`/releases/latest` 不含草稿和 Pre-release；当前 2.0.0-beta 是正式 Release，会被该检查看到。
+- 启动自动检查 GitHub Releases（24h 节流、同版本只提醒一次）；设置页可手动检查，按当前架构直达安装包下载。`/releases/latest` 不含草稿和 Pre-release；当前 2.0.0 为正式 Stable Release，会被该检查自动检测。
 - 安装包为 NSIS，另有便携版 zip（请保留完整目录）；支持 Windows 10 / 11，x64 与 ARM64。
 - 流水线：push / PR 触发 CI 与 E2E；推送版本 tag 自动构建双架构安装包 + 便携 zip 并生成草稿 Release。
 
@@ -189,7 +187,7 @@ npm run pack:portable  # 打便携版 zip（build.bat 会在构建后自动完�
 | [Mod 开发指南](./MOD_GUIDE.md) | Mod 清单、权限与 JS API 完整参考 |
 | [主题开发指南](./THEME_GUIDE.md) | 主题 JSON 字段与变量契约 |
 | [维护手册](./MAINTENANCE.md) | 测试、发版与维护流程 |
-| [版本对比](./版本对比.md) | 2.0.0-beta 变化与历史版本对照 |
+| [版本对比](./版本对比.md) | 2.0.0 正式版变化与历史版本对照 |
 
 ## Star History
 

@@ -1,6 +1,6 @@
 # TagLauncher 维护手册
 
-> 适用版本：v2.0.0-beta · 面向仓库维护者 · 覆盖 CI、发版、更新分发、数据运维与故障排查
+> 适用版本：v2.0.0 · 面向仓库维护者 · 覆盖 CI、发版、更新分发、数据运维与故障排查
 
 ---
 
@@ -66,7 +66,7 @@ git push origin main --tags
 
 - 客户端命令 `update_check`（`src-tauri/src/commands/update_commands.rs`）请求
   `https://api.github.com/repos/KatouRyuuji/TagLauncher/releases/latest`：
-  - `/releases/latest` 语义上**不含**草稿与 GitHub Pre-release；草稿或勾选了 Pre-release 的版本用户不会收到提示。当前 2.0.0-beta 已作为正式 Release 发布，会被该项检查看到；
+  - `/releases/latest` 语义上**不含**草稿与 GitHub Pre-release；草稿或勾选了 Pre-release 的版本用户不会收到提示。当前 2.0.0 已作为正式 Stable Release 发布，会被该项检查看到；
   - 按编译期架构（x64/aarch64）匹配 `_x64-setup.exe` / `_arm64-setup.exe` 资产；
   - 未匹配到资产时回退到 Release 页面链接。
 - **仓库迁移时**须同步修改 `update_commands.rs` 里的 `GITHUB_REPO` 常量。
