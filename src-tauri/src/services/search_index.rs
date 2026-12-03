@@ -10,7 +10,9 @@
 //!   （可搜索文本签名 `content_sig` 不变）时，直接保留已建好的 `Arc<Accel>` 并按对象 ID 映射新顺序，
 //!   彻底消除启动程序、切换收藏或后台对账清空加速表引发的重建风暴；
 //! - **无锁并发查询快照（`Arc<Snapshot>`）**：新鲜度校验后克隆 `Arc<Snapshot>` 立即释放互斥锁，
-//!   快速窗搜索、主窗视图排序、取页与统计完全并行执行、互不阻塞；
+//!   快速窗搜索、主窗视图排序、取页、目录浏览判定与统计完全并行执行、互不阻塞；
+//! - **惰性冻结键（Lazy FrozenKeys）**：`refreeze` 时仅以 `Arc::clone(&snap.views)` 零分配锁存视图快照；
+//!   只要库未发生后续写提交，`Arc::ptr_eq` 直接走无冻结表快速路径，仅在发生写入且需跨代保持冻结序时才按需实例化映射表；
 //! - **同义词热重载**：配合 `synonym_service` 文件指纹 `epoch` 自动热更新内存同义词等价类。
 
 use std::collections::HashMap;
@@ -24,6 +26,7 @@ use crate::models::{Item, ItemWithTags, Tag};
 use crate::search::accel::{self, Accel};
 use crate::search::engine::{self, js_trim, Entry, EntrySource, Mode, Synonyms, Text};
 use crate::services::item_service::ITEM_ORDER;
+use crate::view::browse::{self, BrowseTarget, PathRef};
 use crate::view::{self, collation, FrozenKeys, ViewEntry, ViewParams, ViewPlan};
 
 /// 一次查询的参数（前端两个窗口共用）。
@@ -91,8 +94,10 @@ struct Inner {
     snapshot: Option<Arc<Snapshot>>,
     /// 显示名 → 排序名次；显示名集合不变时（只改了最近使用/收藏等）复用，不重排
     name_ranks: HashMap<String, u32>,
-    /// 会话内冻结的最近使用时间（smart 排序用；前端在显式重排点要求重拍）
-    frozen: Option<Arc<FrozenKeys>>,
+    /// 会话内冻结基准：先以零分配 `Arc` 引用锁存冻结时刻的 `views`；
+    /// 仅当后续发生库写入使 `snap.views` 换代后，才按需物化 `frozen_keys`。
+    frozen_views: Option<Arc<Vec<ViewEntry>>>,
+    frozen_keys: Option<Arc<FrozenKeys>>,
     texts: HashMap<String, Arc<Text>>,
     synonyms: Option<Arc<Synonyms>>,
     synonyms_epoch: u64,
@@ -231,6 +236,27 @@ impl Inner {
             accel: self.accel.as_ref().map(Arc::clone),
             stats: self.stats.clone(),
         }));
+    }
+
+    /// 解析当前请求应使用的冻结映射表：
+    /// - `refreeze` 或首次初始化时仅做一次 `Arc::clone(&snap.views)`（零堆分配）；
+    /// - 若当前 `snap.views` 与冻结时刻仍为同一份 `Arc`（期间无任何写入提交），直接返回 `None`，
+    ///   由 `view::run_view` 直接读取条目自身的 `last_used_at`（结果 100% 等价且省去建表与查表）；
+    /// - 仅当期间发生过写入提交使 `snap.views` 换代后，才按需物化一次 `FrozenKeys` 并缓存复用。
+    fn resolve_frozen(&mut self, snap: &Snapshot, refreeze: bool) -> Option<Arc<FrozenKeys>> {
+        if refreeze || self.frozen_views.is_none() {
+            self.frozen_views = Some(Arc::clone(&snap.views));
+            self.frozen_keys = None;
+        }
+        let fv = self.frozen_views.as_ref()?;
+        if Arc::ptr_eq(fv, &snap.views) {
+            return None;
+        }
+        if self.frozen_keys.is_none() {
+            let map: FrozenKeys = fv.iter().map(|v| (v.id, v.last_used_at.clone())).collect();
+            self.frozen_keys = Some(Arc::new(map));
+        }
+        self.frozen_keys.as_ref().map(Arc::clone)
     }
 
     fn rebuild(&mut self, conn: &Connection, version: i64) -> Result<(), String> {
@@ -690,15 +716,7 @@ impl SearchIndex {
         let (snap, frozen, job) = {
             let mut inner = self.lock();
             let snap = inner.ensure_fresh(conn, load_synonyms)?;
-            if req.refreeze || inner.frozen.is_none() {
-                let snapshot_keys: FrozenKeys = snap
-                    .views
-                    .iter()
-                    .map(|v| (v.id, v.last_used_at.clone()))
-                    .collect();
-                inner.frozen = Some(Arc::new(snapshot_keys));
-            }
-            let frozen = inner.frozen.as_ref().map(Arc::clone);
+            let frozen = inner.resolve_frozen(&snap, req.refreeze);
             let job = if has_search {
                 Self::take_accel_job(&mut inner)
             } else {
@@ -740,7 +758,7 @@ impl SearchIndex {
         })
     }
 
-    /// 主窗 typeahead：在当前视图（同一组视图参数，不重拍冻结键）里找名称匹配项。
+    /// 主窗 typeahead：单次获取无锁快照后在同一组视图参数（不重拍冻结键）里查找首个前缀/子串命中项。
     pub fn typeahead(
         &self,
         conn: &Connection,
@@ -748,13 +766,39 @@ impl SearchIndex {
         text: &str,
         load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
     ) -> Result<Option<i64>, String> {
-        let mut req = req.clone();
-        req.refreeze = false;
-        let ids = self.view(conn, &req, load_synonyms)?.ids;
-        let snap = {
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let has_search = !js_trim(&req.query).is_empty();
+        let (snap, frozen, job) = {
             let mut inner = self.lock();
-            inner.ensure_fresh(conn, load_synonyms)?
+            let snap = inner.ensure_fresh(conn, load_synonyms)?;
+            let frozen = inner.resolve_frozen(&snap, false);
+            let job = if has_search {
+                Self::take_accel_job(&mut inner)
+            } else {
+                None
+            };
+            (snap, frozen, job)
         };
+        if let Some((entries, sig)) = job {
+            self.spawn_accel(entries, sig);
+        }
+
+        let mut params = req.params.clone();
+        params.has_search = has_search;
+        let out = view::run_view(&snap.views, &params, frozen.as_deref());
+        let ids = match out.plan {
+            ViewPlan::Browse(ids) => ids,
+            ViewPlan::Search(scope) => snap.search_unlocked(&SearchParams {
+                query: req.query.clone(),
+                mode: req.mode.clone(),
+                scope,
+                type_filter: params.type_filter.clone(),
+                hide_missing: params.hide_missing,
+            }),
+        };
+
         let mut substring = None;
         for id in ids {
             let Some(&i) = snap.pos.get(&id) else {
@@ -771,7 +815,7 @@ impl SearchIndex {
         Ok(substring)
     }
 
-    /// 侧栏与状态栏的计数（在无锁快照上统计，不阻塞并发搜索与取页）。
+    /// 侧栏与状态栏的计数（在无锁快照上以密集平坦数组统计，不阻塞并发搜索与取页）。
     pub fn library_stats(
         &self,
         conn: &Connection,
@@ -782,39 +826,55 @@ impl SearchIndex {
             let mut inner = self.lock();
             inner.ensure_fresh(conn, load_synonyms)?
         };
-        let mut owners: HashMap<i64, Vec<i64>> = HashMap::new();
-        for (tag, members) in tag_groups {
-            for m in members {
-                owners.entry(*m).or_default().push(*tag);
-            }
+        let c = view::compute_library_stats(&snap.views, tag_groups);
+        Ok(LibraryStats {
+            total: c.total,
+            favorites: c.favorites,
+            recent: c.recent,
+            untagged: c.untagged,
+            missing_ids: c.missing_ids,
+            tag_counts: c.tag_counts,
+        })
+    }
+
+    /// 双击/回车打开文件夹或隐藏对象时的逐级浏览落点判定：直接在无锁内存快照上零分配扫描，免除全表 SQL 查询。
+    pub fn browse_target(
+        &self,
+        conn: &Connection,
+        id: i64,
+        load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
+    ) -> Result<Option<BrowseTarget>, String> {
+        let snap = {
+            let mut inner = self.lock();
+            inner.ensure_fresh(conn, load_synonyms)?
+        };
+        let Some(&idx) = snap.pos.get(&id) else {
+            return Ok(None);
+        };
+        let v = &snap.views[idx];
+        if v.is_missing {
+            return Ok(None);
         }
-        let mut tag_counts: HashMap<i64, usize> = HashMap::new();
-        let mut stats = LibraryStats::default();
-        let mut credited: Vec<i64> = Vec::new();
-        for v in snap.views.iter() {
-            stats.total += 1;
-            stats.favorites += usize::from(v.is_favorite);
-            stats.recent += usize::from(v.last_used_at.as_deref().is_some_and(|s| !s.is_empty()));
-            stats.untagged += usize::from(v.tag_ids.is_empty());
-            if v.is_missing {
-                stats.missing_ids.push(v.id);
-            }
-            credited.clear();
-            for t in &v.tag_ids {
-                match owners.get(t) {
-                    Some(os) => credited.extend(os),
-                    None => credited.push(*t),
-                }
-            }
-            credited.sort_unstable();
-            credited.dedup();
-            for t in &credited {
-                *tag_counts.entry(*t).or_default() += 1;
-            }
+        let is_folder = v.item_type == "folder";
+        if !is_folder && !v.hide_from_all {
+            return Ok(None);
         }
-        stats.tag_counts = tag_counts.into_iter().collect();
-        stats.tag_counts.sort_unstable();
-        Ok(stats)
+        let item_ref = PathRef {
+            id: v.id,
+            path: &snap.records[idx].path,
+            is_folder,
+            hide_from_all: v.hide_from_all,
+        };
+        let views = &snap.views;
+        let records = &snap.records;
+        Ok(browse::browse_target_ref(item_ref, false, || {
+            views.iter().zip(records.iter()).map(|(ve, rec)| PathRef {
+                id: ve.id,
+                path: &rec.path,
+                is_folder: ve.item_type == "folder",
+                hide_from_all: ve.hide_from_all,
+            })
+        }))
     }
 
     /// 主窗取页：按请求顺序在无锁快照上返回对象（已不存在的略去）。

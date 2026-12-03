@@ -34,7 +34,10 @@ use crate::services::synonym_service;
 use serde::Serialize;
 use std::time::Instant;
 
-fn sync_and_loader<'a>(app: &'a AppHandle, index: &SearchIndex) -> impl Fn() -> Vec<Vec<String>> + 'a {
+fn sync_and_loader<'a>(
+    app: &'a AppHandle,
+    index: &SearchIndex,
+) -> impl Fn() -> Vec<Vec<String>> + 'a {
     if let Ok((epoch, groups)) = synonym_service::read_synonyms_cached(app) {
         index.sync_synonyms_epoch(epoch, &groups);
     }
@@ -217,6 +220,10 @@ pub struct ViewQueryArgs {
 }
 
 const VIEW_FIRST_PAGE: usize = 50;
+/// 批量按 ID 拉取（如全选 / 大框选批量元数据）时超出此阈值不再逐条做磁盘 `is_dir` 与协议 glob 放行。
+const BULK_LOAD_SCOPE_THRESHOLD: usize = 200;
+/// 单对象或极小集合取数（快速预览 / 编辑弹窗目标）保留完整文件/目录放行。
+const PREVIEW_LOAD_SCOPE_THRESHOLD: usize = 16;
 
 #[tauri::command(async)]
 pub fn view_query(
@@ -226,10 +233,7 @@ pub fn view_query(
     args: ViewQueryArgs,
 ) -> Result<ViewResponse, String> {
     let loader = sync_and_loader(&app, &index);
-    let req = {
-        let qc = db.query_conn()?;
-        view_request(qc.conn(), args)?
-    };
+    let req = view_request(&db, args)?;
     let mut resp = {
         let ro = db.read_conn()?;
         index.view_with_first_page(ro.conn(), &req, &loader, VIEW_FIRST_PAGE)?
@@ -251,22 +255,20 @@ pub fn view_typeahead(
     text: String,
 ) -> Result<Option<i64>, String> {
     let loader = sync_and_loader(&app, &index);
-    let req = {
-        let qc = db.query_conn()?;
-        view_request(qc.conn(), args)?
-    };
+    let req = view_request(&db, args)?;
     let ro = db.read_conn()?;
     index.typeahead(ro.conn(), &req, &text, &loader)
 }
 
-fn view_request(conn: &rusqlite::Connection, args: ViewQueryArgs) -> Result<ViewRequest, String> {
+fn view_request(db: &Database, args: ViewQueryArgs) -> Result<ViewRequest, String> {
     let scope = match args.scope.as_str() {
         "favorites" => Scope::Favorites,
         "recent" => Scope::Recent,
         "cabinet" => {
             let id = args.cabinet_id.ok_or("cabinet 视图缺少 cabinetId")?;
+            let qc = db.query_conn()?;
             let (members, linked_folder) =
-                cabinet_service::cabinet_member_ids(conn, id, !args.cabinet_only_self)?;
+                cabinet_service::cabinet_member_ids(qc.conn(), id, !args.cabinet_only_self)?;
             Scope::Cabinet {
                 members,
                 linked_folder,
@@ -313,38 +315,14 @@ pub fn library_stats(
 
 #[tauri::command(async)]
 pub fn browse_target(
+    app: AppHandle,
     db: State<Database>,
+    index: State<SearchIndex>,
     id: i64,
 ) -> Result<Option<crate::view::browse::BrowseTarget>, String> {
-    use crate::view::browse::{browse_target, PathEntry};
-    let ro = db.query_conn()?;
-    let conn = ro.conn();
-    let mut stmt = conn
-        .prepare_cached("SELECT id, path, type, hide_from_all, is_missing FROM items")
-        .map_err(|e| e.to_string())?;
-    let mut target: Option<(PathEntry, bool)> = None;
-    let mut items = Vec::new();
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                PathEntry {
-                    id: r.get(0)?,
-                    path: r.get(1)?,
-                    is_folder: r.get::<_, String>(2)? == "folder",
-                    hide_from_all: r.get::<_, i64>(3)? != 0,
-                },
-                r.get::<_, i64>(4)? != 0,
-            ))
-        })
-        .map_err(|e| e.to_string())?;
-    for row in rows {
-        let (entry, missing) = row.map_err(|e| e.to_string())?;
-        if entry.id == id {
-            target = Some((entry.clone(), missing));
-        }
-        items.push(entry);
-    }
-    Ok(target.and_then(|(item, missing)| browse_target(&item, missing, &items)))
+    let loader = sync_and_loader(&app, &index);
+    let ro = db.read_conn()?;
+    index.browse_target(ro.conn(), id, &loader)
 }
 
 #[tauri::command(async)]
@@ -360,13 +338,19 @@ pub fn get_items_page(
         let ro = db.read_conn()?;
         index.items_page(ro.conn(), &ids, &loader)?
     };
-    if !items.is_empty() {
+    if items.is_empty() {
+        return Ok(items);
+    }
+    let is_warm = warm.unwrap_or(false);
+    if is_warm || items.len() <= BULK_LOAD_SCOPE_THRESHOLD {
         icon_service::fill_cached_auto_visuals_fast(&app, &mut items);
     }
-    if warm.unwrap_or(false) {
+    if is_warm {
         crate::services::asset_scope::allow_items_for_cards(&app, &items);
-    } else {
+    } else if items.len() <= PREVIEW_LOAD_SCOPE_THRESHOLD {
         crate::services::asset_scope::allow_items(&app, &items);
+    } else if items.len() <= BULK_LOAD_SCOPE_THRESHOLD {
+        crate::services::asset_scope::allow_items_for_cards(&app, &items);
     }
     Ok(items)
 }
