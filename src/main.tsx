@@ -15,6 +15,7 @@ import "@fontsource-variable/noto-sans-sc";
 import "./index.css";
 
 // 空库没有首卡标记：稍后再加载正文/等宽字体，避免在等待首屏查询的空闲间隙抢主线程。
+window.addEventListener("tl:first-items-marked", () => loadSecondaryFonts(), { once: true });
 window.setTimeout(() => loadSecondaryFonts(), 4000);
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
