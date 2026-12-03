@@ -577,7 +577,14 @@ impl SearchIndex {
             let mut inner = self.lock();
             inner.ensure_fresh(conn, load_synonyms)?;
             let ids = inner.search_locked(params);
-            (ids, Self::take_accel_job(&mut inner))
+            // 空查询是全量默认列表，加速表用不上；写入后重建会丢掉加速表，
+            // 若这里再为默认列表重建，会把大表内存算进钉住视图等常驻增量。
+            let job = if js_trim(&params.query).is_empty() {
+                None
+            } else {
+                Self::take_accel_job(&mut inner)
+            };
+            (ids, job)
         };
         if let Some((entries, version)) = job {
             self.spawn_accel(entries, version);
@@ -744,7 +751,12 @@ impl SearchIndex {
                 search_ms,
                 assemble_ms,
             };
-            (page, Self::take_accel_job(&mut inner))
+            let job = if js_trim(&params.query).is_empty() {
+                None
+            } else {
+                Self::take_accel_job(&mut inner)
+            };
+            (page, job)
         };
         if let Some((entries, version)) = job {
             self.spawn_accel(entries, version);
