@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ChevronDown,
   ChevronRight,
@@ -8,7 +9,6 @@ import {
   GitFork,
   Info,
   ListTree,
-
   Library,
   Network,
   Plus,
@@ -27,11 +27,15 @@ import { compareSortOrder, moveBeside } from "../lib/sidebarOrder";
 import { cabinetPathLabel, canNestCabinet, flattenCabinetTree, parentCandidates } from "../lib/cabinetTree";
 import { scopedTagSearch, scopeSearchKey } from "../lib/tagScopeSearch";
 import { TagScopeNotice } from "./TagScopeNotice";
-import { describeParentChange, resolveHierarchyDrop, type HierarchyDropTarget } from "../lib/tagHierarchyDrag";
+import {
+  createHierarchyDropResolver,
+  describeParentChange,
+  type HierarchyDropTarget,
+} from "../lib/tagHierarchyDrag";
 import { compareNames } from "../lib/itemQuery";
 import { matchesNameQuery } from "../lib/nameMatch";
 import { findTagByNameInsensitive } from "../lib/tagNames";
-import { ensurePinyin } from "../lib/pinyinProvider";
+import { ensurePinyin, getPinyinFn } from "../lib/pinyinProvider";
 import { onCabinetItemsChanged } from "../lib/modApi";
 import { useImeComposition } from "../hooks/useImeComposition";
 import * as db from "../lib/db";
@@ -82,6 +86,236 @@ interface SidebarProps {
 
 /** 标签区加载骨架条的宽度循环（错落宽度模拟真实标签行长度不一） */
 const SIDEBAR_SKELETON_WIDTHS = ["w-[92%]", "w-[64%]", "w-[80%]", "w-[52%]"] as const;
+/** 大规模标签列表虚拟化阈值：小列表与无视口高度的测试环境保持直接平铺渲染，超阈值且容器就绪时只挂载可视行 */
+const SIDEBAR_TAG_VIRTUAL_THRESHOLD = 100;
+const SIDEBAR_TAG_ROW_PITCH = 34;
+
+const ACTIVE_TAG_STYLE = {
+  borderColor: "transparent",
+  backgroundColor: "var(--accent-primary-bg)",
+} as const;
+
+const ACTIVE_CABINET_STYLE = {
+  boxShadow: "inset 3px 0 0 var(--accent-primary)",
+} as const;
+
+interface SidebarTagRowProps {
+  tag: Tag;
+  depth: 0 | 1 | 2;
+  hasChildren: boolean;
+  parentId: number | null;
+  pathKey: string;
+  active: boolean;
+  excluded: boolean;
+  collapsed: boolean;
+  canCollapse: boolean;
+  count: number;
+  isDraggingAny: boolean;
+  insertAfter: boolean | null;
+  parentDropMode: "blocked" | "move" | "add" | null;
+  parentDropBlocked: string | null;
+  onToggleCollapse: (pathKey: string) => void;
+  onPointerDown: (event: React.PointerEvent<HTMLElement>, tag: Tag, parentId: number | null) => void;
+  onClick: (event: React.MouseEvent, tagId: number) => void;
+  onEdit: (tag: Tag) => void;
+}
+
+const SidebarTagRow = memo(function SidebarTagRow({
+  tag,
+  depth,
+  hasChildren,
+  parentId,
+  pathKey,
+  active,
+  excluded,
+  collapsed,
+  canCollapse,
+  count,
+  isDraggingAny,
+  insertAfter,
+  parentDropMode,
+  parentDropBlocked,
+  onToggleCollapse,
+  onPointerDown,
+  onClick,
+  onEdit,
+}: SidebarTagRowProps) {
+  return (
+    <div
+      className={`relative flex h-8 min-w-0 items-center gap-0.5 ${depth === 1 ? "ml-3" : depth === 2 ? "ml-6" : ""}`}
+    >
+      {insertAfter !== null && <InsertLine after={insertAfter} />}
+      {parentDropMode !== null && (
+        <span
+          data-tag-parent-drop={parentDropMode}
+          title={parentDropBlocked ?? undefined}
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-0 rounded-[var(--radius-sm)] border-2 ${
+            parentDropMode === "blocked" ? "border-[var(--color-danger-ink)]" : "border-[var(--accent-primary)]"
+          }`}
+        />
+      )}
+      {canCollapse ? (
+        <button
+          type="button"
+          aria-label={`${collapsed ? "展开" : "折叠"} ${tag.name}的下级标签`}
+          aria-expanded={!collapsed}
+          onClick={() => onToggleCollapse(pathKey)}
+          className="flex h-7 w-6 shrink-0 items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          {collapsed
+            ? <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden="true" />
+            : <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden="true" />}
+        </button>
+      ) : (
+        <span className="w-6 shrink-0" aria-hidden="true" />
+      )}
+      <button
+        type="button"
+        data-tag-row-id={tag.id}
+        data-tag-parent-id={parentId ?? ""}
+        aria-pressed={active}
+        aria-label={excluded ? `${tag.name}（已排除）` : undefined}
+        style={active ? ACTIVE_TAG_STYLE : undefined}
+        onPointerDown={(event) => onPointerDown(event, tag, parentId)}
+        onClick={(event) => onClick(event, tag.id)}
+        title={isDraggingAny ? undefined : `${tag.name}。${hasChildren ? "单击筛选并包含下级标签；Alt+单击排除" : "单击筛选；Alt+单击排除"}`}
+        onKeyDown={(event) => {
+          if (event.key === "F2" || event.key === "Delete") {
+            event.preventDefault();
+            onEdit(tag);
+          }
+        }}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          onEdit(tag);
+        }}
+        className={`group/tag flex h-8 min-w-0 flex-1 cursor-grab items-center gap-2 rounded-[var(--radius-sm)] border px-2.5 text-left transition-colors active:cursor-grabbing ${
+          active
+            ? "font-semibold text-[var(--text-primary)]"
+            : excluded
+              ? "border-transparent text-[var(--text-faint)]"
+              : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        }`}
+      >
+        <span
+          data-tag-color-mark=""
+          className="h-[10px] w-[10px] shrink-0 rounded-[3px]"
+          style={{
+            backgroundColor: excluded
+              ? "var(--text-faint)"
+              : tag.color,
+          }}
+          aria-hidden="true"
+        />
+        <span className={`min-w-0 flex-1 truncate text-[length:calc(13px*var(--ui-font-scale,1))] ${depth === 0 ? "font-medium" : "font-normal"} ${excluded ? "line-through" : ""}`}>{tag.name}</span>
+        <NavCount value={count} />
+      </button>
+    </div>
+  );
+});
+
+interface SidebarCabinetRowProps {
+  cabinet: Cabinet;
+  depth: number;
+  hasChildren: boolean;
+  collapsed: boolean;
+  hasAnyNested: boolean;
+  active: boolean;
+  hovered: boolean;
+  nestInto: boolean;
+  insertAfter: boolean | null;
+  count: number;
+  onToggleCollapse: (id: number, collapse?: boolean) => void;
+  onPointerDown: (event: React.PointerEvent<HTMLElement>, cabinet: Cabinet) => void;
+  onClick: (id: number) => void;
+  onEdit: (cabinet: Cabinet) => void;
+}
+
+const SidebarCabinetRow = memo(function SidebarCabinetRow({
+  cabinet,
+  depth,
+  hasChildren,
+  collapsed,
+  hasAnyNested,
+  active,
+  hovered,
+  nestInto,
+  insertAfter,
+  count,
+  onToggleCollapse,
+  onPointerDown,
+  onClick,
+  onEdit,
+}: SidebarCabinetRowProps) {
+  return (
+    <div
+      className="relative flex items-center"
+      style={{ paddingLeft: depth * 14 }}
+      data-cabinet-depth={depth}
+    >
+      {hasChildren ? (
+        <button
+          type="button"
+          className="icon-button h-6 w-5 shrink-0"
+          data-testid={`cabinet-toggle-${cabinet.id}`}
+          aria-label={collapsed ? `展开「${cabinet.name}」的子柜` : `折叠「${cabinet.name}」的子柜`}
+          aria-expanded={!collapsed}
+          onClick={() => onToggleCollapse(cabinet.id)}
+        >
+          {collapsed
+            ? <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden="true" />
+            : <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden="true" />}
+        </button>
+      ) : (
+        hasAnyNested && <span className="w-5 shrink-0" aria-hidden="true" />
+      )}
+      <button
+        type="button"
+        data-drop-item-cabinet-id={cabinet.id}
+        data-cabinet-parent-id={cabinet.parent_id ?? ""}
+        aria-pressed={active}
+        aria-expanded={hasChildren ? !collapsed : undefined}
+        style={active ? ACTIVE_CABINET_STYLE : undefined}
+        onPointerDown={(event) => onPointerDown(event, cabinet)}
+        onClick={() => onClick(cabinet.id)}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          onEdit(cabinet);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "F2" || event.key === "Delete") {
+            event.preventDefault();
+            onEdit(cabinet);
+          } else if (hasChildren && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
+            event.preventDefault();
+            onToggleCollapse(cabinet.id, event.key === "ArrowLeft");
+          }
+        }}
+        className={`relative flex h-8 min-w-0 flex-1 cursor-grab items-center gap-2 rounded-[var(--radius-sm)] border px-2.5 text-left transition-colors active:cursor-grabbing ${
+          nestInto
+            ? "border-[var(--accent-primary)] bg-[var(--accent-primary-bg-light)] text-[var(--accent-primary-ink)]"
+            : hovered
+              ? "border-transparent bg-[var(--accent-primary-bg-light)] text-[var(--accent-primary-ink)]"
+              : active
+                ? "border-transparent bg-[var(--accent-primary-bg)] font-semibold text-[var(--text-primary)]"
+                : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        }`}
+        data-nest-target={nestInto ? "" : undefined}
+      >
+        <span
+          className="h-2.5 w-2.5 shrink-0 rounded-[2px] ring-1 ring-[color-mix(in_srgb,var(--border-strong)_42%,transparent)]"
+          style={{ backgroundColor: cabinet.color }}
+          aria-hidden="true"
+        />
+        <span className="min-w-0 flex-1 truncate text-[length:calc(13px*var(--ui-font-scale,1))] font-medium" title={cabinet.name}>{cabinet.name}</span>
+        {cabinet.folder_path && <LinkedFolderMark cabinet={cabinet} />}
+        {insertAfter !== null && <InsertLine after={insertAfter} />}
+        <NavCount value={count} />
+      </button>
+    </div>
+  );
+});
 
 export function Sidebar({
   mobileOpen = false,
@@ -141,7 +375,6 @@ export function Sidebar({
   const rootDrop = useInternalDragStore((state) =>
     state.hoverTarget?.kind === "tag-root" ? state.hoverTarget : null,
   );
-  // 「编辑层级」模式（F14）：拖动改父子关系；与拖动排序 / 拖到对象打标签分开，避免手势冲突
   const [hierarchyEditing, setHierarchyEditing] = useState(false);
   const cabinetInsert = useInternalDragStore((state) =>
     state.hoverTarget?.kind === "sidebar-cabinet" ? state.hoverTarget : null,
@@ -161,10 +394,21 @@ export function Sidebar({
     });
   }, []);
   const cabinetRows = useMemo(() => flattenCabinetTree(cabinets, collapsedCabinets), [cabinets, collapsedCabinets]);
+  const hasNestedCabinets = useMemo(() => cabinets.some((entry) => entry.parent_id != null), [cabinets]);
+  const cabinetById = useMemo(() => new Map(cabinets.map((c) => [c.id, c])), [cabinets]);
+
   const [showAddCabinet, setShowAddCabinet] = useState(false);
-  // null = 关闭；打开时记下要对准的标签（右键所在标签或侧栏当前选中标签）
   const [relationsEditor, setRelationsEditor] = useState<{ initialTagId: number | null } | null>(null);
   const [collapsedTagPaths, setCollapsedTagPaths] = useState<Set<string>>(() => new Set());
+  const toggleTagPathCollapsed = useCallback((pathKey: string) => {
+    setCollapsedTagPaths((current) => {
+      const next = new Set(current);
+      if (next.has(pathKey)) next.delete(pathKey);
+      else next.add(pathKey);
+      return next;
+    });
+  }, []);
+
   const initializedTagTreeRef = useRef(false);
   const libraryTotal = stats?.total ?? 0;
   const wasLibraryEmptyRef = useRef(libraryTotal === 0);
@@ -172,10 +416,11 @@ export function Sidebar({
   const favoriteCount = stats?.favorites ?? 0;
   const recentCount = stats?.recent ?? 0;
 
-  // 计数与单击筛选同一口径：父标签并入后代，避免侧栏写 3、点开却是 4（后端按 useItems 给的后代组算）。
+  const tagById = useMemo(() => new Map(tags.map((t) => [t.id, t])), [tags]);
+  const selectedTagIdSet = useMemo(() => new Set(selectedTagIds), [selectedTagIds]);
+  const excludedTagIdSet = useMemo(() => new Set(excludedTagIds), [excludedTagIds]);
   const itemCountByTag = useMemo(() => new Map<number, number>(stats?.tagCounts ?? []), [stats]);
 
-  // 同级先按手动顺序，未拖动过的（同为 0）按计数降序、再按名称
   const compareTagRows = useCallback(
     (a: Tag, b: Tag) =>
       compareSortOrder(a, b) ||
@@ -188,22 +433,17 @@ export function Sidebar({
     [tags, tagRelations, compareTagRows],
   );
 
-  // 标签迷你过滤（标签多时不靠滚动找）；命中行保留原缩进以不丢层级语境。
-  // 显示文本（tagQuery）与应用查询（appliedTagQuery）分离：IME 组合中只更新文本，
-  // 组合结束才过滤，列表不随中间拼音串抖动
   const [tagQuery, setTagQuery] = useState("");
   const [appliedTagQuery, setAppliedTagQuery] = useState("");
   const tagFilterIme = useImeComposition<string>(setAppliedTagQuery);
-  // 拼音/首字母过滤（BUG-16）：pinyin-pro 懒加载，有过滤词时才拉取，就绪后重算
-  const [pinyinReady, setPinyinReady] = useState(false);
+  const [pinyinReady, setPinyinReady] = useState(() => getPinyinFn() !== null);
   useEffect(() => {
     if (pinyinReady || !appliedTagQuery.trim()) return;
     let cancelled = false;
     void ensurePinyin().then(() => { if (!cancelled) setPinyinReady(true); }).catch(() => {});
     return () => { cancelled = true; };
   }, [appliedTagQuery, pinyinReady]);
-  // F04c：有已选标签（当前层）时先只在当前层及下级里过滤，没有命中再提示转全局
-  // 转全局只对当时的「当前层 + 过滤词」有效；任一变化即回到当前层（不靠 effect 清理，整段替换过滤词也成立）
+
   const [tagSearchGlobalKey, setTagSearchGlobalKey] = useState<string | null>(null);
   const tagSearchKey = scopeSearchKey(selectedTagIds, appliedTagQuery);
   const tagSearchGlobal = tagSearchGlobalKey === tagSearchKey;
@@ -213,7 +453,10 @@ export function Sidebar({
     return scopedTagSearch(tagRows, tagRelations, selectedTagIds, q, (name) => matchesNameQuery(name, q, pinyinReady), tagSearchGlobal);
   }, [tagRows, tagRelations, selectedTagIds, appliedTagQuery, pinyinReady, tagSearchGlobal]);
   const filteredTagRows = tagSearch.rows;
-  const scopeLabel = selectedTagIds.map((id) => tags.find((t) => t.id === id)?.name).filter(Boolean).join("、");
+  const scopeLabel = useMemo(
+    () => selectedTagIds.map((id) => tagById.get(id)?.name).filter(Boolean).join("、"),
+    [selectedTagIds, tagById],
+  );
 
   useEffect(() => {
     if (tags.length === 0) return;
@@ -229,26 +472,43 @@ export function Sidebar({
     }
   }, [libraryTotal, tags.length, tagRows]);
 
+  const hasFilterQuery = appliedTagQuery.trim().length > 0;
   const visibleTagRows = useMemo(() => {
-    if (appliedTagQuery.trim()) return filteredTagRows;
+    if (hasFilterQuery) return filteredTagRows;
     return filterCollapsedTagRows(filteredTagRows, collapsedTagPaths);
-  }, [appliedTagQuery, collapsedTagPaths, filteredTagRows]);
+  }, [hasFilterQuery, collapsedTagPaths, filteredTagRows]);
 
-  // 已选标签滚出可视区时自动定位：侧栏既是选择器也是状态显示器
   const tagScrollRef = useRef<HTMLDivElement>(null);
+  const tagListRef = useRef<HTMLDivElement>(null);
+
+  const tagVirtualizer = useVirtualizer({
+    count: visibleSection === "tags" && !loading ? visibleTagRows.length : 0,
+    getScrollElement: () => tagScrollRef.current,
+    estimateSize: () => SIDEBAR_TAG_ROW_PITCH,
+    scrollMargin: tagListRef.current?.offsetTop ?? 0,
+    overscan: 12,
+  });
+  const virtualTagItems = visibleTagRows.length > SIDEBAR_TAG_VIRTUAL_THRESHOLD
+    ? tagVirtualizer.getVirtualItems()
+    : [];
+  const useVirtualTags = visibleTagRows.length > SIDEBAR_TAG_VIRTUAL_THRESHOLD && virtualTagItems.length > 0;
+
   useEffect(() => {
     const first = selectedTagIds[0];
     if (first == null) return;
-    tagScrollRef.current
-      ?.querySelector(`[data-tag-row-id="${first}"]`)
-      ?.scrollIntoView({ block: "nearest" });
-  }, [selectedTagIds]);
+    const existingEl = tagScrollRef.current?.querySelector(`[data-tag-row-id="${first}"]`);
+    if (existingEl instanceof HTMLElement) {
+      existingEl.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    if (visibleTagRows.length > SIDEBAR_TAG_VIRTUAL_THRESHOLD) {
+      const idx = visibleTagRows.findIndex((r) => r.tag.id === first);
+      if (idx >= 0) tagVirtualizer.scrollToIndex(idx, { align: "auto" });
+    }
+  }, [selectedTagIds, visibleTagRows, tagVirtualizer]);
 
   const [itemCountByCabinet, setItemCountByCabinet] = useState<Map<number, number>>(() => new Map());
 
-  // 计数重算抽为独立函数：除了 cabinets/列表规模变化触发外，还要响应
-  // 柜内成员变更事件（拖拽入库不改变 cabinets 引用也不改 allItems.length，
-  // 仅靠依赖数组会漏刷——notifyCabinetItemsChanged 事件正是为此存在）。
   useEffect(() => {
     if (cabinets.length === 0) {
       setItemCountByCabinet(new Map());
@@ -271,7 +531,6 @@ export function Sidebar({
     };
   }, [cabinets, libraryTotal]);
 
-  // 拖动排序失败时提示；成功由列表本身反映
   const reorderWithToast = async (write: () => Promise<void>) => {
     try {
       await write();
@@ -280,50 +539,85 @@ export function Sidebar({
     }
   };
 
-  // 编辑层级：拖到标签上 = 成为它的子标签（默认加边保留原父级；按住 Alt 放下 = 从当前父级移过去），
-  // 拖到顶部虚线框 = 移出当前父级。不可放的落点也给出原因（行上标红 + 放下时提示）。
-  const handleHierarchyPointerDown = (event: React.PointerEvent<HTMLElement>, tag: Tag, parentId: number | null) => {
-    const resolve = (target: HierarchyDropTarget) =>
-      resolveHierarchyDrop(tag.id, parentId, target, useAppStore.getState().tagRelations);
-    beginInternalPointerDrag({
-      event,
-      payload: { kind: "tag", tagId: tag.id, label: tag.name, color: tag.color },
-      findHoverTarget: (pointerEvent) => {
-        if (sidebarRowAt(pointerEvent, "[data-tag-root-drop]")) {
-          const r = resolve({ kind: "root" });
-          return { kind: "tag-root", blocked: r.ok ? null : r.reason };
-        }
-        const row = sidebarRowAt(pointerEvent, "[data-tag-row-id]");
-        if (!row) return null;
-        const targetId = Number(row.element.dataset.tagRowId);
-        const move = pointerEvent.altKey;
-        const r = resolve({ kind: "parent", parentId: targetId, move });
-        return { kind: "tag-parent", tagId: targetId, move, blocked: r.ok ? null : r.reason };
-      },
-      onDrop: async (target) => {
-        if (target?.kind !== "tag-parent" && target?.kind !== "tag-root") return;
-        const r = resolve(target.kind === "tag-root" ? { kind: "root" } : { kind: "parent", parentId: target.tagId, move: target.move });
-        if (!r.ok) {
-          showToast(`无法调整层级：${r.reason}`, "info");
-          return;
-        }
-        try {
-          await onMoveTagParent(r.change.childId, r.change.fromParentId, r.change.toParentId);
-          const nameOf = (id: number) => tags.find((t) => t.id === id)?.name ?? String(id);
-          showToast(describeParentChange(r.change, nameOf), "success");
-        } catch (err) {
-          showToast(`调整层级失败：${err instanceof Error ? err.message : String(err)}`, "error");
-        }
-      },
-    });
+  // 用最新引用桥接回调，使 SidebarTagRow / SidebarCabinetRow 的事件处理器保持恒定函数身份
+  const dragContextRef = useRef({
+    hierarchyEditing,
+    tags,
+    tagById,
+    cabinets,
+    cabinetById,
+    compareTagRows,
+    onMoveTagParent,
+    onAddTagToItem,
+    onReorderTags,
+    onSetCabinetParent,
+    onReorderCabinets,
+    selectedCabinetId,
+  });
+  dragContextRef.current = {
+    hierarchyEditing,
+    tags,
+    tagById,
+    cabinets,
+    cabinetById,
+    compareTagRows,
+    onMoveTagParent,
+    onAddTagToItem,
+    onReorderTags,
+    onSetCabinetParent,
+    onReorderCabinets,
+    selectedCabinetId,
   };
 
-  // 标签拖到对象上为打标签；拖到同一父级下的另一标签行为排序
-  const handleTagPointerDown = (event: React.PointerEvent<HTMLElement>, tag: Tag, parentId: number | null) => {
-    if (hierarchyEditing) {
-      handleHierarchyPointerDown(event, tag, parentId);
+  const handleTagPointerDown = useCallback((event: React.PointerEvent<HTMLElement>, tag: Tag, parentId: number | null) => {
+    const ctx = dragContextRef.current;
+    if (ctx.hierarchyEditing) {
+      // 按下瞬间预编译一次 O(V+E) 后代集合与直接父集合；拖动移动期间每帧以 O(1) 判定落点合法性
+      let cachedRelations = useAppStore.getState().tagRelations;
+      let resolver = createHierarchyDropResolver(tag.id, parentId, cachedRelations);
+      const resolve = (target: HierarchyDropTarget) => {
+        const latestRelations = useAppStore.getState().tagRelations;
+        if (latestRelations !== cachedRelations) {
+          cachedRelations = latestRelations;
+          resolver = createHierarchyDropResolver(tag.id, parentId, latestRelations);
+        }
+        return resolver(target);
+      };
+      beginInternalPointerDrag({
+        event,
+        payload: { kind: "tag", tagId: tag.id, label: tag.name, color: tag.color },
+        findHoverTarget: (pointerEvent) => {
+          if (sidebarRowAt(pointerEvent, "[data-tag-root-drop]")) {
+            const r = resolve({ kind: "root" });
+            return { kind: "tag-root", blocked: r.ok ? null : r.reason };
+          }
+          const row = sidebarRowAt(pointerEvent, "[data-tag-row-id]");
+          if (!row) return null;
+          const targetId = Number(row.element.dataset.tagRowId);
+          const move = pointerEvent.altKey;
+          const r = resolve({ kind: "parent", parentId: targetId, move });
+          return { kind: "tag-parent", tagId: targetId, move, blocked: r.ok ? null : r.reason };
+        },
+        onDrop: async (target) => {
+          if (target?.kind !== "tag-parent" && target?.kind !== "tag-root") return;
+          const r = resolve(target.kind === "tag-root" ? { kind: "root" } : { kind: "parent", parentId: target.tagId, move: target.move });
+          if (!r.ok) {
+            showToast(`无法调整层级：${r.reason}`, "info");
+            return;
+          }
+          try {
+            const latest = dragContextRef.current;
+            await latest.onMoveTagParent(r.change.childId, r.change.fromParentId, r.change.toParentId);
+            const nameOf = (id: number) => latest.tagById.get(id)?.name ?? String(id);
+            showToast(describeParentChange(r.change, nameOf), "success");
+          } catch (err) {
+            showToast(`调整层级失败：${err instanceof Error ? err.message : String(err)}`, "error");
+          }
+        },
+      });
       return;
     }
+
     beginInternalPointerDrag({
       event,
       payload: {
@@ -348,18 +642,19 @@ export function Sidebar({
         return { kind: "sidebar-tag", tagId: targetId, after: row.after };
       },
       onDrop: async (target) => {
+        const latest = dragContextRef.current;
         if (target?.kind === "tag-item") {
-          await onAddTagToItem(target.itemId, tag.id);
+          await latest.onAddTagToItem(target.itemId, tag.id);
         } else if (target?.kind === "sidebar-tag") {
-          const current = [...tags].sort(compareTagRows).map((entry) => entry.id);
+          const current = [...latest.tags].sort(latest.compareTagRows).map((entry) => entry.id);
           const next = moveBeside(current, tag.id, target.tagId, target.after);
-          if (next) await reorderWithToast(() => onReorderTags(next));
+          if (next) await reorderWithToast(() => latest.onReorderTags(next));
         }
       },
     });
-  };
+  }, []);
 
-  const handleCabinetPointerDown = (event: React.PointerEvent<HTMLElement>, cabinet: Cabinet) => {
+  const handleCabinetPointerDown = useCallback((event: React.PointerEvent<HTMLElement>, cabinet: Cabinet) => {
     beginInternalPointerDrag({
       event,
       payload: {
@@ -369,26 +664,27 @@ export function Sidebar({
         color: cabinet.color,
       },
       findHoverTarget: (pointerEvent) => {
+        const latest = dragContextRef.current;
         const row = sidebarRowAt(pointerEvent, "[data-drop-item-cabinet-id]");
         if (!row) return null;
         const targetId = Number(row.element.dataset.dropItemCabinetId);
         if (targetId === cabinet.id) return null;
-        const target = cabinets.find((entry) => entry.id === targetId);
-        // 行中部 = 放进去成为子柜（需合法：不成环、目标不是关联文件夹柜）；上/下缘 = 排到它前/后
-        if (onSetCabinetParent && row.middle && canNestCabinet(cabinets, cabinet.id, targetId)) {
+        const target = latest.cabinetById.get(targetId);
+        if (latest.onSetCabinetParent && row.middle && canNestCabinet(latest.cabinets, cabinet.id, targetId)) {
           return { kind: "sidebar-cabinet", cabinetId: targetId, after: row.after, into: true };
         }
         const siblingParent = target?.parent_id ?? null;
-        if (onSetCabinetParent && siblingParent !== (cabinet.parent_id ?? null) && !canNestCabinet(cabinets, cabinet.id, siblingParent)) {
+        if (latest.onSetCabinetParent && siblingParent !== (cabinet.parent_id ?? null) && !canNestCabinet(latest.cabinets, cabinet.id, siblingParent)) {
           return null;
         }
         return { kind: "sidebar-cabinet", cabinetId: targetId, after: row.after };
       },
       onDrop: async (target) => {
         if (target?.kind !== "sidebar-cabinet") return;
+        const latest = dragContextRef.current;
         if (target.into) {
           if (cabinet.parent_id === target.cabinetId) return;
-          await reorderWithToast(() => onSetCabinetParent!(cabinet.id, target.cabinetId));
+          await reorderWithToast(() => latest.onSetCabinetParent!(cabinet.id, target.cabinetId));
           setCollapsedCabinets((prev) => {
             if (!prev.has(target.cabinetId)) return prev;
             const next = new Set(prev);
@@ -398,29 +694,36 @@ export function Sidebar({
           });
           return;
         }
-        const siblingParent = cabinets.find((entry) => entry.id === target.cabinetId)?.parent_id ?? null;
-        if (onSetCabinetParent && siblingParent !== (cabinet.parent_id ?? null)) {
-          await reorderWithToast(() => onSetCabinetParent(cabinet.id, siblingParent));
+        const siblingParent = latest.cabinetById.get(target.cabinetId)?.parent_id ?? null;
+        if (latest.onSetCabinetParent && siblingParent !== (cabinet.parent_id ?? null)) {
+          await reorderWithToast(() => latest.onSetCabinetParent!(cabinet.id, siblingParent));
         }
-        const next = moveBeside(cabinets.map((entry) => entry.id), cabinet.id, target.cabinetId, target.after);
-        if (next) await reorderWithToast(() => onReorderCabinets(next));
+        const next = moveBeside(latest.cabinets.map((entry) => entry.id), cabinet.id, target.cabinetId, target.after);
+        if (next) await reorderWithToast(() => latest.onReorderCabinets(next));
       },
     });
-  };
+  }, []);
 
-  const handleTagClick = (event: React.MouseEvent, tagId: number) => {
+  const handleTagClick = useCallback((event: React.MouseEvent, tagId: number) => {
     if (shouldSuppressInternalDragClick()) return;
     if (event.altKey) {
       toggleTagExclusion(tagId);
       return;
     }
     toggleTagSelection(tagId);
-  };
+  }, [toggleTagExclusion, toggleTagSelection]);
 
-  const handleCabinetClick = (cabinetId: number) => {
+  const handleCabinetClick = useCallback((cabinetId: number) => {
     if (shouldSuppressInternalDragClick()) return;
-    setSelectedCabinetId(selectedCabinetId === cabinetId ? null : cabinetId);
-  };
+    const cur = dragContextRef.current.selectedCabinetId;
+    setSelectedCabinetId(cur === cabinetId ? null : cabinetId);
+  }, [setSelectedCabinetId]);
+
+  const visibleModPanels = useMemo(
+    () => modPanels.filter((panel) => panel.visible !== false),
+    [modPanels],
+  );
+  const isDraggingAny = activeDragKind !== null;
 
   return (
     <aside
@@ -430,9 +733,6 @@ export function Sidebar({
       className={`relative flex min-h-0 shrink-0 flex-col overflow-hidden bg-[var(--bg-base)] ${mobileOpen ? "is-mobile-open" : ""}`}
       style={{ width: "var(--sidebar-width)" }}
     >
-      {/* 顶部不再放库概览统计：项目/标签/文件柜计数在导航行与分区标题里已各有一处，
-          同屏重复且层级弱（品牌标识在窗口栏，侧栏直接给导航） */}
-
       <div data-region="sidebar-nav" className="flex min-h-0 flex-1 flex-col">
       <nav
         aria-label="工作台导航"
@@ -540,7 +840,6 @@ export function Sidebar({
 
               {loading ? (
                 <div className="mt-1 space-y-0.5" aria-busy="true" aria-label="标签加载中">
-                  {/* 与真实标签行同构：颜色标记占位 + 错落宽度的名称条。 */}
                   {[0, 1, 2, 3, 4].map((row) => (
                     <div key={row} className="flex h-8 items-center gap-2 px-1">
                       <span className="skeleton-block h-3.5 w-1 shrink-0 rounded-sm" />
@@ -600,98 +899,76 @@ export function Sidebar({
                   </div>
                 </div>
               )}
-              <div className="mt-1 space-y-0.5">
-                {visibleTagRows.map(({ tag, depth, hasChildren, parentId, pathKey }) => {
-                  const active = selectedTagIds.includes(tag.id);
-                  const excluded = excludedTagIds.includes(tag.id);
-                  const collapsed = collapsedTagPaths.has(pathKey);
-                  const canCollapse = hasChildren && !appliedTagQuery.trim();
-                  const activeTagStyle = active
-                    ? {
-                        borderColor: "transparent",
-                        backgroundColor: "var(--accent-primary-bg)",
-                      }
-                    : undefined;
-                  return (
-                    <div
-                      key={pathKey}
-                      className={`relative flex h-8 min-w-0 items-center gap-0.5 ${depth === 1 ? "ml-3" : depth === 2 ? "ml-6" : ""}`}
-                    >
-                      {tagInsert?.tagId === tag.id && <InsertLine after={tagInsert.after} />}
-                      {parentDrop?.tagId === tag.id && (
-                        <span
-                          data-tag-parent-drop={parentDrop.blocked ? "blocked" : parentDrop.move ? "move" : "add"}
-                          title={parentDrop.blocked ?? undefined}
-                          aria-hidden="true"
-                          className={`pointer-events-none absolute inset-0 rounded-[var(--radius-sm)] border-2 ${
-                            parentDrop.blocked ? "border-[var(--color-danger-ink)]" : "border-[var(--accent-primary)]"
-                          }`}
-                        />
-                      )}
-                      {canCollapse ? (
-                        <button
-                          type="button"
-                          aria-label={`${collapsed ? "展开" : "折叠"} ${tag.name}的下级标签`}
-                          aria-expanded={!collapsed}
-                          onClick={() => setCollapsedTagPaths((current) => {
-                            const next = new Set(current);
-                            if (next.has(pathKey)) next.delete(pathKey);
-                            else next.add(pathKey);
-                            return next;
-                          })}
-                          className="flex h-7 w-6 shrink-0 items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        >
-                          {collapsed
-                            ? <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden="true" />
-                            : <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden="true" />}
-                        </button>
-                      ) : (
-                        <span className="w-6 shrink-0" aria-hidden="true" />
-                      )}
-                      <button
-                        type="button"
-                        data-tag-row-id={tag.id}
-                        data-tag-parent-id={parentId ?? ""}
-                        aria-pressed={active}
-                        aria-label={excluded ? `${tag.name}（已排除）` : undefined}
-                        style={activeTagStyle}
-                        onPointerDown={(event) => handleTagPointerDown(event, tag, parentId)}
-                        onClick={(event) => handleTagClick(event, tag.id)}
-                        title={activeDragKind ? undefined : `${tag.name}。${hasChildren ? "单击筛选并包含下级标签；Alt+单击排除" : "单击筛选；Alt+单击排除"}`}
-                        onKeyDown={(event) => {
-                          if (event.key === "F2" || event.key === "Delete") {
-                            event.preventDefault();
-                            setEditingTag(tag);
-                          }
-                        }}
-                        onContextMenu={(event) => {
-                          event.preventDefault();
-                          setEditingTag(tag);
-                        }}
-                        className={`group/tag flex h-8 min-w-0 flex-1 cursor-grab items-center gap-2 rounded-[var(--radius-sm)] border px-2.5 text-left transition-colors active:cursor-grabbing ${
-                          active
-                            ? "font-semibold text-[var(--text-primary)]"
-                            : excluded
-                              ? "border-transparent text-[var(--text-faint)]"
-                              : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        <span
-                          data-tag-color-mark=""
-                          className="h-[10px] w-[10px] shrink-0 rounded-[3px]"
+              <div ref={tagListRef} className={useVirtualTags ? "mt-1" : "mt-1 space-y-0.5"}>
+                {useVirtualTags ? (
+                  <div
+                    className="relative w-full"
+                    style={{ height: tagVirtualizer.getTotalSize() }}
+                  >
+                    {virtualTagItems.map((vRow) => {
+                      const { tag, depth, hasChildren, parentId, pathKey } = visibleTagRows[vRow.index];
+                      const isParentDrop = parentDrop?.tagId === tag.id;
+                      return (
+                        <div
+                          key={pathKey}
+                          className="absolute inset-x-0 top-0"
                           style={{
-                            backgroundColor: excluded
-                              ? "var(--text-faint)"
-                              : tag.color,
+                            height: SIDEBAR_TAG_ROW_PITCH,
+                            transform: `translateY(${vRow.start - tagVirtualizer.options.scrollMargin}px)`,
                           }}
-                          aria-hidden="true"
-                        />
-                        <span className={`min-w-0 flex-1 truncate text-[length:calc(13px*var(--ui-font-scale,1))] ${depth === 0 ? "font-medium" : "font-normal"} ${excluded ? "line-through" : ""}`}>{tag.name}</span>
-                        <NavCount value={itemCountByTag.get(tag.id) ?? 0} />
-                      </button>
-                    </div>
-                  );
-                })}
+                        >
+                          <SidebarTagRow
+                            tag={tag}
+                            depth={depth}
+                            hasChildren={hasChildren}
+                            parentId={parentId}
+                            pathKey={pathKey}
+                            active={selectedTagIdSet.has(tag.id)}
+                            excluded={excludedTagIdSet.has(tag.id)}
+                            collapsed={collapsedTagPaths.has(pathKey)}
+                            canCollapse={hasChildren && !hasFilterQuery}
+                            count={itemCountByTag.get(tag.id) ?? 0}
+                            isDraggingAny={isDraggingAny}
+                            insertAfter={tagInsert?.tagId === tag.id ? tagInsert.after : null}
+                            parentDropMode={isParentDrop ? (parentDrop.blocked ? "blocked" : parentDrop.move ? "move" : "add") : null}
+                            parentDropBlocked={isParentDrop ? parentDrop.blocked : null}
+                            onToggleCollapse={toggleTagPathCollapsed}
+                            onPointerDown={handleTagPointerDown}
+                            onClick={handleTagClick}
+                            onEdit={setEditingTag}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  visibleTagRows.map(({ tag, depth, hasChildren, parentId, pathKey }) => {
+                    const isParentDrop = parentDrop?.tagId === tag.id;
+                    return (
+                      <SidebarTagRow
+                        key={pathKey}
+                        tag={tag}
+                        depth={depth}
+                        hasChildren={hasChildren}
+                        parentId={parentId}
+                        pathKey={pathKey}
+                        active={selectedTagIdSet.has(tag.id)}
+                        excluded={excludedTagIdSet.has(tag.id)}
+                        collapsed={collapsedTagPaths.has(pathKey)}
+                        canCollapse={hasChildren && !hasFilterQuery}
+                        count={itemCountByTag.get(tag.id) ?? 0}
+                        isDraggingAny={isDraggingAny}
+                        insertAfter={tagInsert?.tagId === tag.id ? tagInsert.after : null}
+                        parentDropMode={isParentDrop ? (parentDrop.blocked ? "blocked" : parentDrop.move ? "move" : "add") : null}
+                        parentDropBlocked={isParentDrop ? parentDrop.blocked : null}
+                        onToggleCollapse={toggleTagPathCollapsed}
+                        onPointerDown={handleTagPointerDown}
+                        onClick={handleTagClick}
+                        onEdit={setEditingTag}
+                      />
+                    );
+                  })
+                )}
               </div>
 
               {tags.length === 0 && (
@@ -722,81 +999,25 @@ export function Sidebar({
 
               <div className="mt-1 space-y-0.5">
                 {cabinetRows.map(({ cabinet, depth, hasChildren, collapsed }) => {
-                  const active = selectedCabinetId === cabinet.id;
-                  const hovered = hoveredCabinetId === cabinet.id;
-                  const nestInto = cabinetInsert?.cabinetId === cabinet.id && cabinetInsert.into;
-                  const activeCabinetStyle = active
-                    ? { boxShadow: "inset 3px 0 0 var(--accent-primary)" }
-                    : undefined;
+                  const isInsertTarget = cabinetInsert?.cabinetId === cabinet.id;
                   return (
-                    <div
+                    <SidebarCabinetRow
                       key={cabinet.id}
-                      className="relative flex items-center"
-                      style={{ paddingLeft: depth * 14 }}
-                      data-cabinet-depth={depth}
-                    >
-                      {hasChildren ? (
-                        <button
-                          type="button"
-                          className="icon-button h-6 w-5 shrink-0"
-                          data-testid={`cabinet-toggle-${cabinet.id}`}
-                          aria-label={collapsed ? `展开「${cabinet.name}」的子柜` : `折叠「${cabinet.name}」的子柜`}
-                          aria-expanded={!collapsed}
-                          onClick={() => toggleCabinetCollapsed(cabinet.id)}
-                        >
-                          {collapsed
-                            ? <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden="true" />
-                            : <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden="true" />}
-                        </button>
-                      ) : (
-                        cabinets.some((entry) => entry.parent_id != null) && <span className="w-5 shrink-0" aria-hidden="true" />
-                      )}
-                    <button
-                      type="button"
-                      data-drop-item-cabinet-id={cabinet.id}
-                      data-cabinet-parent-id={cabinet.parent_id ?? ""}
-                      aria-pressed={active}
-                      aria-expanded={hasChildren ? !collapsed : undefined}
-                      style={activeCabinetStyle}
-                      onPointerDown={(event) => handleCabinetPointerDown(event, cabinet)}
-                      onClick={() => handleCabinetClick(cabinet.id)}
-                      onContextMenu={(event) => {
-                        event.preventDefault();
-                        setEditingCabinet(cabinet);
-                      }}
-                      onKeyDown={(event) => {
-                        // 键盘可达的编辑入口（对齐右键菜单）：F2 重命名 / Delete 删除，均打开编辑弹窗
-                        if (event.key === "F2" || event.key === "Delete") {
-                          event.preventDefault();
-                          setEditingCabinet(cabinet);
-                        } else if (hasChildren && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
-                          event.preventDefault();
-                          toggleCabinetCollapsed(cabinet.id, event.key === "ArrowLeft");
-                        }
-                      }}
-                      className={`relative flex h-8 min-w-0 flex-1 cursor-grab items-center gap-2 rounded-[var(--radius-sm)] border px-2.5 text-left transition-colors active:cursor-grabbing ${
-                        nestInto
-                          ? // 拖入（作为子柜）：描边 + 浅底，选中行上也一眼可辨（单靠底色会和选中态混在一起）
-                            "border-[var(--accent-primary)] bg-[var(--accent-primary-bg-light)] text-[var(--accent-primary-ink)]"
-                          : hovered
-                          ? "border-transparent bg-[var(--accent-primary-bg-light)] text-[var(--accent-primary-ink)]"
-                          : active
-                            ? "border-transparent bg-[var(--accent-primary-bg)] font-semibold text-[var(--text-primary)]"
-                            : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      }`}
-                      data-nest-target={nestInto ? "" : undefined}
-                    >
-                      <span
-                        className="h-2.5 w-2.5 shrink-0 rounded-[2px] ring-1 ring-[color-mix(in_srgb,var(--border-strong)_42%,transparent)]"
-                        style={{ backgroundColor: cabinet.color }}
-                        aria-hidden="true"
-                      />
-                      <span className="min-w-0 flex-1 truncate text-[length:calc(13px*var(--ui-font-scale,1))] font-medium" title={cabinet.name}>{cabinet.name}</span>
-                      {cabinet.folder_path && <LinkedFolderMark cabinet={cabinet} />}
-                      {cabinetInsert?.cabinetId === cabinet.id && !cabinetInsert.into && <InsertLine after={cabinetInsert.after} />}
-                      <NavCount value={itemCountByCabinet.get(cabinet.id) ?? 0} />
-                    </button>
-                    </div>
+                      cabinet={cabinet}
+                      depth={depth}
+                      hasChildren={hasChildren}
+                      collapsed={collapsed}
+                      hasAnyNested={hasNestedCabinets}
+                      active={selectedCabinetId === cabinet.id}
+                      hovered={hoveredCabinetId === cabinet.id}
+                      nestInto={Boolean(isInsertTarget && cabinetInsert.into)}
+                      insertAfter={isInsertTarget && !cabinetInsert.into ? cabinetInsert.after : null}
+                      count={itemCountByCabinet.get(cabinet.id) ?? 0}
+                      onToggleCollapse={toggleCabinetCollapsed}
+                      onPointerDown={handleCabinetPointerDown}
+                      onClick={handleCabinetClick}
+                      onEdit={setEditingCabinet}
+                    />
                   );
                 })}
               </div>
@@ -814,7 +1035,7 @@ export function Sidebar({
       </div>
       </div>
 
-      {modPanels.filter((panel) => panel.visible !== false).length > 0 && (
+      {visibleModPanels.length > 0 && (
         <div
           data-region="sidebar-panels"
           className="max-h-[38%] shrink-0 overflow-y-auto border-t border-[var(--line-hairline)] px-2 py-2"
@@ -822,11 +1043,9 @@ export function Sidebar({
           <div className="px-1.5 py-1">
             <span className="instrument-label">扩展面板</span>
           </div>
-          {modPanels
-            .filter((panel) => panel.visible !== false)
-            .map((panel) => (
-              <SidebarPanelSlot key={panel.id} panel={panel} />
-            ))}
+          {visibleModPanels.map((panel) => (
+            <SidebarPanelSlot key={panel.id} panel={panel} />
+          ))}
         </div>
       )}
 
@@ -866,7 +1085,6 @@ export function Sidebar({
             if (editingTag) {
               await onUpdateTag(editingTag.id, name, color);
             } else {
-              // 与对象标签对话框 / AI 打标同一口径：大小写不敏感复用既有标签，不再并存 Game/game（BUG-15）
               const existing = findTagByNameInsensitive(tags, name);
               if (existing) showToast(`标签「${existing.name}」已存在`, "info");
               else await onAddTag(name, color);
@@ -899,7 +1117,6 @@ export function Sidebar({
           onSave={async (name, color, folder, parentId) => {
             if (editingCabinet) {
               await onUpdateCabinet(editingCabinet.id, name, color);
-              // 先改父柜再关联文件夹：两者都由后端校验（关联柜只能是叶子）
               if (parentId !== undefined && parentId !== (editingCabinet.parent_id ?? null)) {
                 await onSetCabinetParent?.(editingCabinet.id, parentId);
               }
@@ -914,7 +1131,6 @@ export function Sidebar({
                 );
               }
               if (folder !== null) {
-                // 柜已建成：关联失败只提示，不让用户重复提交造成重名
                 await onSetCabinetFolder?.(created.id, folder).catch((err: unknown) =>
                   showToast(`文件柜已创建，但关联文件夹失败：${err instanceof Error ? err.message : String(err)}`, "error"),
                 );
@@ -1134,8 +1350,6 @@ function SidebarPanelSlot({ panel }: { panel: PanelDescriptor }) {
             type="button"
             className="inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             onClick={() => {
-              // destroyPanel 内部统一派发 close 事件并清理（有重入守卫），
-              // 不要先手动 fire 一次否则 close 监听会被调用两次
               destroyPanel(panel.id);
             }}
             title="关闭"
@@ -1176,7 +1390,6 @@ function sidebarRowAt(event: PointerEvent, selector: string): { element: HTMLEle
   if (!element) return null;
   const rect = element.getBoundingClientRect();
   const offset = event.clientY - rect.top;
-  // middle：行高中间一半（用于文件柜「放进去成为子柜」）；上下各四分之一仍是排序
   return { element, after: offset > rect.height / 2, middle: offset > rect.height / 4 && offset < (rect.height * 3) / 4 };
 }
 

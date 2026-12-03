@@ -1,5 +1,6 @@
 import { compareSortOrder } from "../lib/sidebarOrder";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { Check, X } from "lucide-react";
 import { createPortal } from "react-dom";
 import type { ItemWithTags, Tag } from "../types";
@@ -13,12 +14,15 @@ import { DialogHeader } from "./DialogHeader";
 import { flattenTagTree, type TagTreeRow } from "../lib/tagTree";
 import { useAppStore } from "../stores/appStore";
 import { matchesNameQuery } from "../lib/nameMatch";
-import { ensurePinyin } from "../lib/pinyinProvider";
+import { ensurePinyin, getPinyinFn } from "../lib/pinyinProvider";
 import { scopedTagSearch, scopeSearchKey } from "../lib/tagScopeSearch";
 import { TagScopeNotice } from "./TagScopeNotice";
 
 // 标签数超过阈值才显示过滤框（与 BatchSelectionToolbar 的 TAG_MENU_FILTER_THRESHOLD 对齐）
 const TAG_FILTER_THRESHOLD = 8;
+// 大规模标签库虚拟滚动启用阈值（小列表及无真实视口高度的测试环境保持直接渲染）
+const VIRTUAL_TAG_THRESHOLD = 100;
+const TAG_ROW_HEIGHT = 38;
 
 interface ItemTagsEditorProps {
   item: ItemWithTags;
@@ -30,11 +34,50 @@ interface ItemTagsEditorProps {
   onClose: () => void;
 }
 
+interface TagOptionRowProps {
+  tag: Tag;
+  depth: 0 | 1 | 2;
+  selected: boolean;
+  disabled: boolean;
+  onToggle: (id: number) => void;
+}
+
+const TagOptionRow = memo(function TagOptionRow({
+  tag,
+  depth,
+  selected,
+  disabled,
+  onToggle,
+}: TagOptionRowProps) {
+  return (
+    <button
+      type="button"
+      onClick={() => onToggle(tag.id)}
+      disabled={disabled}
+      aria-pressed={selected}
+      aria-label={tag.name}
+      className={`flex min-h-9 w-full items-center gap-2.5 rounded-[var(--radius-sm)] pr-3 text-left text-[length:calc(13px*var(--ui-font-scale,1))] transition-colors ${selected
+        ? "bg-[var(--bg-hover)] font-medium text-[var(--text-primary)]"
+        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"}`}
+      style={{
+        paddingLeft: `${12 + depth * 18}px`,
+      }}
+    >
+      <span aria-hidden="true" className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border ${selected ? "border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--text-invert)]" : "border-[var(--border-strong)]"}`}>
+        {selected && <Check size={11} strokeWidth={2.5} />}
+      </span>
+      <span className="tag-pill min-w-0 truncate px-2 py-0.5" style={{ "--tag-color": tag.color } as CSSProperties} title={tag.name}>{tag.name}</span>
+    </button>
+  );
+});
+
+const compareEditorTags = (a: Tag, b: Tag) => compareSortOrder(a, b) || compareNames(a.name, b.name);
+
 export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTags, onClose }: ItemTagsEditorProps) {
   const tagRelations = useAppStore((state) => state.tagRelations);
   // F04c：当前层 = 侧栏已选的正向标签；先在其下级里过滤，没有命中再提示转全局
   const scopeIds = useAppStore((state) => state.selectedTagIds);
-  const [selectedIds, setSelectedIds] = useState<number[]>(item.tags.map((tag) => tag.id));
+  const [selectedIds, setSelectedIds] = useState<number[]>(() => item.tags.map((tag) => tag.id));
   const [saving, setSaving] = useState(false);
   const [creating, setCreating] = useState(false);
   const [newTagName, setNewTagName] = useState("");
@@ -43,20 +86,19 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
   const [appliedTagFilter, setAppliedTagFilter] = useState("");
   // 转全局只对当时的「当前层 + 过滤词」有效（见 scopeSearchKey）
   const [searchGlobalKey, setSearchGlobalKey] = useState<string | null>(null);
-  const [pinyinReady, setPinyinReady] = useState(false);
+  const [pinyinReady, setPinyinReady] = useState(() => getPinyinFn() !== null);
   useEffect(() => {
-    if (!appliedTagFilter.trim()) return;
-    if (pinyinReady) return;
+    if (!appliedTagFilter.trim() || pinyinReady) return;
     let cancelled = false;
     void ensurePinyin().then(() => { if (!cancelled) setPinyinReady(true); }).catch(() => {});
     return () => { cancelled = true; };
   }, [appliedTagFilter, pinyinReady]);
   const tagFilterIme = useImeComposition<string>(setAppliedTagFilter);
-  // 跟踪本次会话中通过 quick-create 真正新建的标签 id（复用同名已有标签不计入）：
-  // 进入编辑器时快照已有 id，之后 diff 出的新 id 即为新建。
+  // 跟踪本次会话中通过 quick-create 真正新建的标签 id（复用同名已有标签不计入）
   const knownTagIdsRef = useRef<Set<number>>(new Set(tags.map((t) => t.id)));
   const createdTagIdsRef = useRef<number[]>([]);
   const trapRef = useFocusTrap<HTMLDivElement>({ active: true });
+  const listScrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     for (const tag of tags) {
@@ -67,7 +109,6 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
     }
   }, [tags]);
 
-  // 取消/关闭：回收本次新建且未保存的空标签，避免"点取消却已写入 DB"的残留
   const handleClose = () => {
     if (saving || creating) return;
     if (createdTagIdsRef.current.length > 0) {
@@ -77,7 +118,6 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
     onClose();
   };
 
-  // Esc 两级：过滤词非空先清词（再按才关弹窗），空时关闭
   useEscapeKey(() => {
     if (tagFilter) {
       setTagFilter("");
@@ -87,27 +127,23 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
     handleClose();
   }, !saving && !creating);
 
-  const toggleTag = (id: number) => {
+  const toggleTag = useCallback((id: number) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((value) => value !== id) : [...prev, id]));
-  };
+  }, []);
 
   const handleSave = async () => {
     if (saving || creating) return;
     setSaving(true);
     try {
-      // 以原 item.tags 顺序为基准重建：保留原有顺序、剔除被取消项、新增项追加末尾，
-      // 避免"取消再重选"把标签挪到末尾打乱展示顺序。
       const selectedSet = new Set(selectedIds);
       const originalIds = item.tags.map((tag) => tag.id);
       const kept = originalIds.filter((id) => selectedSet.has(id));
       const keptSet = new Set(kept);
       const added = selectedIds.filter((id) => !keptSet.has(id));
       await onSave([...kept, ...added]);
-      // 保存成功：新建标签已随保存落库，清空回收清单
       createdTagIdsRef.current = [];
     } catch {
-      // 失败提示已由 onSave 链路（useItems.withErrorToast）统一弹出，
-      // 这里只吞掉 rejection，避免未处理拒绝噪音；弹窗保持打开便于重试。
+      // 失败提示已由 onSave 链路统一弹出
     } finally {
       setSaving(false);
     }
@@ -123,51 +159,57 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
       setSelectedIds(nextIds);
       setNewTagName("");
     } catch (err) {
-      // 失败时保留输入便于修正重试（此前是静默的未处理 rejection）
       showToast(`新建标签失败：${err instanceof Error ? err.message : String(err)}`, "error");
     } finally {
       setCreating(false);
     }
   };
 
-  // 标签按侧栏的父子关系呈现，名称和层级是识别主线；过滤时保留原层级。
+  const tagById = useMemo(() => new Map(tags.map((t) => [t.id, t])), [tags]);
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const tagRows = useMemo(
+    () => flattenTagTree(tags, tagRelations, compareEditorTags, { uniqueIds: true }),
+    [tags, tagRelations],
+  );
+
   const tagQuery = appliedTagFilter.trim().toLowerCase();
-  const tagRows = flattenTagTree(tags, tagRelations, (a, b) => compareSortOrder(a, b) || compareNames(a.name, b.name), { uniqueIds: true });
-  // 与侧栏「过滤标签…」同一匹配规则（子串 + 拼音全拼/首字母前缀）
   const searchKey = scopeSearchKey(scopeIds, tagQuery);
   const searchGlobal = searchGlobalKey === searchKey;
   const setSearchGlobal = (global: boolean) => setSearchGlobalKey(global ? searchKey : null);
-  const tagSearch = scopedTagSearch(tagRows, tagRelations, scopeIds, tagQuery,
-    (name) => matchesNameQuery(name, tagQuery, pinyinReady), searchGlobal, true);
-  const visibleTagRows = tagSearch.rows;
-  const scopeLabel = scopeIds.map((id) => tags.find((t) => t.id === id)?.name).filter(Boolean).join("、");
-  const selectedTags = selectedIds.map((id) => tags.find((tag) => tag.id === id)).filter((tag): tag is Tag => tag !== undefined);
-  const showTagFilter = tags.length > TAG_FILTER_THRESHOLD;
 
-  const renderTagButton = ({ tag, depth }: TagTreeRow<Tag>) => {
-    const selected = selectedIds.includes(tag.id);
-    return (
-      <button
-        key={tag.id}
-        type="button"
-        onClick={() => toggleTag(tag.id)}
-        disabled={saving || creating}
-        aria-pressed={selected}
-        aria-label={tag.name}
-        className={`flex min-h-9 w-full items-center gap-2.5 rounded-[var(--radius-sm)] pr-3 text-left text-[length:calc(13px*var(--ui-font-scale,1))] transition-colors ${selected
-          ? "bg-[var(--bg-hover)] font-medium text-[var(--text-primary)]"
-          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"}`}
-        style={{
-          paddingLeft: `${12 + depth * 18}px`,
-        }}
-      >
-        <span aria-hidden="true" className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border ${selected ? "border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--text-invert)]" : "border-[var(--border-strong)]"}`}>
-          {selected && <Check size={11} strokeWidth={2.5} />}
-        </span>
-        <span className="tag-pill min-w-0 truncate px-2 py-0.5" style={{ "--tag-color": tag.color } as CSSProperties} title={tag.name}>{tag.name}</span>
-      </button>
-    );
-  };
+  const tagSearch = useMemo(
+    () =>
+      scopedTagSearch(
+        tagRows,
+        tagRelations,
+        scopeIds,
+        tagQuery,
+        (name) => matchesNameQuery(name, tagQuery, pinyinReady),
+        searchGlobal,
+        true,
+      ),
+    [tagRows, tagRelations, scopeIds, tagQuery, pinyinReady, searchGlobal],
+  );
+  const visibleTagRows = tagSearch.rows;
+  const scopeLabel = useMemo(
+    () => scopeIds.map((id) => tagById.get(id)?.name).filter(Boolean).join("、"),
+    [scopeIds, tagById],
+  );
+  const selectedTags = useMemo(
+    () => selectedIds.map((id) => tagById.get(id)).filter((tag): tag is Tag => tag !== undefined),
+    [selectedIds, tagById],
+  );
+  const showTagFilter = tags.length > TAG_FILTER_THRESHOLD;
+  const disabled = saving || creating;
+
+  const virtualizer = useVirtualizer({
+    count: visibleTagRows.length,
+    getScrollElement: () => listScrollRef.current,
+    estimateSize: () => TAG_ROW_HEIGHT,
+    overscan: 10,
+  });
+  const virtualItems = visibleTagRows.length > VIRTUAL_TAG_THRESHOLD ? virtualizer.getVirtualItems() : [];
+  const useVirtual = visibleTagRows.length > VIRTUAL_TAG_THRESHOLD && virtualItems.length > 0;
 
   return createPortal(
     <div
@@ -184,18 +226,16 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
         aria-label="管理项目标签"
         onClick={(event) => event.stopPropagation()}
       >
-        <DialogHeader title={`${item.name}的标签`} onClose={handleClose} disabled={saving || creating} />
+        <DialogHeader title={`${item.name}的标签`} onClose={handleClose} disabled={disabled} />
 
         <div className="dialog-body">
         <section aria-label="已有标签">
-          {/* 过滤框模式同批量工具条 TagOwnershipMenu；不挂 autoFocus：会话内新建标签使数量
-              跨过阈值时输入框才挂载，自动聚焦会打断正在输入的新建流程 */}
           {showTagFilter && (
             <input
               type="search"
               aria-label={tagFilterPlaceholder}
               placeholder={tagFilterPlaceholder}
-              disabled={saving || creating}
+              disabled={disabled}
               value={tagFilter}
               onChange={(event) => { setTagFilter(event.target.value); tagFilterIme.onChange(event.target.value); }}
               onCompositionStart={tagFilterIme.onCompositionStart}
@@ -221,7 +261,7 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
             <div className="mb-4 flex max-h-24 flex-wrap gap-1.5 overflow-y-auto" aria-label="已选标签">
               {selectedTags.map((tag) => (
                 <button key={tag.id} type="button" className="tag-pill gap-1.5 px-2 py-1 text-[length:calc(12px*var(--ui-font-scale,1))]" style={{ "--tag-color": tag.color } as CSSProperties}
-                  disabled={saving || creating} onClick={() => toggleTag(tag.id)} aria-label={`移除已选标签「${tag.name}」`}>
+                  disabled={disabled} onClick={() => toggleTag(tag.id)} aria-label={`移除已选标签「${tag.name}」`}>
                   {tag.name}<X size={12} aria-hidden="true" />
                 </button>
               ))}
@@ -233,8 +273,40 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
           ) : visibleTagRows.length === 0 ? (
             <p className="py-6 text-center text-sm text-[var(--text-muted)]">无匹配标签</p>
           ) : (
-            <div className="max-h-64 space-y-0.5 overflow-y-auto pr-1" role="group" aria-label="按层级排列的标签">
-              {visibleTagRows.map(renderTagButton)}
+            <div ref={listScrollRef} className="max-h-64 space-y-0.5 overflow-y-auto pr-1" role="group" aria-label="按层级排列的标签">
+              {useVirtual ? (
+                <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
+                  {virtualItems.map((vRow) => {
+                    const row: TagTreeRow<Tag> = visibleTagRows[vRow.index];
+                    return (
+                      <div
+                        key={row.tag.id}
+                        className="absolute inset-x-0 top-0"
+                        style={{ height: TAG_ROW_HEIGHT, transform: `translateY(${vRow.start}px)` }}
+                      >
+                        <TagOptionRow
+                          tag={row.tag}
+                          depth={row.depth}
+                          selected={selectedIdSet.has(row.tag.id)}
+                          disabled={disabled}
+                          onToggle={toggleTag}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                visibleTagRows.map((row) => (
+                  <TagOptionRow
+                    key={row.tag.id}
+                    tag={row.tag}
+                    depth={row.depth}
+                    selected={selectedIdSet.has(row.tag.id)}
+                    disabled={disabled}
+                    onToggle={toggleTag}
+                  />
+                ))
+              )}
             </div>
           )}
         </section>
@@ -245,7 +317,7 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
             <input
               type="text"
               aria-label="新标签名称"
-              disabled={saving || creating}
+              disabled={disabled}
               value={newTagName}
               onChange={(event) => setNewTagName(event.target.value)}
               onKeyDown={(event) => {
@@ -261,7 +333,7 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
             <button
               type="button"
               onClick={() => void handleAddNewTag()}
-              disabled={!newTagName.trim() || saving || creating}
+              disabled={!newTagName.trim() || disabled}
               className="action-button action-button-primary disabled:opacity-60"
             >
               {creating ? "创建中…" : "创建"}
@@ -271,13 +343,13 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
         </div>
 
         <div className="dialog-footer justify-end">
-          <button type="button" disabled={saving || creating} onClick={handleClose} className="action-button">
+          <button type="button" disabled={disabled} onClick={handleClose} className="action-button">
             取消
           </button>
           <button
             type="button"
             onClick={() => void handleSave()}
-            disabled={saving || creating}
+            disabled={disabled}
             className="action-button action-button-primary disabled:opacity-40"
           >
             {saving ? "保存中…" : "保存"}

@@ -21,20 +21,54 @@ export type HierarchyDropResult = { ok: true; change: TagParentChange } | { ok: 
 /** tagId 的全部后代（不含自身） */
 export function descendantIds(tagId: number, relations: readonly TagRelation[]): Set<number> {
   const children = new Map<number, number[]>();
-  for (const rel of relations) {
+  for (let i = 0; i < relations.length; i++) {
+    const rel = relations[i];
     const list = children.get(rel.parentId);
     if (list) list.push(rel.childId);
     else children.set(rel.parentId, [rel.childId]);
   }
   const out = new Set<number>();
   const stack = [...(children.get(tagId) ?? [])];
-  while (stack.length) {
+  while (stack.length > 0) {
     const id = stack.pop()!;
     if (out.has(id)) continue;
     out.add(id);
-    stack.push(...(children.get(id) ?? []));
+    const kids = children.get(id);
+    if (kids) {
+      for (let i = 0; i < kids.length; i++) stack.push(kids[i]);
+    }
   }
   return out;
+}
+
+/**
+ * 预编译一次后代集合与直接父集合，供拖拽期间 60/120fps 的 pointermove 帧以 O(1) 判定落点合法性。
+ */
+export function createHierarchyDropResolver(
+  tagId: number,
+  sourceParentId: number | null,
+  relations: readonly TagRelation[],
+): (target: HierarchyDropTarget) => HierarchyDropResult {
+  const descendants = descendantIds(tagId, relations);
+  const directParents = new Set<number>();
+  for (let i = 0; i < relations.length; i++) {
+    const rel = relations[i];
+    if (rel.childId === tagId) directParents.add(rel.parentId);
+  }
+
+  return (target: HierarchyDropTarget): HierarchyDropResult => {
+    if (target.kind === "root") {
+      if (sourceParentId === null) return { ok: false, reason: "已在顶层" };
+      return { ok: true, change: { childId: tagId, fromParentId: sourceParentId, toParentId: null } };
+    }
+    const parentId = target.parentId;
+    if (parentId === tagId) return { ok: false, reason: "不能拖到自身" };
+    if (descendants.has(parentId)) return { ok: false, reason: "目标是它的下级标签，会形成循环" };
+    const alreadyChild = directParents.has(parentId);
+    const move = target.move && sourceParentId !== null && sourceParentId !== parentId;
+    if (alreadyChild && !move) return { ok: false, reason: "已是它的下级标签" };
+    return { ok: true, change: { childId: tagId, fromParentId: move ? sourceParentId : null, toParentId: parentId } };
+  };
 }
 
 export function resolveHierarchyDrop(
@@ -47,13 +81,8 @@ export function resolveHierarchyDrop(
     if (sourceParentId === null) return { ok: false, reason: "已在顶层" };
     return { ok: true, change: { childId: tagId, fromParentId: sourceParentId, toParentId: null } };
   }
-  const parentId = target.parentId;
-  if (parentId === tagId) return { ok: false, reason: "不能拖到自身" };
-  if (descendantIds(tagId, relations).has(parentId)) return { ok: false, reason: "目标是它的下级标签，会形成循环" };
-  const alreadyChild = relations.some((rel) => rel.parentId === parentId && rel.childId === tagId);
-  const move = target.move && sourceParentId !== null && sourceParentId !== parentId;
-  if (alreadyChild && !move) return { ok: false, reason: "已是它的下级标签" };
-  return { ok: true, change: { childId: tagId, fromParentId: move ? sourceParentId : null, toParentId: parentId } };
+  if (target.parentId === tagId) return { ok: false, reason: "不能拖到自身" };
+  return createHierarchyDropResolver(tagId, sourceParentId, relations)(target);
 }
 
 /** 成功后的提示文案 */

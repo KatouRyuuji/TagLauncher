@@ -6,7 +6,7 @@
 // Enter 进入文件夹或打开文件，Backspace / Alt+← 返回上一级。
 // ============================================================================
 
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ChevronRight, File, FileSpreadsheet, FileText, Folder, Plus, Presentation } from "lucide-react";
 import * as db from "../../lib/db";
@@ -22,10 +22,11 @@ const MAX_ENTRIES = 5000;
 /** Office 三件套按扩展名着色（蓝=文档 / 绿=表格 / 橙=演示，全走语义 token），其余文件保持中性灰 */
 function entryIcon(entry: db.ObjectDirectoryEntry): { Icon: typeof File; className: string } {
   if (entry.is_dir) return { Icon: Folder, className: "shrink-0 text-[var(--color-warning-ink)]" };
-  const ext = entry.name.split(".").pop()?.toLowerCase() ?? "";
-  if (["doc", "docx"].includes(ext)) return { Icon: FileText, className: "shrink-0 text-[var(--color-info-ink)]" };
-  if (["xls", "xlsx", "csv"].includes(ext)) return { Icon: FileSpreadsheet, className: "shrink-0 text-[var(--color-success-ink)]" };
-  if (["ppt", "pptx"].includes(ext)) return { Icon: Presentation, className: "shrink-0 text-[var(--color-warning-ink)]" };
+  const dot = entry.name.lastIndexOf(".");
+  const ext = dot >= 0 ? entry.name.slice(dot + 1).toLowerCase() : "";
+  if (ext === "doc" || ext === "docx") return { Icon: FileText, className: "shrink-0 text-[var(--color-info-ink)]" };
+  if (ext === "xls" || ext === "xlsx" || ext === "csv") return { Icon: FileSpreadsheet, className: "shrink-0 text-[var(--color-success-ink)]" };
+  if (ext === "ppt" || ext === "pptx") return { Icon: Presentation, className: "shrink-0 text-[var(--color-warning-ink)]" };
   return { Icon: File, className: "shrink-0 text-[var(--text-faint)]" };
 }
 
@@ -51,6 +52,72 @@ function openFile(path: string) {
 function openInExplorer(path: string) {
   void db.openInExplorer(path).catch((error) => showToast(`打开失败：${errorText(error)}`, "error"));
 }
+
+interface FolderEntryRowProps {
+  entry: db.ObjectDirectoryEntry;
+  index: number;
+  start: number;
+  active: boolean;
+  onRowClick: (index: number, entry: db.ObjectDirectoryEntry) => void;
+  onAddItems?: (paths: string[]) => Promise<void>;
+}
+
+const FolderEntryRow = memo(function FolderEntryRow({
+  entry,
+  index,
+  start,
+  active,
+  onRowClick,
+  onAddItems,
+}: FolderEntryRowProps) {
+  const { Icon, className } = entryIcon(entry);
+  return (
+    <li
+      data-active={active ? "" : undefined}
+      className={`group absolute inset-x-0 top-0 flex items-center gap-2 px-4 ${entry.is_dir ? "cursor-pointer" : ""} ${active ? "bg-[var(--bg-hover)]" : ""}`}
+      style={{ height: ROW_HEIGHT, transform: `translateY(${start}px)` }}
+      onClick={() => onRowClick(index, entry)}
+    >
+      <Icon aria-hidden="true" size={15} strokeWidth={1.8} className={className} />
+      <span className="min-w-0 flex-1 truncate text-sm text-[var(--text-secondary)]">{entry.name}</span>
+      <div
+        className={`flex shrink-0 items-center gap-1 group-hover:opacity-100 group-focus-within:opacity-100 ${active ? "opacity-100" : "opacity-0"}`}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <button
+          type="button"
+          className="action-button h-7 min-h-7 shrink-0 px-2 text-[length:calc(12px*var(--ui-font-scale,1))]"
+          onClick={() => (entry.is_dir ? openInExplorer(entry.path) : openFile(entry.path))}
+        >
+          打开
+        </button>
+        {!entry.is_dir && (
+          <button
+            type="button"
+            className="action-button h-7 min-h-7 shrink-0 px-2 text-[length:calc(12px*var(--ui-font-scale,1))]"
+            onClick={() => openInExplorer(entry.path)}
+          >
+            打开所在文件夹
+          </button>
+        )}
+        {onAddItems && (
+          <button
+            type="button"
+            className="action-button h-7 min-h-7 shrink-0 px-2 text-[length:calc(12px*var(--ui-font-scale,1))]"
+            onClick={() => {
+              void onAddItems([entry.path]).catch((error) => {
+                showToast(`加入库失败：${errorText(error)}`, "error");
+              });
+            }}
+          >
+            <Plus aria-hidden="true" size={13} strokeWidth={1.8} />
+            加入库
+          </button>
+        )}
+      </div>
+    </li>
+  );
+});
 
 export function FolderPreviewBody({
   item,
@@ -96,15 +163,29 @@ export function FolderPreviewBody({
     count: entries.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT,
-    getItemKey: (index) => entries[index]?.path ?? index,
     overscan: 8,
   });
 
-  const crumbs = breadcrumbs(item.path, item.name, browsePath);
+  const crumbs = useMemo(
+    () => breadcrumbs(item.path, item.name, browsePath),
+    [item.path, item.name, browsePath],
+  );
 
-  const enter = (path: string) => {
+  const enter = useCallback((path: string) => {
     setBrowsePath(path);
-    scrollRef.current?.focus();
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, []);
+
+  const handleRowClick = useCallback((index: number, entry: db.ObjectDirectoryEntry) => {
+    setActiveIndex(index);
+    if (entry.is_dir) enter(entry.path);
+  }, [enter]);
+
+  const moveTo = (index: number) => {
+    if (entries.length === 0) return;
+    const clamped = Math.max(0, Math.min(entries.length - 1, index));
+    setActiveIndex(clamped);
+    virtualizer.scrollToIndex(clamped, { align: "auto" });
   };
 
   const activate = (entry: db.ObjectDirectoryEntry) => {
@@ -112,15 +193,7 @@ export function FolderPreviewBody({
     else openFile(entry.path);
   };
 
-  const moveTo = (index: number) => {
-    if (entries.length === 0) return;
-    const next = Math.max(0, Math.min(entries.length - 1, index));
-    setActiveIndex(next);
-    virtualizer.scrollToIndex(next);
-  };
-
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    // 焦点在行内按钮上时 Enter/空格交给按钮本身
     if (event.target !== event.currentTarget && (event.key === "Enter" || event.key === " ")) return;
     if (event.key === "Backspace" || (event.altKey && event.key === "ArrowLeft")) {
       event.preventDefault();
@@ -192,57 +265,16 @@ export function FolderPreviewBody({
           <ul className="relative" style={{ height: virtualizer.getTotalSize() }}>
             {virtualizer.getVirtualItems().map((row) => {
               const entry = entries[row.index];
-              const { Icon, className } = entryIcon(entry);
-              const active = row.index === activeIndex;
               return (
-                <li
+                <FolderEntryRow
                   key={row.key}
-                  data-active={active ? "" : undefined}
-                  className={`group absolute inset-x-0 top-0 flex items-center gap-2 px-4 ${entry.is_dir ? "cursor-pointer" : ""} ${active ? "bg-[var(--bg-hover)]" : ""}`}
-                  style={{ height: ROW_HEIGHT, transform: `translateY(${row.start}px)` }}
-                  onClick={() => {
-                    setActiveIndex(row.index);
-                    if (entry.is_dir) enter(entry.path);
-                  }}
-                >
-                  <Icon aria-hidden="true" size={15} strokeWidth={1.8} className={className} />
-                  <span className="min-w-0 flex-1 truncate text-sm text-[var(--text-secondary)]">{entry.name}</span>
-                  <div
-                    className={`flex shrink-0 items-center gap-1 group-hover:opacity-100 group-focus-within:opacity-100 ${active ? "opacity-100" : "opacity-0"}`}
-                    onClick={(event) => event.stopPropagation()}
-                  >
-                    <button
-                      type="button"
-                      className="action-button h-7 min-h-7 shrink-0 px-2 text-[length:calc(12px*var(--ui-font-scale,1))]"
-                      onClick={() => (entry.is_dir ? openInExplorer(entry.path) : openFile(entry.path))}
-                    >
-                      打开
-                    </button>
-                    {!entry.is_dir && (
-                      <button
-                        type="button"
-                        className="action-button h-7 min-h-7 shrink-0 px-2 text-[length:calc(12px*var(--ui-font-scale,1))]"
-                        onClick={() => openInExplorer(entry.path)}
-                      >
-                        打开所在文件夹
-                      </button>
-                    )}
-                    {onAddItems && (
-                      <button
-                        type="button"
-                        className="action-button h-7 min-h-7 shrink-0 px-2 text-[length:calc(12px*var(--ui-font-scale,1))]"
-                        onClick={() => {
-                          void onAddItems([entry.path]).catch((error) => {
-                            showToast(`加入库失败：${errorText(error)}`, "error");
-                          });
-                        }}
-                      >
-                        <Plus aria-hidden="true" size={13} strokeWidth={1.8} />
-                        加入库
-                      </button>
-                    )}
-                  </div>
-                </li>
+                  entry={entry}
+                  index={row.index}
+                  start={row.start}
+                  active={row.index === activeIndex}
+                  onRowClick={handleRowClick}
+                  onAddItems={onAddItems}
+                />
               );
             })}
           </ul>

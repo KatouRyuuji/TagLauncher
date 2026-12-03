@@ -21,9 +21,11 @@ function parentOf(cabinet: Cabinet, ids: Set<number>): number | null {
 }
 
 function childrenMap(cabinets: Cabinet[]): Map<number | null, Cabinet[]> {
-  const ids = new Set(cabinets.map((c) => c.id));
+  const ids = new Set<number>();
+  for (let i = 0; i < cabinets.length; i++) ids.add(cabinets[i].id);
   const map = new Map<number | null, Cabinet[]>();
-  for (const cabinet of cabinets) {
+  for (let i = 0; i < cabinets.length; i++) {
+    const cabinet = cabinets[i];
     const key = parentOf(cabinet, ids);
     const list = map.get(key);
     if (list) list.push(cabinet);
@@ -72,21 +74,56 @@ export function hasChildCabinets(cabinets: Cabinet[], id: number): boolean {
   return cabinets.some((c) => c.parent_id === id && c.id !== id);
 }
 
+type PathCabinet = { id: number; name: string; parent_id?: number | null };
+
+// WeakMap 按数组引用缓存单趟 O(C) 预构建的标签映射，让循环调用 cabinetPathLabel(cabinets, id) 降至 O(1)
+const pathLabelCache = new WeakMap<ReadonlyArray<PathCabinet>, Map<number, string>>();
+
+/** 批量预计算全部文件柜的「父 / 子」路径名（O(C)）。 */
+export function buildCabinetPathLabels(cabinets: ReadonlyArray<PathCabinet>): Map<number, string> {
+  const cached = pathLabelCache.get(cabinets);
+  if (cached) return cached;
+
+  const byId = new Map<number, PathCabinet>();
+  for (let i = 0; i < cabinets.length; i++) {
+    const c = cabinets[i];
+    byId.set(c.id, c);
+  }
+
+  const out = new Map<number, string>();
+  const visiting = new Set<number>();
+
+  const compute = (id: number): string => {
+    const hit = out.get(id);
+    if (hit !== undefined) return hit;
+    const node = byId.get(id);
+    if (!node) return "";
+    if (visiting.has(id)) return node.name;
+    visiting.add(id);
+    const pid = node.parent_id ?? null;
+    let label = node.name;
+    if (pid !== null && pid !== id && byId.has(pid) && !visiting.has(pid)) {
+      const parentLabel = compute(pid);
+      if (parentLabel) label = `${parentLabel} / ${node.name}`;
+    }
+    visiting.delete(id);
+    out.set(id, label);
+    return label;
+  };
+
+  for (let i = 0; i < cabinets.length; i++) {
+    compute(cabinets[i].id);
+  }
+  pathLabelCache.set(cabinets, out);
+  return out;
+}
+
 /** 「父 / 子」形式的路径名，用于下拉框与收纳选项。 */
 export function cabinetPathLabel(
-  cabinets: ReadonlyArray<{ id: number; name: string; parent_id?: number | null }>,
+  cabinets: ReadonlyArray<PathCabinet>,
   id: number,
 ): string {
-  const byId = new Map(cabinets.map((c) => [c.id, c]));
-  const names: string[] = [];
-  const seen = new Set<number>();
-  let current = byId.get(id);
-  while (current && !seen.has(current.id)) {
-    seen.add(current.id);
-    names.unshift(current.name);
-    current = current.parent_id != null ? byId.get(current.parent_id) : undefined;
-  }
-  return names.join(" / ");
+  return buildCabinetPathLabels(cabinets).get(id) ?? "";
 }
 
 /** `id` 可选的父柜：排除自身、自己的子孙（防环）与关联文件夹柜（只能是叶子）。 */

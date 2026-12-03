@@ -7,7 +7,7 @@
 //       Alt+Enter 在主窗定位 · Ctrl+T 打标签 · Esc 先清空再收起。
 // ============================================================================
 
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import * as db from "../lib/db";
@@ -15,7 +15,7 @@ import { latestOnly, SKIPPED } from "../lib/latestOnly";
 import { announceWindowWrite, onAnyDataChanged } from "../lib/dataSync";
 import { formatPathCopy } from "../lib/itemQuery";
 import { itemDisplayName } from "../lib/itemDisplay";
-import { getTypeLabel } from "../lib/itemUtils";
+import { getTypeLabel, truncatePathMiddle } from "../lib/itemUtils";
 import { loadWorkspacePrefs, PREFS_KEY, type SearchMode } from "../stores/appStore";
 import { applyThemeSnapshot, parseThemeSnapshot, THEME_SNAPSHOT_KEY } from "../lib/themeSnapshot";
 import type { ItemWithTags, Tag } from "../types";
@@ -26,7 +26,6 @@ import { QuickCollect } from "./QuickCollect";
 import { ItemTypeIcon, ItemVisualIcon } from "../components/ItemVisualIcon";
 import type { PinViewState } from "../lib/desktopShortcut";
 import { PinView } from "./PinView";
-import { truncatePathMiddle } from "../lib/itemUtils";
 
 export const QUICK_SHOWN_EVENT = "quick-shown";
 /** 只给前 N 条取缩略图/程序图标（§3.3 数据投影），其余行只画类型图标，不发 IPC */
@@ -55,7 +54,6 @@ function useThemeFollower() {
         void db.setGlassDark(dark).catch(() => {});
         return;
       }
-      // 主窗还没写过快照（极少见：首启即被右键菜单拉起）：套默认主题令牌，不让样式落到浏览器默认色
       void import("../themes/tokens").then(({ DEFAULT_THEME_VARIABLES }) => {
         if (localStorage.getItem(THEME_SNAPSHOT_KEY)) return;
         const vars = Object.fromEntries(Object.entries(DEFAULT_THEME_VARIABLES).map(([k, v]) => [`--${k}`, v]));
@@ -84,9 +82,6 @@ interface TagPickerState {
 /** 收纳会话：窗口刚创建时可能错过事件，挂载时先拉一次；之后按 quick-collect 事件更新 */
 function useCollectSession(): [CollectSession | null, (id: number) => void, boolean] {
   const [session, setSession] = useState<CollectSession | null>(null);
-  // 首次 collectSession 返回前不要发出搜索：19bc707 把搜索提前到 useLayoutEffect（绘制前）后，
-  // 会在收纳窗首帧（此时 session 仍是 null、仍挂着 QuickSearch）抢先发 quick_search，与收纳页渲染 / 导入完成竞态，
-  // 表现为 collect-result 已写入但 Playwright 看不见（E47CAF0 用 useEffect 时收纳全绿，19bc707 起回归）。
   const [ready, setReady] = useState(false);
   useEffect(() => {
     let disposed = false;
@@ -111,14 +106,9 @@ function useCollectSession(): [CollectSession | null, (id: number) => void, bool
       stop?.();
     };
   }, []);
-  // 只清掉已结束的那个会话：collect_finish 有剩余路径时会先推来新会话，不能被随后的关闭覆盖
   return [session, useCallback((id: number) => setSession((s) => (s && s.id === id ? null : s)), []), ready];
 }
 
-/**
- * 拖入快速窗即收纳（搜索态开始新会话，收纳态并入当前会话）。只听 webview 级原生拖放事件：
- * 快速窗只有一个 webview，窗口级事件是同一份。返回拖动中的项数（null = 没有拖动）与收纳失败信息。
- */
 function useQuickDrop(): { dragging: number | null; dropError: string | null } {
   const [dragging, setDragging] = useState<number | null>(null);
   const [dropError, setDropError] = useState<string | null>(null);
@@ -154,15 +144,12 @@ function useQuickDrop(): { dragging: number | null; dropError: string | null } {
   return { dragging, dropError };
 }
 
-/** 后端 pin-surface 事件：quick 窗口当前是搜索表面还是钉住视图表面 */
 export const PIN_SURFACE_EVENT = "pin-surface";
 
-/** 切换表面：同步写 html[data-surface]（CSS 据此显示 / 隐藏两套界面，不卸载组件，切回搜索可立即聚焦） */
 export function setSurface(surface: "search" | "pin"): void {
   document.documentElement.dataset.surface = surface;
 }
 
-/** 钉住视图状态：先订完 pin-surface 再拉 pinState，避免创建窗口时错过事件；用世代号丢弃过期快照，避免陈旧 fetch 覆盖后来的事件。 */
 function usePinView(): PinViewState | null {
   const [view, setView] = useState<PinViewState | null>(null);
   useEffect(() => {
@@ -191,7 +178,6 @@ function usePinView(): PinViewState | null {
         }).catch(() => {});
       })
       .catch(() => {
-        // 订阅读取失败时仍拉当前状态，避免表面停在未初始化
         if (disposed) return;
         const fetchSeq = seq;
         void db.pinState().then((v) => {
@@ -207,14 +193,11 @@ function usePinView(): PinViewState | null {
   return view;
 }
 
-
 const HighlightName = memo(function HighlightName({ text, query }: { text: string; query: string }) {
   const q = query.trim();
   if (!q) return <>{text}</>;
   const j = text.toLowerCase().indexOf(q.toLowerCase());
   if (j < 0) return <>{text}</>;
-  // 只标每行首次出现：短前缀（「s」「v」）在英文名里会命中很多次，50 行拆出大量 <mark>
-  // 会计入「输入到出结果」绘制（377def8 正式/debug 5k p95 仍 33.6 / 33.9）。首次高亮足够辨认。
   return (
     <>
       {j > 0 ? text.slice(0, j) : null}
@@ -224,7 +207,6 @@ const HighlightName = memo(function HighlightName({ text, query }: { text: strin
   );
 });
 
-/** 单行结果：按对象引用与高亮词 memo。高亮用已提交结果的查询词，输入尚未出结果时不重算。 */
 const QuickResultRow = memo(function QuickResultRow({
   item,
   highlightQuery,
@@ -284,8 +266,6 @@ export function QuickApp() {
   const [collect, closeCollect, collectReady] = useCollectSession();
   const { dragging, dropError } = useQuickDrop();
   const pin = usePinView();
-  // 搜索预热（空查询 → 后端建索引 + 渲染结果行）推迟到搜索表面第一次出现：
-  // 只开钉住视图时不为用不到的搜索常驻内存。一旦用过搜索就保持预热。
   const [searchArmed, setSearchArmed] = useState(false);
   useEffect(() => {
     if (pin && pin.surface === "search") setSearchArmed(true);
@@ -305,11 +285,9 @@ export function QuickApp() {
 
 function QuickCollectShell({ session, onClose }: { session: CollectSession; onClose: (id: number) => void }) {
   useThemeFollower();
-  // 同一会话的更新（新路径并入）沿用组件状态；换会话时重建
   return <QuickCollect key={session.id} session={session} onClose={() => onClose(session.id)} />;
 }
 
-/** 剪贴板里有文件（或存在的路径）时提示收纳：唤出时读一次，收纳后清掉提示 */
 function useClipboardCandidates(): [string[], () => void] {
   const [paths, setPaths] = useState<string[]>([]);
   const refresh = useCallback(() => {
@@ -349,8 +327,6 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
     rustAssembleMs?: number;
     invokeMs?: number;
   } | null>(null);
-  // 分帧绘制：首帧只画满可见区的类型图标行（不发缩略图 IPC、不建屏外行），
-  // 下一帧（产品自己的 RAF）再补其余行和缩略图。
   const [iconsReady, setIconsReady] = useState(false);
   const [rowsReady, setRowsReady] = useState(false);
   const [query, setQuery] = useState("");
@@ -359,13 +335,10 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
   const [picker, setPicker] = useState<TagPickerState | null>(null);
   const pendingQueryStart = useRef<{ q: string; start: number } | null>(null);
   const searchSeq = useRef(0);
-  // 同一时刻只一个搜索在途，打字期间只保留最后一个词（后端索引锁串行，避免慢机排队）
   const [runQuickSearch] = useState(() => latestOnly((args: Parameters<typeof db.quickSearch>[0]) => db.quickSearch(args)));
-  // 数据版本：任何来源的写入（主窗、tl CLI、本窗口）都重查当前词，隐藏期间也做，唤出时即是最新
   const [dataTick, setDataTick] = useState(0);
   useEffect(() => onAnyDataChanged(() => setDataTick((t) => t + 1)), []);
 
-  // 主窗改了搜索范围 / 隐藏丢失对象的偏好
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (e.key === PREFS_KEY) setPrefs(readPrefs());
@@ -374,11 +347,8 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
     return () => window.removeEventListener("storage", onStorage);
   }, []);
 
-  // 唤出事件也会武装（事件可能先于 pin-surface 到达）
   const [shown, setShown] = useState(false);
   const armed = armedByApp || shown;
-  // 在绘制前发出搜索（useLayoutEffect），避免等 useEffect 到绘制后再发 IPC 多等一帧，
-  // 把「输入到出结果」从 31–35ms 压回 30ms 预算内。调用本身是异步的，不阻塞绘制。
   useLayoutEffect(() => {
     if (!armed || !collectReady) return;
     const seq = ++searchSeq.current;
@@ -398,19 +368,17 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
         });
         setIconsReady(false);
         setRowsReady(false);
-        // 「加载」= 空查询结果就绪（含后端首次建索引），E2E 据此等待预热完成
         if (!query.trim()) recordQuickLoad(r.indexed, performance.now() - started);
       })
       .catch((e: unknown) => {
         if (seq === searchSeq.current) setStatus({ text: `搜索失败：${errorText(e)}`, tone: "error" });
       });
-  }, [armed, collectReady, query, prefs.searchMode, prefs.hideMissing, dataTick]);
-  // 新词的结果到达前沿用上一次结果，避免列表闪空
+  }, [armed, collectReady, query, prefs.searchMode, prefs.hideMissing, dataTick, runQuickSearch]);
+
   const results = res?.items ?? [];
   const painted = rowsReady ? results : results.slice(0, FIRST_FRAME_ROWS);
   const current = results[Math.min(selected, results.length - 1)] ?? null;
 
-  // 「输入到出结果」：输入事件时刻 → 结果提交后的下一帧。
   useLayoutEffect(() => {
     const pending = pendingQueryStart.current;
     if (!pending || !res || pending.q !== res.query) return;
@@ -425,7 +393,7 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
       }),
     );
   }, [res]);
-  // 产品自己的分帧：首帧画满可见区，下一帧再补屏外行和缩略图。
+
   useLayoutEffect(() => {
     if (!res) return;
     const id = requestAnimationFrame(() => {
@@ -435,12 +403,10 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
     return () => cancelAnimationFrame(id);
   }, [res]);
 
-  // 唤出：聚焦并全选上次的输入（直接打字即替换）；选项「保留上次输入」关闭时清空
   useEffect(() => {
     let disposed = false;
     let stop: (() => void) | undefined;
     void listen<{ t0Ms?: number; keepInput?: boolean }>(QUICK_SHOWN_EVENT, (event) => {
-      // 唤出快速搜索：先切到搜索表面（钉住视图共用本窗口），否则输入框在 display:none 里聚焦不了
       setSurface("search");
       setShown(true);
       setPicker(null);
@@ -499,6 +465,10 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
     } catch (e) {
       setStatus({ text: `${label}失败：${errorText(e)}`, tone: "error" });
     }
+  }, []);
+
+  const onHoverIndex = useCallback((idx: number) => {
+    setSelected((prev) => (prev === idx ? prev : idx));
   }, []);
 
   const onLaunchItem = useCallback((item: ItemWithTags) => {
@@ -579,7 +549,24 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
     }
   };
 
-  const choices = picker ? filterTagChoices(picker.tags, picker.filter, picker.activeIds) : [];
+  const choices = useMemo(
+    () => (picker ? filterTagChoices(picker.tags, picker.filter, picker.activeIds) : []),
+    [picker],
+  );
+
+  const togglePickerTag = useCallback((tag: Tag, nextIndex?: number) => {
+    if (!picker) return;
+    const target = { tags: picker.tags.filter((t) => picker.activeIds.has(t.id)) };
+    const nextIds = toggledTagIds(target, tag.id);
+    const itemId = picker.item.id;
+    void run("打标签", async () => {
+      await db.setItemTags(itemId, nextIds);
+      announceWindowWrite({ source: "quick", itemIds: [itemId], tagsChanged: false });
+      const added = nextIds.includes(tag.id);
+      setPicker((p) => (p ? { ...p, index: nextIndex ?? p.index, activeIds: new Set(nextIds) } : p));
+      setStatus({ text: `${added ? "已添加" : "已移除"}标签「${tag.name}」`, tone: "info" });
+    });
+  }, [picker, run]);
 
   const onTagKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     if (!picker) return;
@@ -597,15 +584,7 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
     event.preventDefault();
     const tag = choices[Math.min(picker.index, choices.length - 1)];
     if (!tag) return;
-    const target = { tags: picker.tags.filter((t) => picker.activeIds.has(t.id)) };
-    const nextIds = toggledTagIds(target, tag.id);
-    void run("打标签", async () => {
-      await db.setItemTags(picker.item.id, nextIds);
-      announceWindowWrite({ source: "quick", itemIds: [picker.item.id], tagsChanged: false });
-      const added = nextIds.includes(tag.id);
-      setPicker((p) => (p ? { ...p, activeIds: new Set(nextIds) } : p));
-      setStatus({ text: `${added ? "已添加" : "已移除"}标签「${tag.name}」`, tone: "info" });
-    });
+    togglePickerTag(tag);
   };
 
   return (
@@ -640,7 +619,7 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
       )}
       {picker ? (
         <div className="quick-picker" data-testid="quick-tag-picker">
-          <div className="quick-picker-title">给「{itemDisplayName(picker.item)}」打标签（Enter 切换，Esc 返回）</div>
+          <div className="quick-picker-title">给「{itemDisplayName(picker.item)}」打标签（Enter 或点击切换，Esc 返回）</div>
           <input
             ref={tagInputRef}
             data-testid="quick-tag-input"
@@ -661,6 +640,8 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
                 aria-checked={picker.activeIds.has(tag.id)}
                 data-testid="quick-tag-option"
                 className="quick-row"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => togglePickerTag(tag, i)}
               >
                 <span className="quick-check">{picker.activeIds.has(tag.id) ? "✓" : ""}</span>
                 <span className="quick-tag-dot" style={{ background: tag.color }} />
@@ -686,7 +667,7 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
                 hoverIndex={i}
                 visual={i < QUICK_ICON_LIMIT}
                 iconsReady={iconsReady}
-                onHoverIndex={setSelected}
+                onHoverIndex={onHoverIndex}
                 onLaunch={onLaunchItem}
               />
             );

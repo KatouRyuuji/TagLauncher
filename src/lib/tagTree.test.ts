@@ -115,4 +115,17 @@ test("filterCollapsedTagRows：折叠 A 不影响 B 路径上的 C", () => {
   );
 });
 
+test("filterCollapsedTagRows：折叠压在 depth 2 的深层父节点仍能正确隐藏第 4 层及以上后代", () => {
+  const rows = flattenTagTree(
+    [tag(1), tag(2), tag(3), tag(4), tag(5), tag(6)],
+    [rel(1, 2), rel(2, 3), rel(3, 4), rel(4, 5), rel(2, 6)],
+    byId,
+  );
+  const collapsed = filterCollapsedTagRows(rows, new Set(["1/2/3"]));
+  assert.deepEqual(
+    collapsed.map((row) => row.pathKey),
+    ["1", "1/2", "1/2/3", "1/2/6"],
+  );
+});
+
 await run("tagTree");

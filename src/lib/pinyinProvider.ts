@@ -12,6 +12,11 @@ type PinyinModule = typeof import("pinyin-pro");
 let cached: PinyinModule | null = null;
 let inflight: Promise<PinyinModule> | null = null;
 
+/** 同步检查 pinyin-pro 是否已完成加载，供组件在首屏预热后首帧即启用拼音匹配而不经历异步翻转 */
+export function getPinyinFn(): PinyinModule["pinyin"] | null {
+  return cached ? cached.pinyin : null;
+}
+
 /** 加载（或取已加载的）pinyin-pro；多次调用共享同一 Promise。失败不闩锁：重置 inflight，下次调用重试。 */
 export function ensurePinyin(): Promise<PinyinModule> {
   if (cached) return Promise.resolve(cached);

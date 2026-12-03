@@ -32,7 +32,7 @@ import { filterCommandsByQuery, isImeKeyboardEvent, SORT_OPTIONS, TYPE_FILTERS, 
 import { expandForTagFilter } from "../lib/tagFilter";
 import { requestEditItemTags } from "../lib/tagEditIntent";
 import { showToast } from "../lib/toast";
-import { ensurePinyin } from "../lib/pinyinProvider";
+import { ensurePinyin, getPinyinFn } from "../lib/pinyinProvider";
 import { buildDescendantsMap } from "../lib/tagGraph";
 import { getItemsByIds, viewQuery, type ViewQueryArgs } from "../lib/db";
 import { onCabinetItemsChanged } from "../lib/modApi";
@@ -57,6 +57,9 @@ const PALETTE_PRIMARY = new Set([
   "edit-tags",
 ]);
 
+/** 后端对象候选搜索防抖窗口（毫秒）：本地命令即时 0ms 响应，仅跨进程对象搜索做轻量合并 */
+const ITEM_SEARCH_DEBOUNCE_MS = 80;
+
 interface CommandDef {
   id: string;
   title: string;
@@ -77,7 +80,17 @@ interface CommandPaletteProps {
   onUndoBatchRename?: () => void;
 }
 
-export function CommandPalette({
+/**
+ * 外层门控：面板未打开时不挂载内部 15 个 store 订阅与 DAG 闭包计算，
+ * 避免工作台每次单选/框选改变 `selectedItemIds` 时空转重算全部命令数组。
+ */
+export function CommandPalette(props: CommandPaletteProps) {
+  const open = useAppStore((state) => state.commandPaletteOpen);
+  if (!open) return null;
+  return <CommandPaletteDialog {...props} />;
+}
+
+function CommandPaletteDialog({
   selectedItemIds,
   onLaunch,
   onAddItems,
@@ -86,7 +99,6 @@ export function CommandPalette({
   onOpenAbout,
   onUndoBatchRename,
 }: CommandPaletteProps) {
-  const open = useAppStore((state) => state.commandPaletteOpen);
   const setOpen = useAppStore((state) => state.setCommandPaletteOpen);
   const setViewMode = useAppStore((state) => state.setViewMode);
   const setShowFavorites = useAppStore((state) => state.setShowFavorites);
@@ -107,20 +119,36 @@ export function CommandPalette({
   const tagFilterMode = useAppStore((state) => state.tagFilterMode);
 
   const [query, setQuery] = useState("");
-  const [filterQuery, setFilterQuery] = useState("");
+  // 非 IME 组合态下的即时本地过滤词（0ms 延迟过滤内存命令）
+  const [commandQuery, setCommandQuery] = useState("");
+  // 防抖后的对象搜索词（仅对 ≥2 字符触发单趟 viewQuery IPC）
+  const [debouncedItemQuery, setDebouncedItemQuery] = useState("");
+  const [pinyinReady, setPinyinReady] = useState(() => getPinyinFn() !== null);
   const [active, setActive] = useState(0);
+
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const composingRef = useRef(false);
+  const activeSourceRef = useRef<"keyboard" | "mouse">("keyboard");
   const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
-  // 最近一次调度的词：挂在 pinyin 分片上的 .then 可能晚于 Esc 清空/面板重开到达，
-  // 写回前比对，防止旧词复活（与工作台搜索同一守卫）
   const lastScheduledRef = useRef("");
-  const trapRef = useFocusTrap<HTMLDivElement>({ active: open, autoFocus: false });
+  const trapRef = useFocusTrap<HTMLDivElement>({ active: true, autoFocus: false });
+
+  useEffect(() => {
+    if (pinyinReady) return;
+    let cancelled = false;
+    void ensurePinyin()
+      .then(() => {
+        if (!cancelled) setPinyinReady(true);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [pinyinReady]);
 
   // 对象候选收窄与工作台同一口径：收藏 > 最近使用 > 文件柜 > 全量，再按选中标签（含后代闭包）
   // 与类型筛选；不隐藏夹内对象、关联柜不按目录分层（面板查的是「范围内全部」）。
-  // 范围与搜索都在后端（view_query），前端只取前 8 条命中的对象。
   const descendantsMap = useMemo(() => buildDescendantsMap(tagRelations), [tagRelations]);
   const paletteArgs = useMemo((): Omit<ViewQueryArgs, "query"> => {
     const expand = expandForTagFilter(tagFilterMode !== "direct", descendantsMap);
@@ -143,6 +171,10 @@ export function CommandPalette({
       refreeze: false,
     };
   }, [showFavorites, showRecent, selectedCabinetId, selectedTagIds, excludedTagIds, descendantsMap, tagFilterMode, typeFilter]);
+
+  const multiSelected = selectedItemIds.length > 1;
+  const selectedIdsRef = useRef(selectedItemIds);
+  selectedIdsRef.current = selectedItemIds;
 
   const commands = useMemo<CommandDef[]>(() => [
     { id: "search", title: "聚焦搜索", hint: "/", keywords: "search 搜索 find", icon: Search, run: () => focusWorkspaceSearch() },
@@ -175,13 +207,14 @@ export function CommandPalette({
     { id: "refresh", title: "刷新", keywords: "refresh 刷新 reload", icon: RefreshCw, run: () => { void onRefresh(); } },
     { id: "settings", title: "打开设置", hint: "Ctrl+,", keywords: "settings 设置 偏好", icon: Settings2, run: onOpenSettings },
     { id: "graph", title: "打开标签图谱", keywords: "graph 图谱 关系", icon: Tags, run: () => setTagGraphOpen(true) },
-    { id: "edit-tags", title: selectedItemIds.length > 1 ? "为选中项加入标签" : "管理选中项标签", hint: "Ctrl+T", keywords: "tag 标签 打标 批量", icon: Tags, run: () => {
-      if (!requestEditItemTags(selectedItemIds)) showToast("先选中要打标的对象", "info");
+    { id: "edit-tags", title: multiSelected ? "为选中项加入标签" : "管理选中项标签", hint: "Ctrl+T", keywords: "tag 标签 打标 批量", icon: Tags, run: () => {
+      if (!requestEditItemTags(selectedIdsRef.current)) showToast("先选中要打标的对象", "info");
     } },
     { id: "shortcuts", title: "快捷键一览", hint: "?", keywords: "shortcut 快捷键 help", icon: Keyboard, run: () => setShortcutsHelpOpen(true) },
     { id: "about", title: "关于 TagLauncher", keywords: "about 关于 欢迎", icon: Info, run: onOpenAbout },
   ], [
     clearWorkspaceFilters,
+    multiSelected,
     onAddItems,
     onOpenAbout,
     onOpenSettings,
@@ -197,36 +230,43 @@ export function CommandPalette({
     typeFilter,
     setShortcutsHelpOpen,
     setViewMode,
-    selectedItemIds,
   ]);
 
   const matchedCommands = useMemo(() => {
-    const q = filterQuery.trim();
+    // 依赖 pinyinReady 确保首次分片就绪后自动重筛拼音词
+    void pinyinReady;
+    const q = commandQuery.trim();
     if (!q) return commands.filter((command) => PALETTE_PRIMARY.has(command.id));
     return filterCommandsByQuery(commands, q);
-  }, [commands, filterQuery]);
-  // 对象候选搜索固定用「全部」模式（名称+标签均可命中），不跟随工作台的「仅标签」类模式，
-  // 否则切到「仅标签」后在面板里输对象名命中不了对象。
-  // ≥2 字符才起搜：单字符（尤其单 CJK 字）扫全库既贵又不出有效候选。
-  // 搜索走后端内存索引（与主窗/快速窗同一实现），范围 = 上面收窄后的候选，取前 8 条。
-  const itemSearchQuery = filterQuery.trim().length >= 2 ? filterQuery.trim() : "";
+  }, [commands, commandQuery, pinyinReady]);
+
+  // 对象候选搜索固定用「全部」模式（名称+标签均可命中），≥2 字符才起搜。
+  // 直接复用后端 view_query 返回的首页 items（已填充缓存图标与 asset 范围），将两次串行 IPC 合并为单趟 IPC；
+  // 仅当测试桩省略 items 字段时回退 getItemsByIds。
+  const itemSearchQuery = debouncedItemQuery.trim().length >= 2 ? debouncedItemQuery.trim() : "";
   const [matchedItems, setMatchedItems] = useState<ItemWithTags[]>([]);
-  // 面板打开期间柜成员增删：重查一次（与工作台的柜成员同步同源）
   const [cabinetEpoch, setCabinetEpoch] = useState(0);
   useEffect(() => {
-    if (!open || selectedCabinetId === null) return;
+    if (selectedCabinetId === null) return;
     return onCabinetItemsChanged((cabinetId) => {
       if (cabinetId === selectedCabinetId) setCabinetEpoch((n) => n + 1);
     });
-  }, [open, selectedCabinetId]);
+  }, [selectedCabinetId]);
+
   useEffect(() => {
-    if (!open || !itemSearchQuery) {
+    if (!itemSearchQuery) {
       setMatchedItems([]);
       return;
     }
     let cancelled = false;
     void viewQuery({ ...paletteArgs, query: itemSearchQuery })
-      .then(({ ids }) => (cancelled ? [] : getItemsByIds(ids.slice(0, 8), false)))
+      .then(({ ids, items }) => {
+        if (cancelled) return [];
+        if (Array.isArray(items) && (items.length > 0 || ids.length === 0)) {
+          return items.slice(0, 8);
+        }
+        return getItemsByIds(ids.slice(0, 8), false);
+      })
       .then((items) => {
         if (!cancelled) setMatchedItems(items);
       })
@@ -236,7 +276,7 @@ export function CommandPalette({
     return () => {
       cancelled = true;
     };
-  }, [open, itemSearchQuery, paletteArgs, cabinetEpoch]);
+  }, [itemSearchQuery, paletteArgs, cabinetEpoch]);
 
   type Row = { kind: "command"; command: CommandDef } | { kind: "item"; item: ItemWithTags };
   const rows = useMemo<Row[]>(() => {
@@ -246,55 +286,36 @@ export function CommandPalette({
   }, [matchedCommands, matchedItems]);
 
   useEffect(() => {
-    if (!open) return;
-    composingRef.current = false;
-    setQuery("");
-    setFilterQuery("");
-    setActive(0);
-    lastScheduledRef.current = "";
-    if (debounceRef.current) {
-      clearTimeout(debounceRef.current);
-      debounceRef.current = undefined;
-    }
     const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
-    return () => window.cancelAnimationFrame(frame);
-  }, [open]);
-
-  useEffect(() => {
     return () => {
+      window.cancelAnimationFrame(frame);
       if (debounceRef.current) clearTimeout(debounceRef.current);
     };
   }, []);
 
-  const scheduleFilterQuery = (value: string) => {
+  const applyInputQuery = (value: string) => {
+    activeSourceRef.current = "keyboard";
+    setCommandQuery(value);
+    setActive(0);
     lastScheduledRef.current = value;
     if (debounceRef.current) clearTimeout(debounceRef.current);
-    if (value === "") {
-      setFilterQuery("");
+    if (value.trim().length < 2) {
+      setDebouncedItemQuery("");
       return;
     }
     debounceRef.current = setTimeout(() => {
-      // pinyin-pro 懒加载：与工作台搜索同一门控（防抖窗口覆盖分片拉取）
-      void ensurePinyin().then(() => {
-        if (lastScheduledRef.current !== value) return;
-        setFilterQuery(value);
-      }).catch(() => {
-        // 分片加载失败（pinyinProvider 已重置、下次输入重试）：本次过滤不生效
-      });
-    }, 150);
+      if (lastScheduledRef.current !== value) return;
+      setDebouncedItemQuery(value);
+    }, ITEM_SEARCH_DEBOUNCE_MS);
   };
 
   useEffect(() => {
-    setActive(0);
-  }, [filterQuery]);
-
-  useEffect(() => {
-    if (!open) return;
+    if (activeSourceRef.current === "mouse") return;
     const row = listRef.current?.querySelector("[data-active-row]");
     if (row instanceof HTMLElement) {
       row.scrollIntoView({ block: "nearest" });
     }
-  }, [open, active, rows]);
+  }, [active, rows]);
 
   // Esc 两级：有查询词先清空（再按才关面板），无词直接关
   useEscapeKey(() => {
@@ -302,13 +323,13 @@ export function CommandPalette({
       if (debounceRef.current) clearTimeout(debounceRef.current);
       lastScheduledRef.current = "";
       setQuery("");
-      setFilterQuery("");
+      setCommandQuery("");
+      setDebouncedItemQuery("");
+      setActive(0);
       return;
     }
     setOpen(false);
-  }, open);
-
-  if (!open) return null;
+  }, true);
 
   const safeActive = rows.length === 0 ? 0 : Math.min(active, rows.length - 1);
 
@@ -327,10 +348,12 @@ export function CommandPalette({
     if (event.key === "ArrowDown") {
       event.preventDefault();
       if (rows.length === 0) return;
+      activeSourceRef.current = "keyboard";
       setActive((current) => (Math.min(current, rows.length - 1) + 1) % rows.length);
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
       if (rows.length === 0) return;
+      activeSourceRef.current = "keyboard";
       setActive((current) => (Math.min(current, rows.length - 1) - 1 + rows.length) % rows.length);
     } else if (event.key === "Enter") {
       event.preventDefault();
@@ -365,7 +388,6 @@ export function CommandPalette({
       >
         <div className="flex items-center gap-3 border-b border-[var(--line-hairline)] px-4 py-3">
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-[var(--accent-primary-bg)] text-[var(--accent-primary)]">
-            {/* 闪电而非 ⌘：⌘ 是 macOS Command 键符号，Windows 原生工具里平台违和 */}
             <Zap aria-hidden="true" size={17} strokeWidth={1.8} />
           </div>
           <Search aria-hidden="true" size={17} strokeWidth={1.8} className="shrink-0 text-[var(--text-faint)]" />
@@ -379,13 +401,13 @@ export function CommandPalette({
               composingRef.current = false;
               const value = event.currentTarget.value;
               setQuery(value);
-              scheduleFilterQuery(value);
+              applyInputQuery(value);
             }}
             onChange={(event) => {
               const value = event.target.value;
               setQuery(value);
               if (composingRef.current) return;
-              scheduleFilterQuery(value);
+              applyInputQuery(value);
             }}
             onKeyDown={handleKeyDown}
             placeholder={
@@ -408,10 +430,8 @@ export function CommandPalette({
         </div>
         <div className="flex items-center justify-between gap-3 border-b border-[var(--line-hairline)] bg-[var(--surface-recessed)] px-4 py-2">
           <span className="instrument-label">命令 / 项目</span>
-          {/* 计数不补零：个位数补零会被读成两个数字的拼接 bug；footer 已有命令/项目分项计数 */}
           <span className="data-readout shrink-0 text-[length:calc(13px*var(--ui-font-scale,1))] text-[var(--text-faint)]">{rows.length}</span>
         </div>
-        {/* 高度随内容自适应：结果少时面板收矮，不为空结果留半屏死白（上限防撑出视口） */}
         <div ref={listRef} className="max-h-[min(56vh,460px)] overflow-y-auto p-2">
           {rows.length === 0 && (
             <p className="px-3 py-6 text-center text-sm text-[var(--text-muted)]">没有匹配的命令或项目</p>
@@ -425,7 +445,10 @@ export function CommandPalette({
                   key={row.command.id}
                   type="button"
                   data-active-row={selected ? "" : undefined}
-                  onMouseEnter={() => setActive(index)}
+                  onMouseEnter={() => {
+                    activeSourceRef.current = "mouse";
+                    setActive((prev) => (prev === index ? prev : index));
+                  }}
                   onClick={() => runRow(row)}
                   className={`flex min-h-10 w-full items-center gap-3 rounded-[var(--radius-sm)] border-l-2 px-3 py-2 text-left text-sm ${
                     selected ? "row-selected border-transparent" : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -442,7 +465,10 @@ export function CommandPalette({
                 key={`item-${row.item.id}`}
                 type="button"
                 data-active-row={selected ? "" : undefined}
-                onMouseEnter={() => setActive(index)}
+                onMouseEnter={() => {
+                  activeSourceRef.current = "mouse";
+                  setActive((prev) => (prev === index ? prev : index));
+                }}
                 onClick={() => runRow(row)}
                 className={`flex min-h-12 w-full items-center gap-3 rounded-[var(--radius-sm)] border-l-2 px-3 py-2 text-left text-sm ${
                   selected ? "row-selected border-transparent" : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -452,7 +478,6 @@ export function CommandPalette({
                 <PackageOpen aria-hidden="true" size={17} strokeWidth={1.8} className="row-sub shrink-0 text-[var(--text-faint)]" />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate">{itemDisplayName(row.item)}</span>
-                  {/* 第二行展示中段折叠的路径：同名对象靠位置区分（盘符 + 文件名信息量最高） */}
                   <span className="row-sub mt-0.5 block truncate text-[length:calc(13px*var(--ui-font-scale,1))] leading-4 text-[var(--text-faint)]">
                     {truncatePathMiddle(row.item.path)}
                   </span>

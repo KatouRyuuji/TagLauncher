@@ -8,7 +8,7 @@
 // 键位：T 打标签 · C 文件柜 · I 仅导入 · Esc 取消；标签列表 ↑↓ 选择、Enter 勾选、Ctrl+Enter 收纳。
 // ============================================================================
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FilePlus, FileText, Folder } from "lucide-react";
 import * as db from "../lib/db";
 import { announceWindowWrite } from "../lib/dataSync";
@@ -28,7 +28,7 @@ import {
 } from "../lib/collect";
 import type { Cabinet, Tag } from "../types";
 import { stepIndex } from "./quickModel";
-import { cabinetPathLabel } from "../lib/cabinetTree";
+import { buildCabinetPathLabels } from "../lib/cabinetTree";
 
 type Step = "choose" | "tag" | "cabinet" | "running" | "done";
 
@@ -66,7 +66,6 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
   const filterRef = useRef<HTMLInputElement>(null);
   const sessionRef = useRef(session);
   sessionRef.current = session;
-  // 结果文字用的名称：记住的选择在读到标签/文件柜的同一回调里就执行，不能等状态提交
   const namesRef = useRef<{ tags: Tag[]; cabinets: Cabinet[] }>({ tags: [], cabinets: [] });
 
   const finish = useCallback((handled: number) => {
@@ -105,7 +104,6 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
     }
   }, [finish]);
 
-  // 收纳时延埋点（E2E 读取）：会话每次到达/更新都记一次，startedMs 是后端收到首个调用的时刻
   useEffect(() => {
     const w = window as unknown as { __tlCollectPerf?: unknown[] };
     (w.__tlCollectPerf ??= []).push({
@@ -117,7 +115,6 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
     });
   }, [session.id, session.paths.length, session.invocations, session.startedMs]);
 
-  // 会话到达 / 更新：读标签、文件柜、分类；有可用的记住选择时直接执行（每个会话只试一次）
   useEffect(() => {
     let disposed = false;
     void Promise.all([db.getTags(), db.getCabinets(), db.classifyImportPaths(session.paths), db.getCollectPreference()])
@@ -134,7 +131,6 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
       })
       .catch((e: unknown) => { if (!disposed) setError(`读取失败：${errorText(e)}`); });
     return () => { disposed = true; };
-    // 只在会话换了或路径数变了时重读；session.paths 本身每次事件都是新数组
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session.id, session.paths.length, execute]);
 
@@ -151,11 +147,13 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
   };
   const runCabinet = (id: number) => void execute({ ...choiceBase, action: "cabinet", cabinetId: id }, false, remember);
 
-  const visibleTags = (() => {
+  const visibleTags = useMemo(() => {
     const q = filter.trim().toLowerCase();
     return q ? tags.filter((t) => t.name.toLowerCase().includes(q)) : tags;
-  })();
-  const targets = collectableCabinets(cabinets);
+  }, [tags, filter]);
+  const pickedSet = useMemo(() => new Set(picked), [picked]);
+  const targets = useMemo(() => collectableCabinets(cabinets), [cabinets]);
+  const cabinetLabels = useMemo(() => buildCabinetPathLabels(cabinets), [cabinets]);
   const togglePick = (id: number) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
 
   const onKeyDown = (event: React.KeyboardEvent) => {
@@ -220,23 +218,26 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
           />
           <ul role="listbox" aria-label="标签" aria-multiselectable="true" className="quick-list">
             {visibleTags.length === 0 && <li className="quick-empty">没有匹配的标签（新建标签请在主窗口操作）</li>}
-            {visibleTags.slice(0, 80).map((tag, i) => (
-              <li
-                key={tag.id}
-                role="option"
-                aria-selected={i === index}
-                aria-checked={picked.includes(tag.id)}
-                data-testid="collect-tag-option"
-                data-tag-id={tag.id}
-                className="quick-row"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => { setIndex(i); togglePick(tag.id); }}
-              >
-                <span className="quick-check">{picked.includes(tag.id) ? "✓" : ""}</span>
-                <span className="quick-tag-dot" style={{ background: tag.color }} />
-                <span className="quick-name">{tag.name}</span>
-              </li>
-            ))}
+            {visibleTags.slice(0, 80).map((tag, i) => {
+              const checked = pickedSet.has(tag.id);
+              return (
+                <li
+                  key={tag.id}
+                  role="option"
+                  aria-selected={i === index}
+                  aria-checked={checked}
+                  data-testid="collect-tag-option"
+                  data-tag-id={tag.id}
+                  className="quick-row"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => { setIndex(i); togglePick(tag.id); }}
+                >
+                  <span className="quick-check">{checked ? "✓" : ""}</span>
+                  <span className="quick-tag-dot" style={{ background: tag.color }} />
+                  <span className="quick-name">{tag.name}</span>
+                </li>
+              );
+            })}
           </ul>
           <button type="button" className="quick-button quick-button-primary" data-testid="collect-confirm" disabled={picked.length === 0} onClick={runTag}>
             收纳并打上 {picked.length} 个标签
@@ -249,7 +250,7 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
             {targets.length === 0 && <div className="quick-empty">没有可放入的普通文件柜（请先在主窗口新建）</div>}
             {targets.map((c) => (
               <button key={c.id} type="button" className="quick-button quick-row-button" data-testid="collect-cabinet-option" data-cabinet-id={c.id} onClick={() => runCabinet(c.id)}>
-                <span className="quick-tag-dot" style={{ background: c.color }} /> {cabinetPathLabel(cabinets, c.id)}
+                <span className="quick-tag-dot" style={{ background: c.color }} /> {cabinetLabels.get(c.id) ?? c.name}
               </button>
             ))}
           </div>
