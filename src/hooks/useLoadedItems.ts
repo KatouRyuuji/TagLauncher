@@ -3,13 +3,15 @@
 // ----------------------------------------------------------------------------
 // 主窗只缓存可视页；选中集可能含未缓存的对象（如 Ctrl+A 全选后批量操作）。
 // 全在缓存里时同步给出；否则向后端补取，数据代（dataEpoch）变化时重取。
-// 返回值里已缓存的对象总用缓存里的（写入后就地更新的那份）。
+// 大规模连续框选（>200 项未缓存）时自动做 48ms 微合并，避免自动滚动期间每帧洪泛 IPC。
 // ============================================================================
 import { useEffect, useMemo, useState } from "react";
 import type { ItemView } from "../lib/itemView";
 import type { ItemWithTags } from "../types";
 
 const EMPTY: ItemWithTags[] = [];
+const LARGE_BATCH_COALESCE_THRESHOLD = 200;
+const LARGE_BATCH_COALESCE_MS = 48;
 
 export function useLoadedItems(view: ItemView, ids: readonly number[], dataEpoch: number): ItemWithTags[] {
   return useLoadedItemsState(view, ids, dataEpoch).items;
@@ -24,8 +26,8 @@ export function useLoadedItemsState(
   const sync = useMemo(() => {
     if (ids.length === 0) return EMPTY;
     const out: ItemWithTags[] = [];
-    for (const id of ids) {
-      const item = view.get(id);
+    for (let i = 0; i < ids.length; i += 1) {
+      const item = view.get(ids[i]);
       if (!item) return null;
       out.push(item);
     }
@@ -37,12 +39,27 @@ export function useLoadedItemsState(
   useEffect(() => {
     if (!needLoad) return;
     let cancelled = false;
-    void view
-      .load(ids)
-      .then((items) => {
-        if (!cancelled) setLoaded({ ids, epoch: dataEpoch, byId: new Map(items.map((item) => [item.id, item] as const)) });
-      })
-      .catch((error: unknown) => console.error("取对象失败:", error));
+    const run = () => {
+      void view
+        .load(ids)
+        .then((items) => {
+          if (cancelled) return;
+          const byId = new Map<number, ItemWithTags>();
+          for (let i = 0; i < items.length; i += 1) {
+            byId.set(items[i].id, items[i]);
+          }
+          setLoaded({ ids, epoch: dataEpoch, byId });
+        })
+        .catch((error: unknown) => console.error("取对象失败:", error));
+    };
+    if (ids.length > LARGE_BATCH_COALESCE_THRESHOLD) {
+      const timer = setTimeout(run, LARGE_BATCH_COALESCE_MS);
+      return () => {
+        cancelled = true;
+        clearTimeout(timer);
+      };
+    }
+    run();
     return () => {
       cancelled = true;
     };
@@ -54,7 +71,8 @@ export function useLoadedItemsState(
     if (sync) return { items: sync, settled: true };
     if (!loaded) return { items: EMPTY, settled: false };
     const out: ItemWithTags[] = [];
-    for (const id of ids) {
+    for (let i = 0; i < ids.length; i += 1) {
+      const id = ids[i];
       const item = view.get(id) ?? loaded.byId.get(id);
       if (item) out.push(item);
     }

@@ -1,14 +1,8 @@
 // ============================================================================
 // quick/PinView.tsx — 钉住视图 / 边缘抽屉（与快速搜索共用 quick 窗口的 WebView）
 // ============================================================================
-// 浮动窗：标题可拖动（后端记位置），列表双击 / Enter 打开。
-// 边缘抽屉：收起时本窗口隐藏，贴边的是后端的原生把手（pin_strip.rs，系统悬停判定后滑出）；
-// 面板始终渲染好，滑出即见内容。展开后鼠标离开面板 PIN_LEAVE_COLLAPSE_MS 收回（失焦由后端收回）。
-// 探头颜色 / 毛玻璃着色跟随主题（pin_handle_color + pin_handle_chrome）。没有任何轮询。
-// 数据：任何来源的写入（主窗、快速窗、tl CLI）都重新取 pin_items。
-// ============================================================================
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as db from "../lib/db";
 import { latestOnly, SKIPPED } from "../lib/latestOnly";
 import { announceWindowWrite, onAnyDataChanged } from "../lib/dataSync";
@@ -21,6 +15,8 @@ import { ItemTypeIcon } from "../components/ItemVisualIcon";
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
+
+const EMPTY_PIN_ITEMS: db.PinItems["items"] = [];
 
 export function PinView({ view }: { view: PinViewState }) {
   const { settings, drawer } = view;
@@ -54,8 +50,7 @@ export function PinView({ view }: { view: PinViewState }) {
     if (leaveTimer.current) clearTimeout(leaveTimer.current);
     leaveTimer.current = null;
   };
-  // 原生探头跟随主题强调色与卡片着色（主题在本窗口启动时从快照套用；切换主题后下次视图变化时同步）
-  // 用临时节点把 color-mix / 变量算成 rgb()，后端 parse_css_color 才能吃。
+
   useEffect(() => {
     if (!isDrawer) return;
     const resolve = (name: string): string => {
@@ -79,7 +74,6 @@ export function PinView({ view }: { view: PinViewState }) {
   useEffect(() => clearTimers, []);
   useEffect(() => clearTimers(), [collapsed]);
 
-  // 展开的抽屉：鼠标离开整个面板后收回
   useEffect(() => {
     if (!isDrawer || collapsed) return;
     const root = document.documentElement;
@@ -99,8 +93,9 @@ export function PinView({ view }: { view: PinViewState }) {
     };
   }, [isDrawer, collapsed]);
 
-  const items = data?.items ?? [];
-  const shown = filterPinItems(items, filter);
+  const items = data?.items ?? EMPTY_PIN_ITEMS;
+  // 缓存过滤结果：鼠标在列表项间移动触发 setSelected 时不再重复扫描匹配整份钉住列表
+  const shown = useMemo(() => filterPinItems(items, filter), [items, filter]);
   const current = shown[Math.min(selected, shown.length - 1)] ?? null;
 
   const open = useCallback(async (id: number) => {
@@ -112,7 +107,6 @@ export function PinView({ view }: { view: PinViewState }) {
       setError(`打开失败：${errorText(e)}`);
     }
   }, [isDrawer]);
-
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     const action = quickKeyAction(event);
@@ -187,7 +181,7 @@ export function PinView({ view }: { view: PinViewState }) {
                 data-item-id={item.id}
                 className={`quick-row pin-row${item.is_missing ? " quick-missing" : ""}`}
                 title={item.path}
-                onMouseEnter={() => setSelected(i)}
+                onMouseEnter={() => setSelected((prev) => (prev === i ? prev : i))}
                 onDoubleClick={() => void open(item.id)}
               >
                 <span className="quick-icon">

@@ -309,20 +309,45 @@ export function rangeSelectionIds<T extends { id: number }>(
   return ids;
 }
 
-/** 单击 / Ctrl 加选 / Shift 范围点选。 */
+/** 直接在数字 ID 数组上计算闭区间选集，免除大列表每次点选分配 50,000 个临时包装对象。 */
+function rangeSelectionRawIds(
+  orderedIds: readonly number[],
+  anchorId: number | null | undefined,
+  focusId: number,
+): number[] {
+  const focusIndex = orderedIds.indexOf(focusId);
+  if (focusIndex < 0) return [];
+  const rawAnchor = anchorId == null ? focusIndex : orderedIds.indexOf(anchorId);
+  const anchorIndex = rawAnchor < 0 ? focusIndex : rawAnchor;
+  const from = Math.min(anchorIndex, focusIndex);
+  const to = Math.max(anchorIndex, focusIndex);
+  if (focusIndex === to) {
+    return orderedIds.slice(from, to + 1);
+  }
+  // focusIndex === from（反向连选）：焦点放在末尾，其余保持原序
+  const out = new Array<number>(to - from + 1);
+  let k = 0;
+  for (let i = from + 1; i <= to; i += 1) {
+    out[k++] = orderedIds[i];
+  }
+  out[k] = focusId;
+  return out;
+}
+
+/** 单击 / Ctrl 加选 / Shift 范围点选（零多余包装分配）。 */
 export function applyPointerSelection(
   orderedIds: readonly number[],
   selectedIds: number[],
   clickedId: number,
   opts: { shift: boolean; additive: boolean; anchorId: number | null },
 ): { ids: number[]; anchorId: number | null } {
-  const items = orderedIds.map((id) => ({ id }));
   if (opts.shift) {
     const anchor = opts.anchorId ?? selectedIds[0] ?? clickedId;
-    return { ids: rangeSelectionIds(items, anchor, clickedId), anchorId: anchor };
+    return { ids: rangeSelectionRawIds(orderedIds, anchor, clickedId), anchorId: anchor };
   }
   if (opts.additive) {
-    const ids = selectedIds.includes(clickedId)
+    const idx = selectedIds.indexOf(clickedId);
+    const ids = idx >= 0
       ? selectedIds.filter((id) => id !== clickedId)
       : [...selectedIds, clickedId];
     return { ids, anchorId: clickedId };
@@ -346,12 +371,17 @@ export function applyMarqueeSelection(
   hit: ReadonlySet<number>,
 ): number[] {
   if (mode === "subtract") {
+    if (hit.size === 0) return prevSelected;
     return prevSelected.filter((id) => !hit.has(id));
   }
   if (mode === "toggle") {
-    const kept = prevSelected.filter((id) => !hit.has(id));
+    if (hit.size === 0) return prevSelected;
     const prevSet = new Set(prevSelected);
-    const added = Array.from(hit).filter((id) => !prevSet.has(id));
+    const kept = prevSelected.filter((id) => !hit.has(id));
+    const added: number[] = [];
+    for (const id of hit) {
+      if (!prevSet.has(id)) added.push(id);
+    }
     return [...kept, ...added];
   }
   return Array.from(hit);

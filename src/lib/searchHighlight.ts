@@ -30,7 +30,7 @@ function extractHighlightTerms(query: string): string[] {
  * 与 Rust 搜索引擎 engine.rs 的前缀匹配口径一致。
  * 拼音转换按汉字段 LRU 缓存：同一批名称/标签在逐击键高亮中不再重复跑 pinyin-pro。
  */
-const PINYIN_CACHE_MAX = 1024;
+const PINYIN_CACHE_MAX = 4096;
 const pinyinFirstCache = new Map<string, string>();
 const pinyinFullCache = new Map<string, string[]>();
 
@@ -89,33 +89,28 @@ function pinyinHighlightRange(text: string, term: string): [number, number] | nu
 }
 
 /** splitHighlightSegments 结果缓存：键 = query + 文本，逐击键跨卡片复用 */
-const SEGMENT_CACHE_MAX = 512;
+const SEGMENT_CACHE_MAX = 4096;
+const EMPTY_TEXT_SEGMENTS: HighlightSegment[] = [{ text: "", highlighted: false }];
 const segmentCache = new Map<string, HighlightSegment[]>();
 
 /**
  * 将文本按查询词拆分为高亮片段。所有字面词项参与子串匹配（大小写不敏感）；
- * 纯字母词项在含汉字的文本上额外尝试拼音/首字母高亮。空查询返回整段非高亮。
+ * 纯字母词项在含汉字的文本上额外尝试拼音/首字母高亮。空查询快速短路，不污染分段缓存。
  */
 export function splitHighlightSegments(text: string, query: string): HighlightSegment[] {
-  if (!text) return [{ text: "", highlighted: false }];
-  const cacheKey = `${query}${text}`;
+  if (!text) return EMPTY_TEXT_SEGMENTS;
+  if (!query) return [{ text, highlighted: false }];
+  const cacheKey = `${query}\v${text}`;
   const cached = segmentCache.get(cacheKey);
   if (cached !== undefined) return cached;
   const segments = computeHighlightSegments(text, query);
-  if (segmentCache.size >= SEGMENT_CACHE_MAX) {
-    // 简单失效：清掉最早一半（Map 迭代序即插入序）
-    let drop = SEGMENT_CACHE_MAX / 2;
-    for (const key of segmentCache.keys()) {
-      segmentCache.delete(key);
-      if ((drop -= 1) <= 0) break;
-    }
-  }
+  evictOldestHalf(segmentCache, SEGMENT_CACHE_MAX);
   segmentCache.set(cacheKey, segments);
   return segments;
 }
 
 function computeHighlightSegments(text: string, query: string): HighlightSegment[] {
-  if (!text) return [{ text: "", highlighted: false }];
+  if (!text) return EMPTY_TEXT_SEGMENTS;
   const terms = extractHighlightTerms(query);
   if (terms.length === 0) return [{ text, highlighted: false }];
 

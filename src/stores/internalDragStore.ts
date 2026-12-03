@@ -44,6 +44,24 @@ export interface InternalDragState {
   suppressClicks: () => void;
 }
 
+// ── 高频指针位置独立通道 ─────────────────────────────────────────────────────
+// 拖拽移动期间（60-120Hz）只有 InternalDragGhost 需要感知 (x, y) 像素位移；
+// 将其从 Zustand 根状态更新中解耦，避免每帧触发全屏卡片、标签胶囊与侧栏的百余个选择器重算。
+let dragPointerX = 0;
+let dragPointerY = 0;
+const dragPositionListeners = new Set<(x: number, y: number) => void>();
+
+export function getDragPointerPosition(): { x: number; y: number } {
+  return { x: dragPointerX, y: dragPointerY };
+}
+
+export function subscribeDragPosition(listener: (x: number, y: number) => void): () => void {
+  dragPositionListeners.add(listener);
+  return () => {
+    dragPositionListeners.delete(listener);
+  };
+}
+
 function sameHoverTarget(a: InternalDragHoverTarget, b: InternalDragHoverTarget): boolean {
   if (a === b) return true;
   if (a === null || b === null || a.kind !== b.kind) return false;
@@ -77,13 +95,26 @@ function sameHoverTarget(a: InternalDragHoverTarget, b: InternalDragHoverTarget)
   }
 }
 
-export const useInternalDragStore = create<InternalDragState>((set) => ({
+export const useInternalDragStore = create<InternalDragState>((set, get) => ({
   drag: null,
   hoverTarget: null,
   suppressClickUntil: 0,
-  startDrag: (payload, x, y) => set({ drag: { ...payload, x, y }, hoverTarget: null }),
-  updateDrag: (x, y) =>
-    set((state) => (state.drag ? { drag: { ...state.drag, x, y } } : state)),
+  startDrag: (payload, x, y) => {
+    dragPointerX = x;
+    dragPointerY = y;
+    set({ drag: { ...payload, x, y }, hoverTarget: null });
+    for (const listener of dragPositionListeners) listener(x, y);
+  },
+  updateDrag: (x, y) => {
+    dragPointerX = x;
+    dragPointerY = y;
+    const current = get().drag;
+    if (current) {
+      current.x = x;
+      current.y = y;
+    }
+    for (const listener of dragPositionListeners) listener(x, y);
+  },
   setHoverTarget: (target) =>
     set((state) => (sameHoverTarget(state.hoverTarget, target) ? state : { hoverTarget: target })),
   finishDrag: () => set({ drag: null, hoverTarget: null }),

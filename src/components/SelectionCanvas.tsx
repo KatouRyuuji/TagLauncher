@@ -53,10 +53,6 @@ const EDGE_ZONE = 48;
 /** 自动滚动每帧最大像素 */
 const MAX_SCROLL_SPEED = 20;
 
-// ── 键盘导航滚动跟随标记 ────────────────────────────────────────────────────
-// 仅键盘单步导航（方向键/Home/End/Shift 扩展，见 useWorkspaceHotkeys）设置跟随目标；
-// Ctrl+A 全选、框选、批量选择不设置。ItemGrid/ItemListView 的虚拟化滚动效果据此
-// 决定 lastSelectedId 变化时是否 scrollToIndex 跟随，避免全选把视图强拉到列表末尾。
 let scrollFollowTargetId: number | null = null;
 
 /** 键盘导航选中变化前调用：声明本次选中变化需要滚动跟随。 */
@@ -115,7 +111,10 @@ function shouldStartSelection(target: EventTarget, container: HTMLElement) {
 function sameNumberArray(a: readonly number[], b: readonly number[]) {
   if (a === b) return true;
   if (a.length !== b.length) return false;
-  return a.every((value, index) => value === b[index]);
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function sameIdSet(arr: number[], set: Set<number>) {
@@ -137,7 +136,6 @@ export function SelectionCanvas({
   onRefreshWorkspace,
   containerTabIndex,
 }: SelectionCanvasProps) {
-  // 空白右键背景菜单（Explorer：添加/全选/清空选择/刷新）
   const [backgroundMenu, setBackgroundMenu] = useState<{ x: number; y: number } | null>(null);
   useEscapeKey(() => setBackgroundMenu(null), backgroundMenu !== null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -148,10 +146,8 @@ export function SelectionCanvas({
     lastX: number;
     lastY: number;
     active: boolean;
-    /** pointerdown 时刻的 Alt 状态锁定本次框选模式：正选 / 减选 */
     mode: MarqueeMode;
     selected: Set<number>;
-    /** 框选开始前的选中集快照：减选从中扣除命中项；pointercancel 中断时恢复 */
     prevSelected: number[];
   } | null>(null);
   const selectedItemIdsRef = useRef(selectedItemIds);
@@ -174,15 +170,26 @@ export function SelectionCanvas({
     onSelectItemsRef.current = onSelectItems;
   }, [onSelectItems]);
 
-  // 仅在 itemIds 集合真正变化时清理失效选中项（首次挂载也会执行一次）；
-  // 框选 move 回写 selectedItemIds 不应触发清理重算。
+  // 仅在 itemIds 集合真正变化且当前非空选集时清理失效选中项；
+  // 空选集（日常浏览/搜索的默认态）直接跳过，免除每次视图变化对 50k ID 做全量比对与过滤。
   useEffect(() => {
+    const currentSelected = selectedItemIdsRef.current;
+    if (currentSelected.length === 0) {
+      prevItemIdsRef.current = itemIds;
+      return;
+    }
     if (prevItemIdsRef.current !== null && sameNumberArray(prevItemIdsRef.current, itemIds)) return;
     prevItemIdsRef.current = itemIds;
 
-    const currentSelected = selectedItemIdsRef.current;
     const selected = new Set(currentSelected);
-    const next = itemIds.filter((id) => selected.has(id));
+    const next: number[] = [];
+    for (let i = 0; i < itemIds.length; i += 1) {
+      const id = itemIds[i];
+      if (selected.has(id)) {
+        next.push(id);
+        if (next.length === selected.size) break;
+      }
+    }
     if (!sameNumberArray(next, currentSelected)) {
       onSelectItems(next);
     }
@@ -192,7 +199,6 @@ export function SelectionCanvas({
     const container = containerRef.current;
     if (!container) return [] as number[];
 
-    // 优先使用调用方提供的逻辑坐标（虚拟化全量命中）
     if (getItemRects) {
       const contentRect = clientRectToContentRect(selectionRect, container);
       const result: number[] = [];
@@ -204,7 +210,6 @@ export function SelectionCanvas({
       return result;
     }
 
-    // 兜底：仅命中当前 DOM 中已渲染的项
     return Array.from(container.querySelectorAll<HTMLElement>("[data-selectable-item-id]"))
       .filter((node) => {
         const rect = node.getBoundingClientRect();
@@ -219,9 +224,6 @@ export function SelectionCanvas({
       .filter((id) => Number.isFinite(id));
   }, [getItemRects]);
 
-  // 用当前指针位置刷新选框与命中集合。命中项在单次拖拽内累积并集（union），
-  // 使自动滚动经过的行即便随虚拟化卸载出 DOM，也不会从命中集丢失。
-  // 减选（Alt）模式：命中集从框选前的选中集扣除，而非替换为选中集。
   const applySelectionAt = useCallback((clientX: number, clientY: number) => {
     const drag = dragRef.current;
     const container = containerRef.current;
@@ -233,11 +235,12 @@ export function SelectionCanvas({
     for (const id of collectIntersectingItems(selectionRect)) {
       drag.selected.add(id);
     }
-    const next = applyMarqueeSelection(drag.mode, drag.prevSelected, drag.selected);
     const unchanged = drag.mode === "add"
       ? sameIdSet(selectedItemIdsRef.current, drag.selected)
-      : sameNumberArray(selectedItemIdsRef.current, next);
-    if (!unchanged) {
+      : false;
+    if (unchanged) return;
+    const next = applyMarqueeSelection(drag.mode, drag.prevSelected, drag.selected);
+    if (!sameNumberArray(selectedItemIdsRef.current, next)) {
       selectedItemIdsRef.current = next;
       onSelectItemsRef.current(next);
     }
@@ -250,8 +253,6 @@ export function SelectionCanvas({
     }
   }, []);
 
-  // pointermove 高频触发（60-120Hz），每次全量构建命中 Map 太贵；
-  // 用 rAF 合并：一帧内多次 move 只按最新坐标算一次。
   const selectionRafRef = useRef<number | null>(null);
   const pendingPointerRef = useRef<{ x: number; y: number } | null>(null);
   const scheduleApplySelectionAt = useCallback((clientX: number, clientY: number) => {
@@ -272,7 +273,6 @@ export function SelectionCanvas({
     pendingPointerRef.current = null;
   }, []);
 
-  // 自动滚动帧：按指针距边缘深度决定速度，滚动后用最新指针位置重算命中（并集累积）。
   const autoScrollStep = useCallback(() => {
     autoScrollRafRef.current = null;
     const drag = dragRef.current;
@@ -292,7 +292,7 @@ export function SelectionCanvas({
 
     const maxScroll = container.scrollHeight - container.clientHeight;
     const nextTop = Math.max(0, Math.min(maxScroll, container.scrollTop + vel));
-    if (nextTop === container.scrollTop) return; // 已到顶/底
+    if (nextTop === container.scrollTop) return;
 
     container.scrollTop = nextTop;
     applySelectionAt(drag.lastX, drag.lastY);
@@ -332,8 +332,6 @@ export function SelectionCanvas({
     const container = containerRef.current;
     if (!drag || drag.pointerId !== event.pointerId || !container) return;
 
-    // 激活阈值与内部拖拽（internalPointerDrag）统一为欧氏 6px：
-    // 曼哈顿口径下斜向 4+4px 会激活框选却不激活拖拽，两套阈值语义打架
     const moved = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY);
     if (!drag.active && moved < 6) return;
     drag.active = true;
@@ -346,7 +344,6 @@ export function SelectionCanvas({
 
   const endDrag = () => {
     stopAutoScroll();
-    // 结算前先把排队的帧按最新坐标同步 flush，保证 pointerup 时刻选中集完整
     cancelScheduledSelection();
     const drag = dragRef.current;
     if (drag?.active) applySelectionAt(drag.lastX, drag.lastY);
@@ -365,10 +362,15 @@ export function SelectionCanvas({
       setWorkspaceSelectionAnchor(null);
     } else {
       ignoreClickRef.current = true;
-      // 锚点取结算后选中集在列表顺序下的首项：正选=命中集，减选=扣除后的剩余集
-      const finalIds = new Set(selectedItemIdsRef.current);
-      const ordered = itemIdsRef.current.filter((id) => finalIds.has(id));
-      if (ordered.length > 0) setWorkspaceSelectionAnchor(ordered[0]);
+      endDrag();
+      // 结算后找视图顺序首项设为锚点（find 命中即停，不再对 50k 数组全量 filter 分配）
+      if (selectedItemIdsRef.current.length > 0) {
+        const finalIds = new Set(selectedItemIdsRef.current);
+        const firstAnchor = itemIdsRef.current.find((id) => finalIds.has(id));
+        if (firstAnchor !== undefined) setWorkspaceSelectionAnchor(firstAnchor);
+      }
+      event.currentTarget.releasePointerCapture(event.pointerId);
+      return;
     }
 
     endDrag();
@@ -379,8 +381,6 @@ export function SelectionCanvas({
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
 
-    // pointercancel 是中断而非提交：放弃本次框选，恢复框选前的选中集，
-    // 不把指针位移过程中累积的半成品并集写回。
     stopAutoScroll();
     cancelScheduledSelection();
     if (drag.active) {
@@ -397,12 +397,10 @@ export function SelectionCanvas({
       ignoreClickRef.current = false;
       return;
     }
-    // 内部拖拽（标签重排、拖到文件柜）结束后的残留 click 不应改选中。
     if (shouldSuppressInternalDragClick()) return;
     if (event.button !== 0) return;
     const target = event.target;
     if (!(target instanceof HTMLElement)) return;
-    // 标签 pill 不排除：单击 pill 与单击卡片其它位置一致也选中卡片（拖拽由 250ms 抑制窗兜底）
     if (target.closest("button,a,input,select,textarea,[role='button'],[data-item-drag]")) return;
     const node = target.closest("[data-selectable-item-id]");
     if (!(node instanceof HTMLElement) || !event.currentTarget.contains(node)) return;
@@ -431,7 +429,6 @@ export function SelectionCanvas({
     if (!(target instanceof HTMLElement)) return;
     const node = target.closest("[data-selectable-item-id]");
     if (!(node instanceof HTMLElement) || !event.currentTarget.contains(node)) {
-      // 空白右键：背景菜单（Explorer 惯例：添加/全选/清空选择/刷新），不再是死手势
       event.preventDefault();
       setBackgroundMenu({ x: event.clientX, y: event.clientY });
       return;
@@ -504,7 +501,6 @@ export function SelectionCanvas({
   );
 }
 
-/** 空白右键背景菜单（对齐资源管理器）：添加文件 / 添加文件夹 / 全选 / 清空选择 / 刷新 */
 function BackgroundContextMenu({
   x,
   y,
@@ -529,12 +525,10 @@ function BackgroundContextMenu({
   useOverlayGate();
   const menuRef = useRef<HTMLDivElement>(null);
 
-  // 打开即聚焦首项：Shift+F10 等键盘路径打开后方向键可直接漫游
   useEffect(() => {
     menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
   }, []);
 
-  // 方向键/Home/End 在菜单项间漫游（与对象右键菜单同一 stepMenuIndex 语义）
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.altKey || event.ctrlKey || event.metaKey) return;

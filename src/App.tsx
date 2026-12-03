@@ -40,6 +40,7 @@ import { useQuickLocate } from "./hooks/useQuickLocate";
 import { useInternalDragStore } from "./stores/internalDragStore";
 import { copyText } from "./lib/clipboard";
 import { formatPathCopy, idsNeedingFavoriteToggle } from "./lib/itemQuery";
+import { ensurePinyin } from "./lib/pinyinProvider";
 import { useVersionCheck } from "./hooks/useVersionCheck";
 import { useStartupMaintenance } from "./hooks/useStartupMaintenance";
 import { useWorkspaceHotkeys } from "./hooks/useWorkspaceHotkeys";
@@ -205,12 +206,18 @@ function App() {
     void db.getMods().then(initModRuntime).catch(() => {
       window.dispatchEvent(new Event("taglauncher:mods-settled"));
     });
-    // 首屏后再预取高频浮层，避免第一次打开设置/命令面板等待懒加载分片（demo 实测约 360ms）
+    // 首屏后空闲预热拼音分片与高频浮层，消除首次中文/拼音搜索高亮与打开面板的懒加载等待
+    const prewarmPinyin = window.setTimeout(() => {
+      void ensurePinyin().catch(() => {});
+    }, 350);
     const prefetch = window.setTimeout(() => {
       void import("./components/SettingsPanel");
       void import("./components/CommandPalette");
     }, 1200);
-    return () => window.clearTimeout(prefetch);
+    return () => {
+      window.clearTimeout(prewarmPinyin);
+      window.clearTimeout(prefetch);
+    };
   }, []);
 
   useEffect(() => {

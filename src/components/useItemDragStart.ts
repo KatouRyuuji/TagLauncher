@@ -9,6 +9,8 @@ export interface ItemDragStartOptions {
   currentCabinetId: number | null;
   /** 整组拖（Explorer 语义：拖动已选中项 = 拖整个选中集）；缺省 [item.id] */
   dragItemIds?: number[];
+  /** 按需惰性读取整组拖拽 ID（避免多选集每次变化都击穿已选卡片/行的 memo） */
+  getDragItemIds?: (itemId: number) => number[];
   onToggleFavorite: () => void;
   onSetFavorites?: (ids: number[], favorite: boolean) => Promise<void>;
   onAddItemToCabinet: (cabinetId: number, itemId: number) => Promise<void>;
@@ -22,13 +24,14 @@ export interface ItemDragStartOptions {
 
 /**
  * 对象拖拽起手（抓手与卡片本体共用）：6px 阈值、落点查找与批量结算。
- * 多选时 payload.itemIds 为整个选中集；落点反馈（I-6）集中在 onDrop 一处。
+ * 多选时 payload.itemIds 在按下瞬间实时解析整个选中集；落点反馈（I-6）集中在 onDrop 一处。
  */
 export function useItemDragStart({
   item,
   cabinets,
   currentCabinetId,
   dragItemIds,
+  getDragItemIds,
   onToggleFavorite,
   onSetFavorites,
   onAddItemToCabinet,
@@ -38,11 +41,13 @@ export function useItemDragStart({
   onRequestRemoveFromApp,
   onRequestBatchRemoveFromApp,
 }: ItemDragStartOptions) {
-  const itemIds = dragItemIds && dragItemIds.length > 0 ? dragItemIds : [item.id];
   const cabinetName = (cabinetId: number) =>
     cabinets.find((cabinet) => cabinet.id === cabinetId)?.name ?? "文件柜";
 
   return (event: React.PointerEvent<HTMLElement>) => {
+    const resolved = getDragItemIds ? getDragItemIds(item.id) : dragItemIds;
+    const itemIds = resolved && resolved.length > 0 ? resolved : [item.id];
+
     beginInternalPointerDrag({
       event,
       payload: { kind: "item", itemId: item.id, label: item.name, itemIds },

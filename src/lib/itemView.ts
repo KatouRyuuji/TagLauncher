@@ -76,6 +76,9 @@ export class ItemStore {
   /** 最近一次 ensureRange 的页对齐区间（含 overscan 行）：判断预取到达是否需要重渲染 */
   private visibleFrom = 0;
   private visibleTo = 0;
+  private lastTouchedFrom = -1;
+  private lastTouchedTo = -1;
+  private lastTouchedVer = -1;
   private snapshot: ItemView;
   /** 统计：页请求次数与取回对象数 */
   fetches = 0;
@@ -160,7 +163,13 @@ export class ItemStore {
 
   setIds(ids: readonly number[], primed?: readonly ItemWithTags[]) {
     this.ids = ids;
-    this.index = new Map(ids.map((id, i) => [id, i] as const));
+    const nextIndex = new Map<number, number>();
+    for (let i = 0; i < ids.length; i += 1) {
+      nextIndex.set(ids[i], i);
+    }
+    this.index = nextIndex;
+    this.lastTouchedFrom = -1;
+    this.lastTouchedTo = -1;
     if (primed && primed.length > 0) {
       for (const item of primed) this.put(item);
       this.trim();
@@ -197,6 +206,8 @@ export class ItemStore {
   /** 全量刷新：缓存整体过期（不清空，避免闪空）。 */
   invalidateAll() {
     this.epoch += 1;
+    this.lastTouchedFrom = -1;
+    this.lastTouchedTo = -1;
     this.emit();
   }
 
@@ -269,11 +280,20 @@ export class ItemStore {
     const to = Math.min(this.ids.length, Math.ceil(end / PAGE_SIZE) * PAGE_SIZE);
     this.visibleFrom = from;
     this.visibleTo = to;
+    const shouldTouch =
+      from !== this.lastTouchedFrom ||
+      to !== this.lastTouchedTo ||
+      this.version !== this.lastTouchedVer;
     const missing: number[] = [];
     for (let i = from; i < to; i++) {
       const id = this.ids[i];
       if (this.needs(id)) missing.push(id);
-      else this.touch(id);
+      else if (shouldTouch) this.touch(id);
+    }
+    if (shouldTouch) {
+      this.lastTouchedFrom = from;
+      this.lastTouchedTo = to;
+      this.lastTouchedVer = this.version;
     }
     if (missing.length === 0) {
       this.prefetchAround(from, to);
@@ -437,7 +457,8 @@ function defaultIdle(fn: () => void) {
 export function staticView(items: readonly ItemWithTags[]): ItemView {
   const ids = items.map((item) => item.id);
   const byId = new Map(items.map((item) => [item.id, item] as const));
-  const index = new Map(ids.map((id, i) => [id, i] as const));
+  const index = new Map<number, number>();
+  for (let i = 0; i < ids.length; i += 1) index.set(ids[i], i);
   return {
     ids,
     version: 0,
@@ -451,7 +472,55 @@ export function staticView(items: readonly ItemWithTags[]): ItemView {
   };
 }
 
-/** 把一组 ID 按视图顺序排好（不在视图里的去掉）。 */
+const EMPTY_ORDERED: number[] = [];
+
+/** 把一组 ID 按视图顺序排好（不在视图里的去掉）：已按序（如 Ctrl+A / 正向连选）时 O(N) 直出，乱序时预取下标避免比较器重复查表。 */
 export function orderByView(view: ItemView, ids: readonly number[]): number[] {
-  return ids.filter((id) => view.indexOf(id) >= 0).sort((a, b) => view.indexOf(a) - view.indexOf(b));
+  const len = ids.length;
+  if (len === 0) return EMPTY_ORDERED;
+  if (len === 1) {
+    return view.indexOf(ids[0]) >= 0 ? [ids[0]] : EMPTY_ORDERED;
+  }
+  // Ctrl+A 直接传入 [...view.ids] 的超快单趟校验：同长且逐位全等时零哈希查表直接拷贝
+  const viewIds = view.ids;
+  if (len === viewIds.length) {
+    let exactMatch = true;
+    for (let i = 0; i < len; i += 1) {
+      if (ids[i] !== viewIds[i]) {
+        exactMatch = false;
+        break;
+      }
+    }
+    if (exactMatch) return ids.slice();
+  }
+
+  const kept: number[] = [];
+  let prevPos = -1;
+  let monotonic = true;
+  for (let i = 0; i < len; i += 1) {
+    const id = ids[i];
+    const pos = view.indexOf(id);
+    if (pos < 0) continue;
+    if (pos < prevPos) monotonic = false;
+    prevPos = pos;
+    kept.push(id);
+  }
+  if (monotonic || kept.length <= 1) return kept;
+
+  // 中大规模无重复选集（如反向框选）：按视图自然顺序单趟过滤，省去 O(K log K) 回调排序与元组分配
+  if (kept.length >= 1024 && kept.length * 3 >= viewIds.length) {
+    const want = new Set(kept);
+    if (want.size === kept.length) {
+      const out = new Array<number>(kept.length);
+      let w = 0;
+      for (let i = 0; i < viewIds.length; i += 1) {
+        const vid = viewIds[i];
+        if (want.has(vid)) out[w++] = vid;
+      }
+      return out;
+    }
+  }
+
+  kept.sort((a, b) => view.indexOf(a) - view.indexOf(b));
+  return kept;
 }

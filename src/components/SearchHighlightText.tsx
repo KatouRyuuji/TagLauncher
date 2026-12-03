@@ -8,7 +8,13 @@ interface SearchHighlightTextProps {
 }
 
 export function SearchHighlightText({ text, query, className }: SearchHighlightTextProps) {
-  const segments = useMemo(() => splitHighlightSegments(text, query), [text, query]);
+  const segments = useMemo(
+    () => (query ? splitHighlightSegments(text, query) : null),
+    [text, query],
+  );
+  if (!segments) {
+    return <span className={className}>{text}</span>;
+  }
   return (
     <span className={className}>
       {segments.map((segment, index) =>

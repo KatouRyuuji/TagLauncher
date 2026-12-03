@@ -1,17 +1,38 @@
-import { useInternalDragStore } from "../stores/internalDragStore";
+import { useLayoutEffect, useRef } from "react";
+import {
+  getDragPointerPosition,
+  subscribeDragPosition,
+  useInternalDragStore,
+} from "../stores/internalDragStore";
 
-/** 内部拖拽时跟随指针的幽灵提示 */
+/** 内部拖拽时跟随指针的幽灵提示：经 GPU 合成层 translate3d 直接更新位置，移动期间零 React 重绘与零布局回流 */
 export function InternalDragGhost() {
   const activeInternalDrag = useInternalDragStore((state) => state.drag);
+  const ghostRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (!activeInternalDrag) return;
+    const applyPos = (x: number, y: number) => {
+      const el = ghostRef.current;
+      if (el) el.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    };
+    const initial = getDragPointerPosition();
+    applyPos(initial.x, initial.y);
+    return subscribeDragPosition(applyPos);
+  }, [activeInternalDrag]);
+
   if (!activeInternalDrag) return null;
+  const pos = getDragPointerPosition();
 
   return (
     <div
-      className="fixed pointer-events-none"
+      ref={ghostRef}
+      className="fixed pointer-events-none will-change-transform"
       style={{
         zIndex: "var(--z-drag-ghost)",
-        left: `calc(${activeInternalDrag.x}px + var(--drag-ghost-offset-x))`,
-        top:  `calc(${activeInternalDrag.y}px + var(--drag-ghost-offset-y))`,
+        left: "var(--drag-ghost-offset-x)",
+        top: "var(--drag-ghost-offset-y)",
+        transform: `translate3d(${pos.x}px, ${pos.y}px, 0)`,
       }}
     >
       <div className="inline-flex items-center gap-2 rounded-none px-3 py-1.5 text-xs shadow-2xl" style={{ backgroundColor: "var(--bg-elevated)", borderWidth: "var(--border-width)", borderStyle: "var(--border-style)", borderColor: "var(--border-default)", color: "var(--text-primary)" }}>

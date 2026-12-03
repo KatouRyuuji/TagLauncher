@@ -17,6 +17,7 @@ import { SearchHighlightText } from "./SearchHighlightText";
 import { ItemNoteIcon } from "./ItemNoteIcon";
 import type { Cabinet, ItemWithTags, Tag } from "../types";
 import type { ItemSlotDescriptor } from "../lib/modItemSlotRegistry";
+import type { ListDensity } from "../lib/itemQuery";
 
 /**
  * 右键命中多选集时注入的选中集信息：右键菜单的删除/收藏/复制路径据此
@@ -27,6 +28,16 @@ export interface ContextSelectionInfo {
   paths: string[];
   /** 多选收藏目标态：有未收藏项则为 true（与 Ctrl+D 同口径） */
   favoriteTarget: boolean;
+}
+
+/** 列表/网格容器层统一读取并下发的工作台 UI 快照，免除每张虚拟化卡片重复挂载 6 个外部 store 订阅 */
+export interface ItemHostUiState {
+  searchQuery: string;
+  iconSizeScale: number;
+  cardSizeScale: number;
+  listDensity: ListDensity;
+  showRecent: boolean;
+  modSlots: ReturnType<typeof useModItemSlots>;
 }
 
 export interface ItemCardProps {
@@ -52,10 +63,14 @@ export interface ItemCardProps {
   active?: boolean;
   /** 右击项属于当前多选集时非 null；ContextMenu 据此把部分动作扩展到整个选中集 */
   contextSelection?: ContextSelectionInfo | null;
+  /** 惰性读取多选集右键上下文（仅在用户真正弹出右键菜单时求值，避免多选变化时击穿已选卡片 memo） */
+  getContextSelection?: (itemId: number) => ContextSelectionInfo | null;
   /** 大图标模式：封面为主，名称在下，不显示路径 */
   variant?: "card" | "icon";
   /** 拖拽起手 payload：拖动已选中项时 = 整个选中集（Explorer 语义），缺省 [item.id] */
   dragItemIds?: number[];
+  /** 惰性读取整组拖拽 ID（仅在 pointerdown 起手时求值） */
+  getDragItemIds?: (itemId: number) => number[];
   onAddItemsToCabinet?: (cabinetId: number, itemIds: number[]) => Promise<void>;
   onSetFavorites?: (ids: number[], favorite: boolean) => Promise<void>;
   onRequestBatchRemoveFromApp?: () => Promise<void>;
@@ -116,7 +131,7 @@ function ItemOpenButton({
   );
 }
 
-function ItemCardComponent({
+function ItemCardBody({
   item,
   tags,
   cabinets,
@@ -136,12 +151,15 @@ function ItemCardComponent({
   selected,
   active = false,
   contextSelection,
+  getContextSelection,
   variant = "card",
   dragItemIds,
+  getDragItemIds,
   onAddItemsToCabinet,
   onSetFavorites,
   onRequestBatchRemoveFromApp,
-}: ItemCardProps) {
+  ui,
+}: ItemCardProps & { ui: ItemHostUiState }) {
   const iconLayout = variant === "icon";
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
   const [showTagEditor, setShowTagEditor] = useState(false);
@@ -158,6 +176,7 @@ function ItemCardComponent({
     cabinets,
     currentCabinetId,
     dragItemIds,
+    getDragItemIds,
     onToggleFavorite,
     onSetFavorites,
     onAddItemToCabinet,
@@ -167,8 +186,6 @@ function ItemCardComponent({
     onRequestRemoveFromApp,
     onRequestBatchRemoveFromApp,
   });
-  // 卡片本体拖拽（Explorer：从图标本体拖），与抓手同一起手；
-  // 交互子元素（按钮/链接/输入/标签 pill/抓手）不触发，由它们各自的手势负责
   const handleCardBodyPointerDown = (event: React.PointerEvent<HTMLElement>) => {
     const target = event.target;
     if (!(target instanceof HTMLElement)) return;
@@ -176,28 +193,24 @@ function ItemCardComponent({
     handleItemHandlePointerDown(event);
   };
   const fileSuffix = getFileSuffix(item);
-  const setPreviewItemId = useAppStore((state) => state.setPreviewItemId);
-  const searchQuery = useAppStore((state) => state.searchQuery);
-  // 大图标 ≥150% 档补标签行
-  const iconSizeScale = useAppStore((state) => state.iconSizeScale);
-  // 卡片 ≥150% 档补「上次使用」相对时间；「最近使用」视图任何档位都带时间维度
-  const cardSizeScale = useAppStore((state) => state.cardSizeScale);
-  const showRecent = useAppStore((state) => state.showRecent);
-  const lastUsedText = formatRelativeTime(item.last_used_at);
-  // 元行档位：≥150% 或「最近」视图；失效且从未启动也要占住这一行
+  const { searchQuery, iconSizeScale, cardSizeScale, showRecent, modSlots } = ui;
   const showMetaLine = cardSizeScale >= 1.45 || showRecent;
-  const metaLine =
-    lastUsedText !== ""
+  const lastUsedText = showMetaLine ? formatRelativeTime(item.last_used_at) : "";
+  const metaLine = !showMetaLine
+    ? ""
+    : lastUsedText !== ""
       ? `上次使用 ${lastUsedText}`
       : item.is_missing
         ? "失效 · 可找回"
         : "";
 
-  // Mod ItemCard 插槽
-  const modSlots = useModItemSlots();
   const headerSlotRef = useSlotContainer(modSlots.header, item);
   const actionsSlotRef = useSlotContainer(modSlots.actions, item);
   const footerSlotRef = useSlotContainer(modSlots.footer, item);
+
+  const resolvedContextSelection = menuPos
+    ? (contextSelection !== undefined ? contextSelection : getContextSelection?.(item.id) ?? null)
+    : null;
 
   return (
     <>
@@ -262,83 +275,79 @@ function ItemCardComponent({
               <SearchHighlightText text={itemDisplayName(item)} query={searchQuery} />
             </h3>
             {iconSizeScale >= 1.5 && (
-              <>
-                <div className="mt-1.5 w-full" onClick={(event) => event.stopPropagation()}>
-                  <DraggableTagList item={item} onReorder={onSetTags} onRemoveTag={onRemoveTagFromItem} maxVisible={cardSizeScale < 0.9 ? 1 : undefined} onAdd={() => setShowTagEditor(true)} />
-                </div>
-              </>
+              <div className="mt-1.5 w-full" onClick={(event) => event.stopPropagation()}>
+                <DraggableTagList item={item} searchQuery={searchQuery} onReorder={onSetTags} onRemoveTag={onRemoveTagFromItem} maxVisible={cardSizeScale < 0.9 ? 1 : undefined} onAdd={() => setShowTagEditor(true)} />
+              </div>
             )}
           </>
         ) : (
           <>
-        <div className="flex min-w-0 items-start gap-3">
-          <div className="flex h-[var(--card-thumb-size)] w-[var(--card-thumb-size)] shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-md)] bg-[var(--surface-recessed)] text-[length:calc(26px*var(--ui-font-scale,1))]">
-            <ItemVisualIcon
-              item={item}
-              emojiClass="leading-none"
-              imageClass="h-full w-full object-cover"
-            />
-          </div>
+            <div className="flex min-w-0 items-start gap-3">
+              <div className="flex h-[var(--card-thumb-size)] w-[var(--card-thumb-size)] shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-md)] bg-[var(--surface-recessed)] text-[length:calc(26px*var(--ui-font-scale,1))]">
+                <ItemVisualIcon
+                  item={item}
+                  emojiClass="leading-none"
+                  imageClass="h-full w-full object-cover"
+                />
+              </div>
 
-          {/* 文本列为右上角的星标/选中勾预留安全间距，任何状态下文字不与控件重叠 */}
-          <div className="min-w-0 flex-1 pr-9">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <h3 className="min-w-0 flex-1 truncate text-[length:calc(15px*var(--ui-font-scale,1))] font-semibold leading-5 text-[var(--text-primary)]" title={itemNameTitle(item)}>
-                <SearchHighlightText text={itemDisplayName(item)} query={searchQuery} />
-              </h3>
-              <ItemNoteIcon note={item.note} />
-              {item.is_missing && (
-                <span
-                  className="inline-flex shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border border-[color-mix(in_srgb,var(--color-warning)_65%,transparent)] bg-[var(--status-warning-bg)] px-1.5 py-0.5 text-[length:calc(13px*var(--ui-font-scale,1))] font-semibold leading-none text-[var(--color-warning-ink)]"
-                  title="文件已丢失或移动到其他磁盘；应用内归类已保留，文件恢复后会自动重新关联"
-                >
-                  <TriangleAlert className="h-2.5 w-2.5" aria-hidden="true" />
-                  失效
-                </span>
-              )}
-            </div>
-            {showMetaLine && metaLine !== "" && (
-              <p className={`mt-0.5 truncate text-[length:calc(12px*var(--ui-font-scale,1))] leading-4 ${item.is_missing && lastUsedText === "" ? "text-[var(--color-warning-ink)]" : "text-[var(--text-faint)]"}`}>
-                {metaLine}
-              </p>
-            )}
-            <div className="mt-1 flex min-w-0 items-center gap-1.5 text-[length:calc(13px*var(--ui-font-scale,1))] leading-4 text-[var(--text-faint)]">
-              <span className="instrument-label truncate" title={getTypeDetail(item.type)}>
-                {getTypeLabel(item.type)}
-              </span>
-              {fileSuffix !== "无后缀" && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="data-readout truncate" title={fileSuffix}>
-                    {fileSuffix}
+              <div className="min-w-0 flex-1 pr-9">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <h3 className="min-w-0 flex-1 truncate text-[length:calc(15px*var(--ui-font-scale,1))] font-semibold leading-5 text-[var(--text-primary)]" title={itemNameTitle(item)}>
+                    <SearchHighlightText text={itemDisplayName(item)} query={searchQuery} />
+                  </h3>
+                  <ItemNoteIcon note={item.note} />
+                  {item.is_missing && (
+                    <span
+                      className="inline-flex shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border border-[color-mix(in_srgb,var(--color-warning)_65%,transparent)] bg-[var(--status-warning-bg)] px-1.5 py-0.5 text-[length:calc(13px*var(--ui-font-scale,1))] font-semibold leading-none text-[var(--color-warning-ink)]"
+                      title="文件已丢失或移动到其他磁盘；应用内归类已保留，文件恢复后会自动重新关联"
+                    >
+                      <TriangleAlert className="h-2.5 w-2.5" aria-hidden="true" />
+                      失效
+                    </span>
+                  )}
+                </div>
+                {showMetaLine && metaLine !== "" && (
+                  <p className={`mt-0.5 truncate text-[length:calc(12px*var(--ui-font-scale,1))] leading-4 ${item.is_missing && lastUsedText === "" ? "text-[var(--color-warning-ink)]" : "text-[var(--text-faint)]"}`}>
+                    {metaLine}
+                  </p>
+                )}
+                <div className="mt-1 flex min-w-0 items-center gap-1.5 text-[length:calc(13px*var(--ui-font-scale,1))] leading-4 text-[var(--text-faint)]">
+                  <span className="instrument-label truncate" title={getTypeDetail(item.type)}>
+                    {getTypeLabel(item.type)}
                   </span>
-                </>
-              )}
+                  {fileSuffix !== "无后缀" && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="data-readout truncate" title={fileSuffix}>
+                        {fileSuffix}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="absolute right-2 top-2 flex items-center gap-0.5">
+                {modSlots.header.length > 0 && <div ref={headerSlotRef} className="flex items-center gap-1" />}
+                <div className="flex items-center gap-0.5 rounded-[var(--radius-md)] bg-[var(--bg-card)] p-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100">
+                  {modSlots.actions.length > 0 && <div ref={actionsSlotRef} className="flex items-center gap-1" />}
+                  <ItemOpenButton item={item} onLaunch={onLaunch} compact />
+                  <ItemDragHandle
+                    onPointerDown={handleItemHandlePointerDown}
+                    className="h-7 w-7 opacity-100"
+                  />
+                </div>
+                <FavoriteStar active={item.is_favorite} onClick={onToggleFavorite} />
+              </div>
             </div>
-          </div>
 
-          <div className="absolute right-2 top-2 flex items-center gap-0.5">
-            {modSlots.header.length > 0 && <div ref={headerSlotRef} className="flex items-center gap-1" />}
-            <div className="flex items-center gap-0.5 rounded-[var(--radius-md)] bg-[var(--bg-card)] p-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100">
-              {modSlots.actions.length > 0 && <div ref={actionsSlotRef} className="flex items-center gap-1" />}
-              <ItemOpenButton item={item} onLaunch={onLaunch} compact />
-              <ItemDragHandle
-                onPointerDown={handleItemHandlePointerDown}
-                className="h-7 w-7 opacity-100"
-              />
+            <div className="mt-2 min-h-6">
+              <DraggableTagList item={item} searchQuery={searchQuery} onReorder={onSetTags} onRemoveTag={onRemoveTagFromItem} maxVisible={cardSizeScale < 0.9 ? 1 : undefined} onAdd={() => setShowTagEditor(true)} />
             </div>
-            <FavoriteStar active={item.is_favorite} onClick={onToggleFavorite} />
-          </div>
-        </div>
 
-        <div className="mt-2 min-h-6">
-          <DraggableTagList item={item} onReorder={onSetTags} onRemoveTag={onRemoveTagFromItem} maxVisible={cardSizeScale < 0.9 ? 1 : undefined} onAdd={() => setShowTagEditor(true)} />
-        </div>
-
-        {/* Mod 插槽：footer */}
-        {modSlots.footer.length > 0 && (
-          <div ref={footerSlotRef} className="mt-2 border-t border-[var(--line-hairline)] pt-2" />
-        )}
+            {modSlots.footer.length > 0 && (
+              <div ref={footerSlotRef} className="mt-2 border-t border-[var(--line-hairline)] pt-2" />
+            )}
           </>
         )}
       </article>
@@ -349,7 +358,7 @@ function ItemCardComponent({
           cabinets={cabinets}
           currentCabinetId={currentCabinetId}
           currentCabinetName={currentCabinetName}
-          contextSelection={contextSelection}
+          contextSelection={resolvedContextSelection}
           position={menuPos}
           onClose={() => setMenuPos(null)}
           onLaunch={onLaunch}
@@ -357,7 +366,7 @@ function ItemCardComponent({
           onRemoveFiles={() => void onRequestRemoveFromApp(item.id, { forceDialog: true, preferDeleteFiles: true })}
           onEditTags={() => setShowTagEditor(true)}
           onToggleFavorite={onToggleFavorite}
-          onPreview={() => setPreviewItemId(item.id)}
+          onPreview={() => useAppStore.getState().setPreviewItemId(item.id)}
           onAddItemToCabinet={onAddItemToCabinet}
           onRemoveItemFromCabinet={onRemoveItemFromCabinet}
           onUpdateThumbnail={onUpdateThumbnail}
@@ -381,4 +390,22 @@ function ItemCardComponent({
   );
 }
 
-export const ItemCard = memo(ItemCardComponent);
+/** 供虚拟化网格直接使用的无多余 store 订阅版本 */
+export const ItemCardResolved = memo(ItemCardBody);
+
+function ItemCardStandalone(props: ItemCardProps) {
+  const searchQuery = useAppStore((state) => state.searchQuery);
+  const iconSizeScale = useAppStore((state) => state.iconSizeScale);
+  const cardSizeScale = useAppStore((state) => state.cardSizeScale);
+  const listDensity = useAppStore((state) => state.listDensity);
+  const showRecent = useAppStore((state) => state.showRecent);
+  const modSlots = useModItemSlots();
+  return (
+    <ItemCardBody
+      {...props}
+      ui={{ searchQuery, iconSizeScale, cardSizeScale, listDensity, showRecent, modSlots }}
+    />
+  );
+}
+
+export const ItemCard = memo(ItemCardStandalone);

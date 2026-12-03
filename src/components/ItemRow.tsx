@@ -12,10 +12,9 @@ import { getFileSuffix, getTypeLabel, getTypeDetail, truncatePathMiddle, formatR
 import { useInternalDragStore } from "../stores/internalDragStore";
 import { useAppStore } from "../stores/appStore";
 import { useModItemSlots } from "../hooks/useModItemSlots";
-import { useSlotContainer } from "./ItemCard";
+import { useSlotContainer, type ItemCardProps, type ItemHostUiState } from "./ItemCard";
 import { SearchHighlightText } from "./SearchHighlightText";
 import { ItemNoteIcon } from "./ItemNoteIcon";
-import type { ItemCardProps } from "./ItemCard";
 
 /** 表头、数据行与骨架共同消费同一列模板，避免列宽漂移。
  *  名称列下限 160px、标签列下限 180px：长路径用中段折叠，不把标签列挤成只剩「+」。 */
@@ -25,7 +24,7 @@ export const ITEM_LIST_BASE_ROW_HEIGHT = 64;
 /** 紧凑档行高：一屏行数约 +21%（11 行 → 13+ 行），信息结构不变只收留白 */
 export const ITEM_LIST_COMPACT_ROW_HEIGHT = 56;
 
-function ItemRowComponent({
+function ItemRowBody({
   item,
   tags,
   cabinets,
@@ -45,16 +44,18 @@ function ItemRowComponent({
   selected,
   active = false,
   contextSelection,
+  getContextSelection,
   dragItemIds,
+  getDragItemIds,
   onAddItemsToCabinet,
   onSetFavorites,
   onRequestBatchRemoveFromApp,
-}: ItemCardProps) {
+  ui,
+}: ItemCardProps & { ui: ItemHostUiState }) {
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
   const [showTagEditor, setShowTagEditor] = useState(false);
 
-  // Mod 插槽（与 ItemCard 对等：header / actions / footer）
-  const modSlots = useModItemSlots();
+  const { searchQuery, listDensity, showRecent, modSlots } = ui;
   const headerSlotRef = useSlotContainer(modSlots.header, item);
   const actionsSlotRef = useSlotContainer(modSlots.actions, item);
   const footerSlotRef = useSlotContainer(modSlots.footer, item);
@@ -65,20 +66,17 @@ function ItemRowComponent({
   );
   const currentCabinetName =
     currentCabinetId === null ? null : cabinets.find((cabinet) => cabinet.id === currentCabinetId)?.name ?? null;
-  const setPreviewItemId = useAppStore((state) => state.setPreviewItemId);
-  const searchQuery = useAppStore((state) => state.searchQuery);
-  const listDensity = useAppStore((state) => state.listDensity);
   const compact = listDensity === "compact";
   const rowHeight = compact ? ITEM_LIST_COMPACT_ROW_HEIGHT : ITEM_LIST_BASE_ROW_HEIGHT;
-  // 「最近使用」视图补时间维度：否则「最近」只靠标题一句话支撑
-  const showRecent = useAppStore((state) => state.showRecent);
   const lastUsedText = showRecent ? formatRelativeTime(item.last_used_at) : "";
+  const fileSuffix = getFileSuffix(item);
 
   const handleItemHandlePointerDown = useItemDragStart({
     item,
     cabinets,
     currentCabinetId,
     dragItemIds,
+    getDragItemIds,
     onToggleFavorite,
     onSetFavorites,
     onAddItemToCabinet,
@@ -88,13 +86,16 @@ function ItemRowComponent({
     onRequestRemoveFromApp,
     onRequestBatchRemoveFromApp,
   });
-  // 行本体拖拽（Explorer：从图标本体拖），与抓手同一起手；交互子元素不触发
   const handleRowBodyPointerDown = (event: React.PointerEvent<HTMLElement>) => {
     const target = event.target;
     if (!(target instanceof HTMLElement)) return;
     if (target.closest("button,a,input,select,textarea,kbd,[role='button'],[data-tag-drag],[data-item-drag]")) return;
     handleItemHandlePointerDown(event);
   };
+
+  const resolvedContextSelection = menuPos
+    ? (contextSelection !== undefined ? contextSelection : getContextSelection?.(item.id) ?? null)
+    : null;
 
   return (
     <>
@@ -123,8 +124,6 @@ function ItemRowComponent({
             onPointerDown={handleItemHandlePointerDown}
             className="h-7 w-7 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
           />
-          {/* 星标跨视图统一常驻右侧（列表在行尾、卡片在右上）：不再 hover 才现，
-              非收藏态由 FavoriteStar 组件内半隐处理 */}
           {modSlots.header.length > 0 && <div ref={headerSlotRef} className="flex min-w-0 items-center" />}
         </div>
 
@@ -158,7 +157,6 @@ function ItemRowComponent({
             >
               {truncatePathMiddle(item.path, 56)}
             </p>
-            {/* 元行高度对齐：失效且从未启动时也要占住这一行，不比邻居「矮一截」 */}
             {(lastUsedText !== "" || item.is_missing) && (
               <p className={`mt-0.5 truncate text-[length:calc(12px*var(--ui-font-scale,1))] leading-4 ${item.is_missing && lastUsedText === "" ? "text-[var(--color-warning-ink)]" : "text-[var(--text-faint)]"}`}>
                 {lastUsedText !== "" ? `上次使用 ${lastUsedText}` : "失效 · 可找回"}
@@ -168,12 +166,11 @@ function ItemRowComponent({
         </div>
 
         <div className="min-w-0 ">
-          <DraggableTagList item={item} onReorder={onSetTags} onRemoveTag={onRemoveTagFromItem} compact onAdd={() => setShowTagEditor(true)} />
+          <DraggableTagList item={item} searchQuery={searchQuery} onReorder={onSetTags} onRemoveTag={onRemoveTagFromItem} compact onAdd={() => setShowTagEditor(true)} />
         </div>
 
         <div className="text-right">
           {modSlots.actions.length > 0 && <div ref={actionsSlotRef} className="mb-0.5 flex justify-end" />}
-          {/* 星标是独立动作位（固定 28px），不贴在类型文案末尾被读成类型的一部分 */}
           <div className="flex items-center gap-2">
             <p className="min-w-0 flex-1 truncate text-right text-[length:calc(13px*var(--ui-font-scale,1))] font-semibold text-[var(--text-secondary)]" title={getTypeDetail(item.type)}>
               {getTypeLabel(item.type)}
@@ -182,9 +179,9 @@ function ItemRowComponent({
               <FavoriteStar active={item.is_favorite} onClick={onToggleFavorite} />
             </span>
           </div>
-          {getFileSuffix(item) !== "无后缀" && (
-            <p className="data-readout mt-0.5 truncate text-[length:calc(13px*var(--ui-font-scale,1))] text-[var(--text-faint)]" title={getFileSuffix(item)}>
-              {getFileSuffix(item)}
+          {fileSuffix !== "无后缀" && (
+            <p className="data-readout mt-0.5 truncate text-[length:calc(13px*var(--ui-font-scale,1))] text-[var(--text-faint)]" title={fileSuffix}>
+              {fileSuffix}
             </p>
           )}
         </div>
@@ -200,7 +197,7 @@ function ItemRowComponent({
           cabinets={cabinets}
           currentCabinetId={currentCabinetId}
           currentCabinetName={currentCabinetName}
-          contextSelection={contextSelection}
+          contextSelection={resolvedContextSelection}
           position={menuPos}
           onClose={() => setMenuPos(null)}
           onLaunch={onLaunch}
@@ -208,7 +205,7 @@ function ItemRowComponent({
           onRemoveFiles={() => void onRequestRemoveFromApp(item.id, { forceDialog: true, preferDeleteFiles: true })}
           onEditTags={() => setShowTagEditor(true)}
           onToggleFavorite={onToggleFavorite}
-          onPreview={() => setPreviewItemId(item.id)}
+          onPreview={() => useAppStore.getState().setPreviewItemId(item.id)}
           onAddItemToCabinet={onAddItemToCabinet}
           onRemoveItemFromCabinet={onRemoveItemFromCabinet}
           onUpdateThumbnail={onUpdateThumbnail}
@@ -232,4 +229,22 @@ function ItemRowComponent({
   );
 }
 
-export const ItemRow = memo(ItemRowComponent);
+/** 供虚拟化列表直接使用的无多余 store 订阅版本 */
+export const ItemRowResolved = memo(ItemRowBody);
+
+function ItemRowStandalone(props: ItemCardProps) {
+  const searchQuery = useAppStore((state) => state.searchQuery);
+  const iconSizeScale = useAppStore((state) => state.iconSizeScale);
+  const cardSizeScale = useAppStore((state) => state.cardSizeScale);
+  const listDensity = useAppStore((state) => state.listDensity);
+  const showRecent = useAppStore((state) => state.showRecent);
+  const modSlots = useModItemSlots();
+  return (
+    <ItemRowBody
+      {...props}
+      ui={{ searchQuery, iconSizeScale, cardSizeScale, listDensity, showRecent, modSlots }}
+    />
+  );
+}
+
+export const ItemRow = memo(ItemRowStandalone);
