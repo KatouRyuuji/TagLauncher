@@ -5,12 +5,12 @@ use crate::services::item_service;
 use crate::services::watch_runtime::FolderWatchHub;
 use tauri::{AppHandle, Manager, State};
 
-/// 关联柜的文件夹状态在锁外探测（离线盘可能较慢）。
+/// 关联柜的文件夹状态在锁外探测（离线盘可能较慢）；读取走只读连接池，不与后台写事务争锁。
 #[tauri::command(async)]
 pub fn get_cabinets(db: State<Database>) -> Result<Vec<Cabinet>, String> {
     let mut cabinets = {
-        let conn = db.get_conn();
-        cabinet_service::get_cabinets(&conn)?
+        let ro = db.query_conn()?;
+        cabinet_service::get_cabinets(ro.conn())?
     };
     for cabinet in &mut cabinets {
         if let Some(folder) = &cabinet.folder_path {
@@ -124,16 +124,14 @@ pub fn remove_items_from_cabinet(
     cabinet_service::remove_items_from_cabinet(&conn, cabinet_id, &item_ids)
 }
 
-/// 各文件柜成员计数（轻量单查询，侧栏徽标热路径，不做对账与图标补齐）
+/// 各文件柜成员计数（轻量只读连接池查询，侧栏徽标热路径，不做对账与图标补齐）
 #[tauri::command]
 pub fn get_cabinet_item_counts(db: State<Database>) -> Result<Vec<(i64, i64)>, String> {
-    let conn = db.get_conn();
-    cabinet_service::get_cabinet_item_counts(&conn)
+    let ro = db.query_conn()?;
+    cabinet_service::get_cabinet_item_counts(ro.conn())
 }
 
-// 与 get_items 对等：列表读取已纯读化，对账统一走 reconcile_runtime（启动首跑 +
-// 60s 节流 + 手动触发），不再随每次读取全量扫盘。
-// 函数体全同步（无 await），DB 锁只在各短临界区内持有并随即释放，无跨 await 持锁。
+// 与 get_items 对等：列表读取已纯读化，经只读连接池并发读取。
 #[tauri::command(async)]
 pub fn get_cabinet_items(
     app: AppHandle,
@@ -143,8 +141,8 @@ pub fn get_cabinet_items(
     include_descendants: Option<bool>,
 ) -> Result<Vec<ItemWithTags>, String> {
     let mut items = {
-        let conn = db.get_conn();
-        cabinet_service::get_cabinet_items(&conn, cabinet_id, include_descendants.unwrap_or(true))?
+        let ro = db.query_conn()?;
+        cabinet_service::get_cabinet_items(ro.conn(), cabinet_id, include_descendants.unwrap_or(true))?
     };
     if include_visuals.unwrap_or(true) {
         item_service::fill_visuals(&app, &mut items);

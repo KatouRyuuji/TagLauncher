@@ -49,8 +49,13 @@ pub struct CliIntegrationInfo {
 
 #[tauri::command]
 pub fn get_current_theme(db: State<Database>) -> String {
-    let conn = db.get_conn();
-    settings_service::get_current_theme(&conn)
+    match db.query_conn() {
+        Ok(ro) => settings_service::get_current_theme(ro.conn()),
+        Err(_) => {
+            let conn = db.get_conn();
+            settings_service::get_current_theme(&conn)
+        }
+    }
 }
 
 #[tauri::command]
@@ -132,8 +137,13 @@ pub fn get_setting(db: State<Database>, key: String) -> Option<String> {
     if is_sensitive_setting_key(&key) {
         return None;
     }
-    let conn = db.get_conn();
-    settings_service::get_setting(&conn, &key)
+    match db.query_conn() {
+        Ok(ro) => settings_service::get_setting(ro.conn(), &key),
+        Err(_) => {
+            let conn = db.get_conn();
+            settings_service::get_setting(&conn, &key)
+        }
+    }
 }
 
 #[tauri::command]

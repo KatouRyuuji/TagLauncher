@@ -390,12 +390,15 @@ impl Accel {
     /// 将加速表候选映射为当前 `entries` 的有序位置：
     /// - 当条目顺序与构建时一致时零映射开销直接返回；
     /// - 当仅发生热度/收藏重排时，通过 `item_ids -> pos` 在微秒内映射到位图并保序输出，无需重建 `Accel`。
-    pub fn candidates_for_current_order(
+    pub fn candidates_for_current_order<F>(
         &self,
         query: &Query,
         entries: &[Entry],
-        pos: &HashMap<i64, usize>,
-    ) -> Option<Vec<u32>> {
+        mut pos_of: F,
+    ) -> Option<Vec<u32>>
+    where
+        F: FnMut(i64) -> Option<usize>,
+    {
         let same_order = self.item_ids.len() == entries.len()
             && self
                 .item_ids
@@ -420,7 +423,7 @@ impl Accel {
                     while w != 0 {
                         let slot = base + w.trailing_zeros() as usize;
                         if let Some(&id) = self.item_ids.get(slot) {
-                            if let Some(&cur_idx) = pos.get(&id) {
+                            if let Some(cur_idx) = pos_of(id) {
                                 cur_bits.set(cur_idx as u32);
                             }
                         }
@@ -731,7 +734,7 @@ mod fuzz_tests {
             // 验证乱序重映射结果同样 100% 等价
             let lin_rev: Vec<i64> = engine::run(&q, &reordered).into_iter().map(|e| e.id).collect();
             let acc_rev: Vec<i64> =
-                match accel.candidates_for_current_order(&q, &reordered, &reordered_pos) {
+                match accel.candidates_for_current_order(&q, &reordered, |id| reordered_pos.get(&id).copied()) {
                     None => engine::run(&q, &reordered).into_iter().map(|e| e.id).collect(),
                     Some(cands) => {
                         engine::run_candidates(&q, cands.iter().map(|&i| &reordered[i as usize]))

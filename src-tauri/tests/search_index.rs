@@ -262,3 +262,95 @@ fn search_page_matches_search_ids_and_sql_rows() {
     assert_eq!(limited.items.len(), 1);
     assert_eq!(limited.items[0].item.id, all_v[0]);
 }
+
+#[test]
+fn dual_lock_pool_pin_and_limited_queries_stay_consistent() {
+    use tag_launcher_lib::services::{cabinet_service, search_service};
+    use tag_launcher_lib::services::search_index::ViewRequest;
+    use tag_launcher_lib::view::ViewParams;
+
+    let t = common::temp_db();
+    let a = add(&t, "AlphaTool.exe");
+    let b = add(&t, "BetaDoc.pdf");
+    let c = add(&t, "GammaTool.exe");
+
+    let (parent_tag, child_tag, parent_cab, child_cab) = {
+        let conn = t.db.get_conn();
+        let pt = tag_service::add_tag(&conn, "研发", "#365e9d").unwrap();
+        let ct = tag_service::add_tag(&conn, "后端", "#7050a0").unwrap();
+        tag_service::add_tag_relation(&conn, pt.id, ct.id).unwrap();
+        tag_service::set_item_tags(&conn, a, &[ct.id]).unwrap();
+        tag_service::set_item_tags(&conn, c, &[pt.id]).unwrap();
+
+        let pc = cabinet_service::add_cabinet(&conn, "项目总柜", "#365e9d").unwrap();
+        let cc = cabinet_service::add_cabinet(&conn, "核心子柜", "#7050a0").unwrap();
+        cabinet_service::set_cabinet_parent(&conn, cc.id, Some(pc.id)).unwrap();
+        cabinet_service::add_items_to_cabinet(&conn, pc.id, &[a]).unwrap();
+        cabinet_service::add_items_to_cabinet(&conn, cc.id, &[a, b]).unwrap();
+        (pt, ct, pc, cc)
+    };
+    let _ = (child_tag, child_cab);
+
+    let idx = SearchIndex::default();
+    idx.warm_db(&t.db, &no_synonyms).unwrap();
+
+    // 元数据写更新（收藏置顶）走 refresh_if_built_db 零分词增量更新
+    t.db.get_conn()
+        .execute("UPDATE items SET is_favorite = 1 WHERE id = ?1", [c])
+        .unwrap();
+    idx.refresh_if_built_db(&t.db).unwrap();
+    assert_eq!(idx.stats().last_build_new_texts, 0);
+
+    // view_with_first_page_db 与 items_page_db 一致
+    let vresp = idx
+        .view_with_first_page_db(
+            &t.db,
+            &ViewRequest {
+                params: ViewParams::default(),
+                query: String::new(),
+                mode: "all".into(),
+                refreeze: true,
+            },
+            &no_synonyms,
+            2,
+        )
+        .unwrap();
+    assert_eq!(vresp.ids[0], c);
+    assert_eq!(vresp.items.len(), 2);
+    let page = idx.items_page_db(&t.db, &vresp.ids[..2], &no_synonyms).unwrap();
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0].item.id, c);
+
+    // PinView 标签后代闭包直取 & 嵌套文件柜路径标题+去重直取
+    let (tag_title, tag_total, tag_items) = idx
+        .pin_tag_items_db(&t.db, parent_tag.id, 1, &no_synonyms)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tag_title, "研发");
+    assert_eq!(tag_total, 2);
+    assert_eq!(tag_items.len(), 1);
+    assert_eq!(tag_items[0].item.id, c);
+
+    let (cab_title, cab_total, cab_items) = idx
+        .pin_cabinet_items_db(&t.db, parent_cab.id, 10, &no_synonyms)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cab_title, "项目总柜");
+    assert_eq!(cab_total, 2);
+    assert_eq!(cab_items.len(), 2);
+
+    // query_pool 上的 SQL 下推截断与批量路径解析
+    let qc = t.db.query_conn().unwrap();
+    let cli_hits = search_service::search_items_limited(qc.conn(), "Tool", Some("exe"), Some(1)).unwrap();
+    assert_eq!(cli_hits.len(), 1);
+    assert_eq!(cli_hits[0].item.id, c);
+
+    let (lim_total, lim_cab) =
+        cabinet_service::get_cabinet_items_limited(qc.conn(), parent_cab.id, true, 1).unwrap();
+    assert_eq!(lim_total, 2);
+    assert_eq!(lim_cab.len(), 1);
+    drop(qc);
+
+    let resolved = item_service::resolve_existing_paths_batch(&t.db, &[a, c, 999_999]);
+    assert_eq!(resolved.unwrap().0.len(), 2);
+}

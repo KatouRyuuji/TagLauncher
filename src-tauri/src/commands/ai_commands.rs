@@ -87,9 +87,11 @@ impl AiConfig {
 
 #[tauri::command]
 pub fn ai_get_config(db: State<Database>) -> AiConfig {
-    let conn = db.get_conn();
     // 不向前端下发明文密钥：仅告知是否已配置，明文密钥只在后端内部使用。
-    AiConfig::load(&conn).redacted_for_frontend()
+    match db.query_conn() {
+        Ok(ro) => AiConfig::load(ro.conn()).redacted_for_frontend(),
+        Err(_) => AiConfig::load(&db.get_conn()).redacted_for_frontend(),
+    }
 }
 
 #[tauri::command]
@@ -136,8 +138,8 @@ pub fn ai_clear_api_key(db: State<Database>) -> Result<(), String> {
 #[tauri::command(async)]
 pub fn ai_test_connection(db: State<Database>) -> Result<String, String> {
     let config = {
-        let conn = db.get_conn();
-        AiConfig::load(&conn)
+        let ro = db.query_conn()?;
+        AiConfig::load(ro.conn())
     };
     if !config.is_configured() {
         return Err("请先填写并保存 API 地址、密钥与模型".to_string());
@@ -163,8 +165,8 @@ pub fn ai_suggest_tags(
     existing_tags: Vec<String>,
 ) -> Result<Vec<String>, String> {
     let config = {
-        let conn = db.get_conn();
-        AiConfig::load(&conn)
+        let ro = db.query_conn()?;
+        AiConfig::load(ro.conn())
     };
     if !config.is_configured() {
         return Err("AI 未配置".to_string());

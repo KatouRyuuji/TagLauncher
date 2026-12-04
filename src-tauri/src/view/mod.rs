@@ -15,26 +15,46 @@ mod corpus_tests;
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use crate::search::engine::type_matches;
+use crate::search::engine::{empty_arc_i64, empty_arc_str, type_matches};
 
-/// 视图条目：只含筛选与排序需要的字段。
-#[derive(Debug, Clone, Default)]
+/// 视图条目：只含筛选与排序需要的字段（全部采用 `Arc` 引用计数切片共享，跨快照增量重建零堆分配）。
+#[derive(Debug, Clone)]
 pub struct ViewEntry {
     pub id: i64,
     /// 显示名（别名优先）的排序名次
     pub name_rank: u32,
-    pub item_type: String,
+    pub item_type: Arc<str>,
     pub is_favorite: bool,
     pub is_missing: bool,
     pub hide_from_all: bool,
-    pub last_used_at: Option<String>,
-    pub created_at: String,
+    pub last_used_at: Option<Arc<str>>,
+    pub created_at: Arc<str>,
     pub fs_created_at: Option<i64>,
     pub fs_modified_at: Option<i64>,
     /// `dirKey(parentDir(path))`
-    pub parent_key: String,
-    pub tag_ids: Vec<i64>,
+    pub parent_key: Arc<str>,
+    pub tag_ids: Arc<[i64]>,
+}
+
+impl Default for ViewEntry {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name_rank: 0,
+            item_type: empty_arc_str(),
+            is_favorite: false,
+            is_missing: false,
+            hide_from_all: false,
+            last_used_at: None,
+            created_at: empty_arc_str(),
+            fs_created_at: None,
+            fs_modified_at: None,
+            parent_key: empty_arc_str(),
+            tag_ids: empty_arc_i64(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +106,7 @@ impl Default for ViewParams {
 }
 
 /// 冻结的最近使用时间：id → 快照值（None = 当时未用过）。
-pub type FrozenKeys = HashMap<i64, Option<String>>;
+pub type FrozenKeys = HashMap<i64, Option<Arc<str>>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ViewPlan {
@@ -242,7 +262,7 @@ pub fn parent_key_of(path: &str) -> String {
 
 // ------------------------------------------------------------------ 筛选加速结构
 
-enum CompiledTagGroup {
+pub(crate) enum CompiledTagGroup {
     Empty,
     One(i64),
     Mask128(u128),
@@ -251,7 +271,7 @@ enum CompiledTagGroup {
 }
 
 impl CompiledTagGroup {
-    fn compile(group: &[i64]) -> Self {
+    pub(crate) fn compile(group: &[i64]) -> Self {
         match group {
             [] => Self::Empty,
             [only] => Self::One(*only),
@@ -280,7 +300,7 @@ impl CompiledTagGroup {
     }
 
     #[inline]
-    fn matches(&self, item_tags: &[i64]) -> bool {
+    pub(crate) fn matches(&self, item_tags: &[i64]) -> bool {
         if item_tags.is_empty() {
             return false;
         }
@@ -302,14 +322,14 @@ impl CompiledTagGroup {
     }
 }
 
-enum MemberSet {
+pub(crate) enum MemberSet {
     Empty,
     Dense(Vec<u64>),
     Sparse(HashSet<i64>),
 }
 
 impl MemberSet {
-    fn build(members: &[i64]) -> Self {
+    pub(crate) fn build(members: &[i64]) -> Self {
         if members.is_empty() {
             return Self::Empty;
         }
@@ -337,7 +357,7 @@ impl MemberSet {
     }
 
     #[inline]
-    fn contains(&self, id: i64) -> bool {
+    pub(crate) fn contains(&self, id: i64) -> bool {
         match self {
             Self::Empty => false,
             Self::Dense(bits) => {
@@ -450,7 +470,7 @@ fn pack_tie(name_rank: u32, ord: u32) -> u64 {
 }
 
 #[inline(always)]
-fn ts_bytes(a: &Option<String>) -> &[u8] {
+fn ts_bytes(a: &Option<Arc<str>>) -> &[u8] {
     a.as_deref().unwrap_or("").as_bytes()
 }
 
@@ -551,7 +571,7 @@ pub fn run_view(
             return false;
         }
         let layer_ok = match &layer_key {
-            Some(k) => &e.parent_key == k,
+            Some(k) => e.parent_key.as_ref() == k.as_str(),
             None => reveal_nested || !e.hide_from_all,
         };
         layer_ok
@@ -754,7 +774,7 @@ pub fn compute_library_stats(
     }
     if dense_ok {
         for v in views {
-            for &t in &v.tag_ids {
+            for &t in v.tag_ids.iter() {
                 if !(0..DENSE_LIMIT).contains(&t) {
                     dense_ok = false;
                     break;
@@ -798,7 +818,7 @@ pub fn compute_library_stats(
             if v.is_missing {
                 stats.missing_ids.push(v.id);
             }
-            match v.tag_ids.as_slice() {
+            match v.tag_ids.as_ref() {
                 [] => {
                     stats.untagged += 1;
                 }
@@ -859,7 +879,7 @@ pub fn compute_library_stats(
             stats.missing_ids.push(v.id);
         }
         credited.clear();
-        for t in &v.tag_ids {
+        for t in v.tag_ids.iter() {
             match owners.get(t) {
                 Some(os) => credited.extend(os),
                 None => credited.push(*t),

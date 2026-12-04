@@ -195,15 +195,61 @@ fn path_key(path: &str) -> String {
     path.replace('/', "\\").to_lowercase()
 }
 
+fn watch_like_pattern(root: &str) -> String {
+    let mut pattern = String::new();
+    for ch in crate::services::cabinet_service::folder_prefix(root).chars() {
+        if matches!(ch, '%' | '_' | '^') {
+            pattern.push('^');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
 /// 库里路径位于 root 下的对象（按 Windows 不区分大小写比较），用于补扫时只采集新文件。
+/// 优先走 `idx_items_path_nocase` 覆盖索引做 O(log N + K) 区间定位（`\` 与 `/` 双前缀，ASCII `'\\'+1 == ']'`、`'/'+1 == '0'`），
+/// 仅当根路径本身混用正反斜杠时回退 `LIKE`。
 fn known_paths_under(conn: &Connection, root: &str) -> Result<HashSet<String>, String> {
     let mut prefix = path_key(root);
     if !prefix.ends_with('\\') {
         prefix.push('\\');
     }
-    let mut stmt = conn.prepare("SELECT path FROM items").map_err(|e| e.to_string())?;
+    let clean = root.trim().trim_end_matches(['\\', '/']);
+    if !clean.is_empty() && !(clean.contains('/') && clean.contains('\\')) {
+        let bs = clean.replace('/', "\\");
+        let fs = clean.replace('\\', "/");
+        let lo_bs = format!("{bs}\\");
+        let hi_bs = format!("{bs}]");
+        let lo_fs = format!("{fs}/");
+        let hi_fs = format!("{fs}0");
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT path FROM items WHERE path >= ?1 COLLATE NOCASE AND path < ?2 COLLATE NOCASE
+                 UNION ALL
+                 SELECT path FROM items WHERE path >= ?3 COLLATE NOCASE AND path < ?4 COLLATE NOCASE",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params![lo_bs, hi_bs, lo_fs, hi_fs], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = HashSet::new();
+        for row in rows {
+            let key = path_key(&row.map_err(|e| e.to_string())?);
+            if key.starts_with(&prefix) {
+                out.insert(key);
+            }
+        }
+        return Ok(out);
+    }
+    let pat = watch_like_pattern(root);
+    let mut stmt = conn
+        .prepare_cached("SELECT path FROM items WHERE replace(path, '/', '\\') LIKE ?1 ESCAPE '^'")
+        .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))
+        .query_map([pat], |r| r.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
     let mut out = HashSet::new();
     for row in rows {
@@ -272,20 +318,28 @@ pub fn ignore_removed_items(conn: &Connection, ids: &[i64]) -> Result<Vec<i64>, 
         return Ok(Vec::new());
     }
     let requested: HashSet<i64> = ids.iter().copied().collect();
-    let mut stmt = conn
-        .prepare("SELECT id, path FROM items")
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-        .map_err(|e| e.to_string())?;
+    let mut seen_desc = HashSet::new();
     let mut descendants = Vec::new();
-    for row in rows {
-        let (id, path) = row.map_err(|e| e.to_string())?;
-        let key = path_key(&path);
-        if !requested.contains(&id)
-            && folders.iter().any(|folder| key != *folder && key_within(&key, folder))
-        {
-            descendants.push(id);
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, path FROM items WHERE replace(path, '/', '\\') LIKE ?1 ESCAPE '^'",
+        )
+        .map_err(|e| e.to_string())?;
+    for folder in &folders {
+        let pat = watch_like_pattern(folder);
+        let rows = stmt
+            .query_map([pat], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (id, path) = row.map_err(|e| e.to_string())?;
+            let key = path_key(&path);
+            if !requested.contains(&id)
+                && key != *folder
+                && key_within(&key, folder)
+                && seen_desc.insert(id)
+            {
+                descendants.push(id);
+            }
         }
     }
     Ok(descendants)
@@ -352,8 +406,8 @@ pub fn restore_ignored_paths(conn: &Connection, paths: &[String]) -> Result<(), 
 /// 清理 root 之下磁盘上已不存在的忽略项（只在 root 在线时调用）。存在性检查在锁外进行。
 fn prune_ignored_under(db: &crate::db::Database, root: &str) -> Result<(), String> {
     let candidates = {
-        let conn = db.get_conn();
-        list_ignored_paths(&conn, Some(root))?
+        let ro = db.query_conn()?;
+        list_ignored_paths(ro.conn(), Some(root))?
     };
     let gone: Vec<String> = candidates
         .into_iter()
@@ -367,8 +421,10 @@ fn prune_ignored_under(db: &crate::db::Database, root: &str) -> Result<(), Strin
 }
 
 fn active_root_path(db: &crate::db::Database, key: RootKey) -> Option<String> {
-    let conn = db.get_conn();
-    active_root_path_conn(&conn, key)
+    match db.query_conn() {
+        Ok(ro) => active_root_path_conn(ro.conn(), key),
+        Err(_) => active_root_path_conn(&db.get_conn(), key),
+    }
 }
 
 /// 对单个监视根做一次全量补扫：遍历（上限 WATCH_SCAN_CAP）后只把库里没有的路径交给 add_items。
@@ -391,8 +447,8 @@ pub fn scan_root(db: &crate::db::Database, key: RootKey) -> Result<AddItemsResul
     }
     prune_ignored_under(db, &root)?;
     let (known, ignored) = {
-        let conn = db.get_conn();
-        (known_paths_under(&conn, &root)?, ignored_keys(&conn)?)
+        let ro = db.query_conn()?;
+        (known_paths_under(ro.conn(), &root)?, ignored_keys(ro.conn())?)
     };
     let fresh: Vec<String> = files
         .into_iter()
@@ -480,8 +536,8 @@ pub fn import_event_paths(
         return Ok(empty_add_result());
     };
     let ignored = {
-        let conn = db.get_conn();
-        ignored_keys(&conn)?
+        let ro = db.query_conn()?;
+        ignored_keys(ro.conn())?
     };
     let files: Vec<String> = expand_event_paths(Path::new(&root), paths, key.include_dirs())
         .into_iter()

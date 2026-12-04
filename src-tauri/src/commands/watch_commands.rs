@@ -5,8 +5,8 @@ use tauri::{AppHandle, Manager, State};
 
 #[tauri::command]
 pub fn get_folder_watch_status(db: State<Database>) -> Result<FolderWatchStatus, String> {
-    let conn = db.get_conn();
-    watch_service::status(&conn)
+    let ro = db.query_conn()?;
+    watch_service::status(ro.conn())
 }
 
 #[tauri::command]
@@ -21,8 +21,8 @@ pub fn set_folder_watch_master(
         watch_service::set_master_enabled(&conn, enabled)?;
     }
     app.state::<FolderWatchHub>().reload(&app);
-    let conn = db.get_conn();
-    watch_service::status(&conn)
+    let ro = db.query_conn()?;
+    watch_service::status(ro.conn())
 }
 
 #[tauri::command]
@@ -41,15 +41,15 @@ pub fn set_folder_watch(
         let _ = watch_service::scan_root(&db, watch_service::RootKey::Item(item_id));
     }
     app.state::<FolderWatchHub>().reload(&app);
-    let conn = db.get_conn();
-    watch_service::status(&conn)
+    let ro = db.query_conn()?;
+    watch_service::status(ro.conn())
 }
 
 /// 忽略名单；under 为某个监视目录时只列其下的项。
 #[tauri::command]
 pub fn list_ignored_paths(db: State<Database>, under: Option<String>) -> Result<Vec<String>, String> {
-    let conn = db.get_conn();
-    watch_service::list_ignored_paths(&conn, under.as_deref())
+    let ro = db.query_conn()?;
+    watch_service::list_ignored_paths(ro.conn(), under.as_deref())
 }
 
 /// 恢复追踪：移出忽略名单后重载监视，随即补扫把它们重新导入。

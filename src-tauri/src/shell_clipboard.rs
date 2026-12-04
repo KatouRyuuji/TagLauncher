@@ -244,19 +244,6 @@ mod win {
     }
 }
 
-/// 解析对象当前路径（按文件ID重定位）；丢失的跳过
-fn existing_paths(conn: &rusqlite::Connection, ids: &[i64]) -> (Vec<String>, usize) {
-    let mut paths = Vec::new();
-    let mut missing = 0;
-    for id in ids {
-        match item_service::resolve_current_path(conn, *id) {
-            Ok(p) if std::path::Path::new(&p).exists() => paths.push(p),
-            _ => missing += 1,
-        }
-    }
-    (paths, missing)
-}
-
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CopyFilesResult {
@@ -264,13 +251,11 @@ pub struct CopyFilesResult {
     pub missing: usize,
 }
 
-/// 「复制文件」：把对象以文件形式放进剪贴板，可直接粘贴到资源管理器或聊天软件
+/// 「复制文件」：把对象以文件形式放进剪贴板，可直接粘贴到资源管理器或聊天软件。
+/// 经只读连接池批量取数并在锁外完成路径校验与卷句柄复用重定位，避免大选集复制时长时间独占全局写锁。
 #[tauri::command(async)]
 pub fn copy_items_as_files(db: State<Database>, ids: Vec<i64>) -> Result<CopyFilesResult, String> {
-    let (paths, missing) = {
-        let conn = db.get_conn();
-        existing_paths(&conn, &ids)
-    };
+    let (paths, missing) = item_service::resolve_existing_paths_batch(&db, &ids)?;
     if paths.is_empty() {
         return Err("所选对象的文件都不存在，无法复制".into());
     }

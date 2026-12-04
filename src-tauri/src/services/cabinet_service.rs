@@ -281,38 +281,109 @@ pub fn remove_items_from_cabinet(
 /// 无子柜的柜走原来的轻量计数（普通柜一次 GROUP BY，关联柜各一次路径前缀计数）；
 /// 只有带子柜的柜才取成员 ID 做并集。供侧栏徽标使用，不做对账与图标补齐。
 pub fn get_cabinet_item_counts(conn: &Connection) -> Result<Vec<(i64, i64)>, String> {
-    let mut counts = own_item_counts(conn)?;
-    let parents: Vec<i64> = {
+    let cabs: Vec<(i64, Option<i64>, Option<String>)> = {
         let mut stmt = conn
-            .prepare("SELECT DISTINCT parent_id FROM cabinets WHERE parent_id IS NOT NULL")
+            .prepare_cached("SELECT id, parent_id, folder_path FROM cabinets")
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |r| r.get::<_, i64>(0))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         rows
     };
-    if parents.is_empty() {
-        return Ok(counts);
+    let valid_ids: std::collections::HashSet<i64> = cabs.iter().map(|(id, _, _)| *id).collect();
+    let mut children_map: std::collections::HashMap<i64, Vec<i64>> =
+        std::collections::HashMap::new();
+    for &(id, parent_id, _) in &cabs {
+        if let Some(pid) = parent_id.filter(|p| valid_ids.contains(p)) {
+            children_map.entry(pid).or_default().push(id);
+        }
     }
-    let mut own: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
-    for parent in parents {
-        let mut union = std::collections::HashSet::new();
-        for cab in subtree_ids(conn, parent)? {
-            if !own.contains_key(&cab) {
-                let ids = own_member_ids(conn, cab)?.0;
-                own.insert(cab, ids);
+    if children_map.is_empty() {
+        return own_item_counts(conn);
+    }
+
+    // 找出所有处于父子关系子树中的文件柜，单趟批量读取全部普通成员 ID，消除 P 次递归 CTE 与 2*K 次单柜查询
+    let mut in_any_subtree: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut subtrees: Vec<(i64, Vec<i64>)> = Vec::with_capacity(children_map.len());
+    for &parent in children_map.keys() {
+        let mut stack = vec![parent];
+        let mut seen = std::collections::HashSet::new();
+        let mut nodes = Vec::new();
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
             }
-            union.extend(own[&cab].iter().copied());
+            nodes.push(cur);
+            in_any_subtree.insert(cur);
+            if let Some(ch) = children_map.get(&cur) {
+                stack.extend(ch.iter().copied());
+            }
         }
-        let n = union.len() as i64;
-        match counts.iter_mut().find(|(id, _)| *id == parent) {
-            Some(entry) => entry.1 = n,
-            None => counts.push((parent, n)),
+        subtrees.push((parent, nodes));
+    }
+
+    let counts = own_item_counts(conn)?;
+    let linked_ids: std::collections::HashSet<i64> = cabs
+        .iter()
+        .filter_map(|(id, _, f)| f.is_some().then_some(*id))
+        .collect();
+    let mut own: std::collections::HashMap<i64, Vec<i64>> =
+        std::collections::HashMap::with_capacity(in_any_subtree.len());
+    {
+        // 纯主键覆盖索引扫描 `cabinet_items(cabinet_id, item_id)`，免除 JOIN 回表
+        let mut stmt = conn
+            .prepare_cached("SELECT cabinet_id, item_id FROM cabinet_items ORDER BY cabinet_id")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let mut cur_cid = i64::MIN;
+        let mut cur_relevant = false;
+        let mut cur_vec: Vec<i64> = Vec::new();
+        while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+            let cid: i64 = r.get(0).map_err(|e| e.to_string())?;
+            if cid != cur_cid {
+                if cur_relevant && !cur_vec.is_empty() {
+                    own.insert(cur_cid, std::mem::take(&mut cur_vec));
+                } else {
+                    cur_vec.clear();
+                }
+                cur_cid = cid;
+                cur_relevant = in_any_subtree.contains(&cid) && !linked_ids.contains(&cid);
+            }
+            if cur_relevant {
+                let iid: i64 = r.get(1).map_err(|e| e.to_string())?;
+                cur_vec.push(iid);
+            }
+        }
+        if cur_relevant && !cur_vec.is_empty() {
+            own.insert(cur_cid, cur_vec);
         }
     }
-    Ok(counts)
+    for (id, _, folder) in &cabs {
+        if in_any_subtree.contains(id) {
+            if let Some(f) = folder {
+                own.insert(*id, ids_under_folder(conn, f)?);
+            }
+        }
+    }
+
+    let mut count_map: std::collections::HashMap<i64, i64> = counts.into_iter().collect();
+    let mut union_buf: Vec<i64> = Vec::new();
+    for (parent, nodes) in subtrees {
+        union_buf.clear();
+        for cab in nodes {
+            if let Some(ids) = own.get(&cab) {
+                union_buf.extend_from_slice(ids);
+            }
+        }
+        union_buf.sort_unstable();
+        union_buf.dedup();
+        count_map.insert(parent, union_buf.len() as i64);
+    }
+    let mut out: Vec<(i64, i64)> = count_map.into_iter().collect();
+    out.sort_unstable_by_key(|(id, _)| *id);
+    Ok(out)
 }
 
 /// 仅本柜成员计数（不含子柜）。
@@ -343,6 +414,108 @@ fn own_item_counts(conn: &Connection) -> Result<Vec<(i64, i64)>, String> {
         counts.push((cabinet_id, count));
     }
     Ok(counts)
+}
+
+/// 钉住视图专用：获取文件柜成员总数及按默认顺序排前 `limit` 条的项目，避免在大关联柜/大父柜下水合数万条被截断的对象。
+pub fn get_cabinet_items_limited(
+    conn: &Connection,
+    cabinet_id: i64,
+    include_descendants: bool,
+    limit: usize,
+) -> Result<(usize, Vec<ItemWithTags>), String> {
+    const COLUMNS: &str = crate::services::item_service::ITEM_COLS_I;
+    const ORDER: &str = "ORDER BY i.is_favorite DESC, i.last_used_at DESC NULLS LAST, i.name";
+    if include_descendants && has_children(conn, cabinet_id)? {
+        let (ids, _) = cabinet_member_ids(conn, cabinet_id, true)?;
+        let total = ids.len();
+        if total == 0 || limit == 0 {
+            return Ok((total, Vec::new()));
+        }
+        if total <= limit {
+            let mut items = crate::services::item_service::get_items_by_ids(conn, &ids)?;
+            sort_like_cabinet(&mut items);
+            return Ok((total, items));
+        }
+        let mut top_items: Vec<Item> = Vec::with_capacity(limit * 2);
+        for chunk in ids.chunks(crate::services::item_service::IN_CHUNK) {
+            let ph = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT {COLUMNS} FROM items i WHERE i.id IN ({ph}) {ORDER} LIMIT {limit}");
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let params: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+            let part = stmt
+                .query_map(params.as_slice(), item_from_row)
+                .map_err(|e| e.to_string())?
+                .filter_map(crate::services::item_service::skip_err_with_log("get_cabinet_items_limited"));
+            top_items.extend(part);
+        }
+        top_items.sort_by(|a, b| {
+            b.is_favorite
+                .cmp(&a.is_favorite)
+                .then_with(|| match (&a.last_used_at, &b.last_used_at) {
+                    (Some(x), Some(y)) => y.cmp(x),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                })
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        top_items.truncate(limit);
+        return Ok((total, tag_service::items_with_tags(conn, top_items)?));
+    }
+
+    match linked_folder(conn, cabinet_id)? {
+        Some(folder) => {
+            let pat = like_pattern(&folder);
+            let total: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM items WHERE {UNDER_FOLDER}"),
+                    [&pat],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if total == 0 || limit == 0 {
+                return Ok((total as usize, Vec::new()));
+            }
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {COLUMNS} FROM items i WHERE {} {ORDER} LIMIT ?2",
+                    UNDER_FOLDER.replace("path", "i.path")
+                ))
+                .map_err(|e| e.to_string())?;
+            let items: Vec<Item> = stmt
+                .query_map(params![pat, limit as i64], item_from_row)
+                .map_err(|e| e.to_string())?
+                .filter_map(crate::services::item_service::skip_err_with_log("get_cabinet_items_limited"))
+                .collect();
+            Ok((total as usize, tag_service::items_with_tags(conn, items)?))
+        }
+        None => {
+            let total: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM cabinet_items WHERE cabinet_id = ?1",
+                    [cabinet_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if total == 0 || limit == 0 {
+                return Ok((total as usize, Vec::new()));
+            }
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {COLUMNS} FROM items i
+                     INNER JOIN cabinet_items ci ON i.id = ci.item_id
+                     WHERE ci.cabinet_id = ?1 {ORDER} LIMIT ?2"
+                ))
+                .map_err(|e| e.to_string())?;
+            let items: Vec<Item> = stmt
+                .query_map(params![cabinet_id, limit as i64], item_from_row)
+                .map_err(|e| e.to_string())?
+                .filter_map(crate::services::item_service::skip_err_with_log("get_cabinet_items_limited"))
+                .collect();
+            Ok((total as usize, tag_service::items_with_tags(conn, items)?))
+        }
+    }
 }
 
 /// 获取文件柜内的所有项目：关联柜按路径取文件夹下的全部对象，普通柜取 cabinet_items 成员；
@@ -452,6 +625,49 @@ pub fn path_under(path: &str, prefix: &str) -> bool {
         .starts_with(&prefix.to_lowercase())
 }
 
+/// 利用 `idx_items_path_nocase` 双分隔符前缀区间索引快速捞取关联目录下的对象 ID（对非混合分隔符路径免全表扫描）。
+fn ids_under_folder(conn: &Connection, folder: &str) -> Result<Vec<i64>, String> {
+    let clean = folder.trim().trim_end_matches(['\\', '/']);
+    if !clean.is_empty() && !(clean.contains('/') && clean.contains('\\')) {
+        let bs = clean.replace('/', "\\");
+        let fs = clean.replace('\\', "/");
+        let lo_bs = format!("{bs}\\");
+        let hi_bs = format!("{bs}]");
+        let lo_fs = format!("{fs}/");
+        let hi_fs = format!("{fs}0");
+        let pfx = folder_prefix(folder);
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, path FROM items WHERE path >= ?1 COLLATE NOCASE AND path < ?2 COLLATE NOCASE
+                 UNION ALL
+                 SELECT id, path FROM items WHERE path >= ?3 COLLATE NOCASE AND path < ?4 COLLATE NOCASE",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![lo_bs, hi_bs, lo_fs, hi_fs], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, p) = row.map_err(|e| e.to_string())?;
+            if path_under(&p, &pfx) {
+                out.push(id);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        return Ok(out);
+    }
+    let mut stmt = conn
+        .prepare_cached(&format!("SELECT id FROM items WHERE {UNDER_FOLDER}"))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([like_pattern(folder)], |r| r.get::<_, i64>(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
 fn like_pattern(folder: &str) -> String {
     let mut pattern = String::new();
     for ch in folder_prefix(folder).chars() {
@@ -472,23 +688,82 @@ pub fn cabinet_member_ids(
     cabinet_id: i64,
     include_descendants: bool,
 ) -> Result<(Vec<i64>, Option<String>), String> {
-    let (own, folder) = own_member_ids(conn, cabinet_id)?;
-    if !include_descendants || !has_children(conn, cabinet_id)? {
-        return Ok((own, folder));
+    if !include_descendants {
+        return own_member_ids(conn, cabinet_id);
     }
-    let mut seen: std::collections::HashSet<i64> = own.iter().copied().collect();
-    let mut ids = own;
-    for cab in subtree_ids(conn, cabinet_id)? {
-        if cab == cabinet_id {
-            continue;
+    // 单次递归 CTE 同时取出子树全部柜 ID 与关联文件夹，免除 2*K+2 次逐柜 SQL 往返
+    let sub_cabs: Vec<(i64, Option<String>)> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "WITH RECURSIVE sub(id) AS (
+                    SELECT ?1
+                    UNION
+                    SELECT c.id FROM cabinets c JOIN sub s ON c.parent_id = s.id
+                 )
+                 SELECT c.id, c.folder_path FROM cabinets c JOIN sub s ON c.id = s.id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([cabinet_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        rows
+    };
+    if sub_cabs.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    if sub_cabs.len() == 1 {
+        return own_member_ids(conn, cabinet_id);
+    }
+    let root_folder = sub_cabs
+        .iter()
+        .find(|(id, _)| *id == cabinet_id)
+        .and_then(|(_, f)| f.clone());
+    let mut normal_cabs = Vec::with_capacity(sub_cabs.len());
+    let mut linked_folders = Vec::new();
+    for (cid, folder) in sub_cabs {
+        match folder {
+            Some(f) => linked_folders.push(f),
+            None => normal_cabs.push(cid),
         }
-        for id in own_member_ids(conn, cab)?.0 {
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = Vec::new();
+    for chunk in normal_cabs.chunks(crate::services::item_service::IN_CHUNK) {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT DISTINCT item_id FROM cabinet_items WHERE cabinet_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let params: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let rows = stmt
+            .query_map(params.as_slice(), |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            let id = r.map_err(|e| e.to_string())?;
             if seen.insert(id) {
                 ids.push(id);
             }
         }
     }
-    Ok((ids, folder))
+    for f in linked_folders {
+        let mut stmt = conn
+            .prepare_cached(&format!("SELECT id FROM items WHERE {UNDER_FOLDER}"))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([like_pattern(&f)], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            let id = r.map_err(|e| e.to_string())?;
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+    }
+    Ok((ids, root_folder))
 }
 
 fn own_member_ids(
@@ -561,8 +836,16 @@ pub fn bound_folders(conn: &Connection) -> Result<Vec<(i64, String)>, String> {
 pub fn folder_state(folder: &str) -> &'static str {
     let path = std::path::Path::new(folder);
     if path.is_dir() {
-        "ok"
-    } else if path.ancestors().last().is_some_and(|root| root.exists()) {
+        return "ok";
+    }
+    #[cfg(not(windows))]
+    {
+        let posix = folder.replace('\\', "/");
+        if std::path::Path::new(&posix).is_dir() {
+            return "ok";
+        }
+    }
+    if path.ancestors().last().is_some_and(|root| root.exists()) {
         "missing"
     } else {
         "offline"
@@ -596,7 +879,18 @@ pub fn set_cabinet_folder(
                 return Err("该文件柜包含子柜；关联文件夹的文件柜只能在最底层，请先移走子柜".to_string());
             }
             let normalized = normalize_folder(folder);
-            if normalized.is_empty() || !std::path::Path::new(&normalized).is_dir() {
+            let exists_dir = {
+                #[cfg(windows)]
+                {
+                    std::path::Path::new(&normalized).is_dir()
+                }
+                #[cfg(not(windows))]
+                {
+                    std::path::Path::new(&normalized).is_dir()
+                        || std::path::Path::new(folder.trim()).is_dir()
+                }
+            };
+            if normalized.is_empty() || !exists_dir {
                 return Err(format!("文件夹不存在或不可访问：{}", folder.trim()));
             }
             tx.execute(

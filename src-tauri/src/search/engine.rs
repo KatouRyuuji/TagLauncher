@@ -323,19 +323,63 @@ pub fn build_text(raw: &str) -> Text {
     }
 }
 
-/// 索引条目：一个对象的搜索字段。标签字段按标签名共享（`Arc`）。
+pub fn empty_arc_str() -> Arc<str> {
+    use std::sync::OnceLock;
+    static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::<str>::from("")))
+}
+
+pub fn empty_arc_i64() -> Arc<[i64]> {
+    use std::sync::OnceLock;
+    static EMPTY_IDS: OnceLock<Arc<[i64]>> = OnceLock::new();
+    Arc::clone(EMPTY_IDS.get_or_init(|| Arc::from([] as [i64; 0])))
+}
+
+fn empty_arc_tags() -> Arc<[Arc<Text>]> {
+    use std::sync::OnceLock;
+    static EMPTY_TAGS: OnceLock<Arc<[Arc<Text>]>> = OnceLock::new();
+    Arc::clone(EMPTY_TAGS.get_or_init(|| Arc::from([] as [Arc<Text>; 0])))
+}
+
+/// 常用 9 种内置对象类型共享单例 `Arc<str>`，消除 50,000 条目重复堆分配。
+pub fn intern_item_type(raw: &str) -> Arc<str> {
+    use std::sync::OnceLock;
+    static KNOWN: OnceLock<[(&'static str, Arc<str>); 9]> = OnceLock::new();
+    let table = KNOWN.get_or_init(|| {
+        [
+            ("folder", Arc::from("folder")),
+            ("image", Arc::from("image")),
+            ("audio", Arc::from("audio")),
+            ("video", Arc::from("video")),
+            ("text", Arc::from("text")),
+            ("document", Arc::from("document")),
+            ("exe", Arc::from("exe")),
+            ("bat", Arc::from("bat")),
+            ("ps1", Arc::from("ps1")),
+        ]
+    });
+    for (k, v) in table {
+        if *k == raw {
+            return Arc::clone(v);
+        }
+    }
+    Arc::from(raw)
+}
+
+/// 索引条目：一个对象的搜索字段。字符串与标签切片全部采用 `Arc` 引用计数共享，支持 O(1) 零拷贝跨快照增量复用。
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub id: i64,
     pub is_favorite: bool,
     pub is_missing: bool,
-    pub item_type: String,
+    pub item_type: Arc<str>,
     pub(crate) name: Arc<Text>,
     pub(crate) alias: Option<Arc<Text>>,
-    pub(crate) path_without_drive: String,
-    pub(crate) tags: Vec<Arc<Text>>,
-    pub(crate) note: String,
+    pub(crate) path_without_drive: Arc<str>,
+    pub(crate) tags: Arc<[Arc<Text>]>,
+    pub(crate) note: Arc<str>,
     pub(crate) note_bloom: u64,
+    pub(crate) fp: u64,
 }
 
 /// 构建条目所需的原始字段。
@@ -362,6 +406,38 @@ fn strip_drive(path: &str) -> &str {
     }
 }
 
+fn compute_entry_fingerprint(
+    id: i64,
+    name: &Text,
+    alias: Option<&Text>,
+    path_without_drive: &str,
+    note: &str,
+    tags: &[Arc<Text>],
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&id.to_le_bytes());
+    mix(name.name.as_bytes());
+    if let Some(a) = alias {
+        mix(a.name.as_bytes());
+    } else {
+        mix(&[0]);
+    }
+    mix(path_without_drive.as_bytes());
+    mix(note.as_bytes());
+    for t in tags {
+        mix(t.name.as_bytes());
+    }
+    h
+}
+
 impl Entry {
     /// `text_of`：按原文取（可缓存的）字段，名称/别名/标签共用同一缓存。
     pub fn build(
@@ -370,20 +446,56 @@ impl Entry {
         text_of: &mut dyn FnMut(&str) -> Arc<Text>,
     ) -> Entry {
         let alias = src.alias.map(js_trim).filter(|a| !a.is_empty());
-        let note = normalize(src.note.unwrap_or(""));
-        let note_bloom = byte_bigram_bloom(note.as_bytes());
+        let raw_note = src.note.map(js_trim).unwrap_or("");
+        let (note, note_bloom) = if raw_note.is_empty() {
+            (empty_arc_str(), 0)
+        } else {
+            let norm = raw_note.to_lowercase();
+            let bloom = byte_bigram_bloom(norm.as_bytes());
+            (Arc::<str>::from(norm), bloom)
+        };
+        let stripped = js_trim(strip_drive(src.path));
+        let path_without_drive = if stripped.is_empty() {
+            empty_arc_str()
+        } else {
+            Arc::<str>::from(stripped.to_lowercase())
+        };
+        let tags_arc = if tags.is_empty() {
+            empty_arc_tags()
+        } else {
+            Arc::<[Arc<Text>]>::from(tags)
+        };
+        let name_t = text_of(src.name);
+        let alias_t = alias.map(|a| text_of(a));
+        let fp = compute_entry_fingerprint(
+            src.id,
+            &name_t,
+            alias_t.as_deref(),
+            &path_without_drive,
+            &note,
+            &tags_arc,
+        );
         Entry {
             id: src.id,
             is_favorite: src.is_favorite,
             is_missing: src.is_missing,
-            item_type: src.item_type.to_string(),
-            name: text_of(src.name),
-            alias: alias.map(|a| text_of(a)),
-            path_without_drive: normalize(strip_drive(src.path)),
-            tags,
+            item_type: intern_item_type(src.item_type),
+            name: name_t,
+            alias: alias_t,
+            path_without_drive,
+            tags: tags_arc,
             note,
             note_bloom,
+            fp,
         }
+    }
+
+    #[inline]
+    pub(crate) fn with_flags(&self, is_favorite: bool, is_missing: bool) -> Entry {
+        let mut out = self.clone();
+        out.is_favorite = is_favorite;
+        out.is_missing = is_missing;
+        out
     }
 
     #[inline]
@@ -407,7 +519,7 @@ impl Entry {
         if let Some(alias) = &self.alias {
             f(alias, false);
         }
-        for tag in &self.tags {
+        for tag in self.tags.iter() {
             f(tag, true);
         }
     }
@@ -426,30 +538,10 @@ impl Entry {
         }
     }
 
-    /// 计算此条目全部「影响加速表候选集」的文本指纹（忽略 `last_used_at`、`is_favorite`、`is_missing` 等纯元数据变更）。
+    /// 返回预计算的「影响加速表候选集」文本指纹（O(1) 寄存器读取，忽略纯元数据变更）。
+    #[inline]
     pub(crate) fn searchable_fingerprint(&self) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut mix = |bytes: &[u8]| {
-            for &b in bytes {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            h ^= 0xff;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        };
-        mix(&self.id.to_le_bytes());
-        mix(self.name.name.as_bytes());
-        if let Some(a) = &self.alias {
-            mix(a.name.as_bytes());
-        } else {
-            mix(&[0]);
-        }
-        mix(self.path_without_drive.as_bytes());
-        mix(self.note.as_bytes());
-        for t in &self.tags {
-            mix(t.name.as_bytes());
-        }
-        h
+        self.fp
     }
 }
 
@@ -1065,7 +1157,7 @@ fn score_tag(
     memo: &mut FastMap<(usize, u16), u8>,
 ) -> u8 {
     let mut best = 0;
-    for t in &e.tags {
+    for t in e.tags.iter() {
         let s = score_arc_text(t, term, strict, memo);
         if s == 2 {
             return 2;
@@ -1282,10 +1374,9 @@ impl Text {
 impl Entry {
     /// 条目自身的堆上占用（不含共享的名称/标签字段）。
     pub fn heap_bytes(&self) -> usize {
-        self.item_type.capacity()
-            + self.path_without_drive.capacity()
-            + self.note.capacity()
-            + self.tags.capacity() * std::mem::size_of::<Arc<Text>>()
+        self.path_without_drive.len()
+            + self.note.len()
+            + self.tags.len() * std::mem::size_of::<Arc<Text>>()
     }
 }
 

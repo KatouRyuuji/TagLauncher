@@ -367,8 +367,8 @@ pub fn relocate_missing(
     let scoped = roots.is_some();
     let scan_roots = item_service::resolve_scan_roots(roots.as_deref())?;
     let rows = {
-        let conn = db.get_conn();
-        item_service::read_missing_signatures(&conn)?
+        let ro = db.query_conn()?;
+        item_service::read_missing_signatures(ro.conn())?
     };
     if rows.is_empty() {
         return Ok(RelocateScanResult { candidates: Vec::new() });
@@ -456,8 +456,8 @@ pub fn confirm_signature_relocations(
     let found: Vec<(i64, String)> = choices.into_iter().map(|c| (c.id, c.path)).collect();
     // 计划阶段含路径 metadata 与签名 IO：先放下 DB 连接，完成后再取连接做条件式回写。
     let rows = {
-        let conn = db.get_conn();
-        item_service::read_missing_signatures(&conn)?
+        let ro = db.query_conn()?;
+        item_service::read_missing_signatures(ro.conn())?
     };
     let writes = item_service::plan_signature_relocations(&rows, &found);
     let conn = db.get_conn();

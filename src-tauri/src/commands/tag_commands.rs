@@ -5,8 +5,8 @@ use tauri::State;
 
 #[tauri::command]
 pub fn get_tags(db: State<Database>) -> Result<Vec<Tag>, String> {
-    let conn = db.get_conn();
-    tag_service::get_tags(&conn)
+    let ro = db.query_conn()?;
+    tag_service::get_tags(ro.conn())
 }
 
 #[tauri::command]
@@ -53,8 +53,8 @@ pub struct TagRelationDto {
 
 #[tauri::command]
 pub fn get_tag_relations(db: State<Database>) -> Result<Vec<TagRelationDto>, String> {
-    let conn = db.get_conn();
-    Ok(tag_service::get_tag_relations(&conn)?
+    let ro = db.query_conn()?;
+    Ok(tag_service::get_tag_relations(ro.conn())?
         .into_iter()
         .map(|(parent_id, child_id)| TagRelationDto { parent_id, child_id })
         .collect())

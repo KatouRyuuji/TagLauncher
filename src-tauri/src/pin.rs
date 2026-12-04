@@ -1592,6 +1592,7 @@ pub struct PinItems {
 }
 
 /// 钉住视图内容：柜含全部子柜（F16 默认口径）、标签含全部子标签；排序同文件柜视图。
+/// 直接在 SQLite 层下推 `ORDER BY ... LIMIT 500` 与去重计数，免除为 15k~30k 对象全量分块水合后再丢弃。
 pub fn load_items(
     conn: &rusqlite::Connection,
     source: Option<PinSource>,
@@ -1605,7 +1606,7 @@ pub fn load_items(
             items: Vec::new(),
         });
     };
-    let (title, mut items) = match src {
+    let (title, total, items) = match src {
         PinSource::Cabinet(id) => {
             let cabinets = cabinet_service::get_cabinets(conn)?;
             if !cabinets.iter().any(|c| c.id == id) {
@@ -1617,7 +1618,9 @@ pub fn load_items(
                 });
             }
             let title = cabinet_path(&cabinets, id);
-            (title, cabinet_service::get_cabinet_items(conn, id, true)?)
+            let (total, items) =
+                cabinet_service::get_cabinet_items_limited(conn, id, true, PIN_ITEMS_LIMIT)?;
+            (title, total, items)
         }
         PinSource::Tag(id) => {
             let name: Option<String> = conn
@@ -1633,25 +1636,38 @@ pub fn load_items(
             };
             let tags = tag_service::expand_with_descendants(conn, &[id])?;
             let placeholders = tags.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT DISTINCT item_id FROM item_tags WHERE tag_id IN ({placeholders})"
-                ))
-                .map_err(|e| e.to_string())?;
             let params: Vec<&dyn rusqlite::ToSql> =
                 tags.iter().map(|t| t as &dyn rusqlite::ToSql).collect();
-            let ids: Vec<i64> = stmt
-                .query_map(params.as_slice(), |r| r.get(0))
-                .map_err(|e| e.to_string())?
-                .filter_map(|r| r.ok())
-                .collect();
-            let mut items = item_service::get_items_by_ids(conn, &ids)?;
-            cabinet_service::sort_like_cabinet(&mut items);
-            (name, items)
+            // 走覆盖索引 `idx_item_tags_tag_item` 物化候选 ID 并单趟窗口统计总数 + 取 Top-500 轻量排序键，免除全表 50k 宽行扫描
+            let sql = format!(
+                "WITH matched(id) AS MATERIALIZED (
+                     SELECT DISTINCT item_id FROM item_tags WHERE tag_id IN ({placeholders})
+                 )
+                 SELECT COUNT(*) OVER(), i.id
+                 FROM matched m
+                 JOIN items i ON i.id = m.id
+                 ORDER BY i.is_favorite DESC, i.last_used_at DESC NULLS LAST, i.name
+                 LIMIT {PIN_ITEMS_LIMIT}"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let mut total = 0usize;
+            let mut top_ids: Vec<i64> = Vec::with_capacity(PIN_ITEMS_LIMIT.min(64));
+            let rows = stmt
+                .query_map(params.as_slice(), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (cnt, iid) = row.map_err(|e| e.to_string())?;
+                total = cnt.max(0) as usize;
+                top_ids.push(iid);
+            }
+            if top_ids.is_empty() {
+                (name, 0, Vec::new())
+            } else {
+                let hydrated = item_service::get_items_by_ids(conn, &top_ids)?;
+                (name, total, hydrated)
+            }
         }
     };
-    let total = items.len();
-    items.truncate(PIN_ITEMS_LIMIT);
     Ok(PinItems {
         source,
         title: Some(title),
@@ -1861,9 +1877,47 @@ pub fn pin_diag(app: AppHandle) -> PinDiag {
 }
 
 #[tauri::command(async)]
-pub fn pin_items(db: tauri::State<Database>) -> Result<PinItems, String> {
-    let ro = db.read_conn()?;
-    load_items(ro.conn(), settings().source)
+pub fn pin_items(
+    app: AppHandle,
+    db: tauri::State<Database>,
+    index: tauri::State<crate::services::search_index::SearchIndex>,
+) -> Result<PinItems, String> {
+    let source = settings().source;
+    let Some(src) = source else {
+        return Ok(PinItems {
+            source,
+            title: None,
+            total: 0,
+            items: Vec::new(),
+        });
+    };
+    if let Ok((epoch, groups)) = crate::services::synonym_service::read_synonyms_cached(&app) {
+        index.sync_synonyms_epoch(epoch, &groups);
+    }
+    let loader = || crate::services::synonym_service::read_synonyms(&app).unwrap_or_default();
+    let resolved = match src {
+        PinSource::Tag(id) => index.pin_tag_items_db(&db, id, PIN_ITEMS_LIMIT, &loader)?,
+        PinSource::Cabinet(id) => index.pin_cabinet_items_db(&db, id, PIN_ITEMS_LIMIT, &loader)?,
+    };
+    let mut out = match resolved {
+        Some((title, total, items)) => PinItems {
+            source,
+            title: Some(title),
+            total,
+            items,
+        },
+        None => PinItems {
+            source,
+            title: None,
+            total: 0,
+            items: Vec::new(),
+        },
+    };
+    if !out.items.is_empty() {
+        crate::services::icon_service::fill_cached_auto_visuals_fast(&app, &mut out.items);
+        crate::services::asset_scope::allow_items_for_cards(&app, &out.items);
+    }
+    Ok(out)
 }
 
 #[tauri::command]

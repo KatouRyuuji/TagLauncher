@@ -378,7 +378,7 @@ fn item_watch_hides_nested_files_but_not_the_root() {
         stmt.query_map([], |r| {
             Ok(ViewEntry {
                 id: r.get(0)?,
-                item_type: r.get(1)?,
+                item_type: r.get::<_, String>(1)?.into(),
                 hide_from_all: r.get::<_, i64>(2)? != 0,
                 created_at: "2026-01-01".into(),
                 ..ViewEntry::default()

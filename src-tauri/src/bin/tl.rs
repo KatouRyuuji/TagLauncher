@@ -131,12 +131,13 @@ fn run(args: CliArgs) -> Result<(), String> {
         Cmd::Search { query, type_filter, limit } => {
             let db = cli::open_db()?;
             let ro = db.query_conn()?;
-            let mut items = search_service::search_items(ro.conn(), &query, &[])?;
+            let items = search_service::search_items_limited(
+                ro.conn(),
+                &query,
+                type_filter.as_deref(),
+                Some(limit),
+            )?;
             drop(ro);
-            if let Some(t) = type_filter {
-                items.retain(|it| it.item.item_type == t);
-            }
-            items.truncate(limit);
             print_items(&items, json)?;
         }
         Cmd::List { limit } => {
@@ -200,7 +201,7 @@ fn run(args: CliArgs) -> Result<(), String> {
                 Ok(id) => id,
                 Err(_) => {
                     let ro = db.query_conn()?;
-                    let items = search_service::search_items(ro.conn(), &target, &[])?;
+                    let items = search_service::search_items_limited(ro.conn(), &target, None, Some(1))?;
                     items
                         .first()
                         .map(|it| it.item.id)

@@ -72,14 +72,11 @@ fn registered_preview_owner(
     if has_relative_segment(trimmed) {
         return Err("只能预览库内已登记对象及其子路径".to_string());
     }
-    let owner = {
-        let ro = db.read_conn()?;
-        index.registered_preview_owner(
-            ro.conn(),
-            trimmed,
-            &synonym_service::read_synonyms_standalone,
-        )?
-    };
+    let owner = index.registered_preview_owner_db(
+        db,
+        trimmed,
+        &synonym_service::read_synonyms_standalone,
+    )?;
     owner.ok_or_else(|| "只能预览库内已登记对象及其子路径".to_string())
 }
 

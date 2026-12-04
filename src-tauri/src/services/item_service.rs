@@ -1550,6 +1550,147 @@ pub fn apply_reconcile(conn: &Connection, writes: &[ReconcileWrite]) -> Result<(
     Ok(())
 }
 
+/// 批量取对象当前有效路径（供「复制文件」等大选集操作使用）：
+/// ① 通过只读 `query_pool` 按 500 分块读取快照；② 在数据库锁外复用单个 `FileResolver` 核验/重定位；
+/// ③ 仅当存在状态愈合、重定位或新发现丢失时，才短暂获取一次写连接在单事务里按 CAS 守卫批量回写。
+pub fn resolve_existing_paths_batch(
+    db: &crate::db::Database,
+    ids: &[i64],
+) -> Result<(Vec<String>, usize), String> {
+    if ids.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let mut row_map: std::collections::HashMap<i64, (String, Option<i64>, Option<String>, i64)> =
+        std::collections::HashMap::with_capacity(ids.len());
+    {
+        let ro = db.query_conn()?;
+        let mut unique = ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        for chunk in unique.chunks(IN_CHUNK) {
+            let ph = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT id, path, volume_serial, file_id, is_missing FROM items WHERE id IN ({ph})"
+            );
+            let mut stmt = ro.conn().prepare(&sql).map_err(|e| e.to_string())?;
+            let params: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+            let rows = stmt
+                .query_map(params.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        (
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ),
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows.flatten() {
+                row_map.insert(r.0, r.1);
+            }
+        }
+    }
+
+    enum Patch {
+        ClearMissing { id: i64, path: String },
+        Relocate { id: i64, old_path: String, new_path: String, new_name: String },
+        MarkMissing { id: i64, path: String },
+    }
+
+    let mut paths = Vec::with_capacity(ids.len());
+    let mut missing = 0usize;
+    let mut patches: Vec<Patch> = Vec::new();
+    let mut resolver = file_identity::FileResolver::default();
+
+    for &id in ids {
+        let Some((path, vol, fid, is_missing)) = row_map.get(&id).cloned() else {
+            missing += 1;
+            continue;
+        };
+        let identity = row_identity(vol, fid);
+        match path_presence(&path) {
+            PathPresence::Present => match identity {
+                Some(idn) if file_identity::get_identity(&path) != Some(idn) => {}
+                _ => {
+                    if is_missing != 0 {
+                        patches.push(Patch::ClearMissing { id, path: path.clone() });
+                    }
+                    paths.push(path);
+                    continue;
+                }
+            },
+            PathPresence::Indeterminate => {
+                if std::path::Path::new(&path).exists() {
+                    paths.push(path);
+                } else {
+                    missing += 1;
+                }
+                continue;
+            }
+            PathPresence::Absent => {}
+        }
+
+        let mut relocated_ok = None;
+        if let Some(idn) = identity {
+            if let Some(found) = resolver.resolve(idn, &path) {
+                if let Some(new_path) = accepted_relocate_path(&found) {
+                    if std::path::Path::new(&new_path).exists() {
+                        patches.push(Patch::Relocate {
+                            id,
+                            old_path: path.clone(),
+                            new_name: get_name(&new_path),
+                            new_path: new_path.clone(),
+                        });
+                        relocated_ok = Some(new_path);
+                    }
+                }
+            }
+        }
+        if let Some(np) = relocated_ok {
+            paths.push(np);
+        } else {
+            if is_missing == 0 && path_presence(&path) == PathPresence::Absent {
+                patches.push(Patch::MarkMissing { id, path });
+            }
+            missing += 1;
+        }
+    }
+
+    if !patches.is_empty() && crate::db::ensure_writes_allowed().is_ok() {
+        let conn = db.get_conn();
+        if let Ok(tx) = crate::db::write_tx(&conn) {
+            for p in patches {
+                match p {
+                    Patch::ClearMissing { id, path } => {
+                        let _ = tx.execute(
+                            "UPDATE items SET is_missing = 0 WHERE id = ?1 AND path = ?2",
+                            params![id, path],
+                        );
+                    }
+                    Patch::Relocate { id, old_path, new_path, new_name } => {
+                        let _ = tx.execute(
+                            "UPDATE items SET path = ?1, name = ?2, is_missing = 0 WHERE id = ?3 AND path = ?4",
+                            params![new_path, new_name, id, old_path],
+                        );
+                    }
+                    Patch::MarkMissing { id, path } => {
+                        let _ = tx.execute(
+                            "UPDATE items SET is_missing = 1 WHERE id = ?1 AND path = ?2",
+                            params![id, path],
+                        );
+                    }
+                }
+            }
+            let _ = tx.commit();
+        };
+    }
+
+    Ok((paths, missing))
+}
+
 /// 取对象当前真实路径（用于启动 / 打开所在文件夹）：
 /// 路径有效直接返回；失效则用文件ID重定位并持久化新路径；彻底找不到则标记失效并返回错误。
 pub fn resolve_current_path(conn: &Connection, id: i64) -> Result<String, String> {

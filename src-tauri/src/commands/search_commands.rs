@@ -109,7 +109,7 @@ pub struct QuickSearchResult {
     /// 索引里的对象总数（输入框占位提示用）
     pub indexed: usize,
     pub items: Vec<QuickHit>,
-    /// 后端本命令耗时（毫秒）：开连接 + 搜索 + 从内存组装对象。始终采集，不作行为开关。
+    /// 后端本命令耗时（毫秒）：新鲜度核对 + 搜索 + 从内存组装对象。始终采集，不作行为开关。
     pub rust_ms: f64,
     /// `search_unlocked`（打分与排序）耗时。
     pub rust_search_ms: f64,
@@ -118,7 +118,7 @@ pub struct QuickSearchResult {
 }
 
 /// 快速窗搜索：只返回前 `limit`（默认 50）条对象。空查询 = 默认排序（收藏 → 最近使用 → 名称）的前若干项。
-/// 结果从无锁内存索引快照组装并直出已缓存图标，不再每次按键走 SQLite 或逐项发图标 IPC。
+/// 结果从无锁内存索引快照组装并直出已缓存图标，不再长持 `read_conn` 或逐项发图标 IPC。
 #[tauri::command(async)]
 pub fn quick_search(
     app: AppHandle,
@@ -140,10 +140,7 @@ pub fn quick_search(
         hide_missing: hide_missing.unwrap_or(false),
     };
     let loader = sync_and_loader(&app, &index);
-    let mut page = {
-        let ro = db.read_conn()?;
-        index.search_page(ro.conn(), &params, limit.unwrap_or(50), &loader)?
-    };
+    let mut page = index.search_page_db(&db, &params, limit.unwrap_or(50), &loader)?;
     if !page.items.is_empty() {
         icon_service::fill_cached_auto_visuals_fast(&app, &mut page.items);
         crate::services::asset_scope::allow_items_for_cards(&app, &page.items);
@@ -166,8 +163,7 @@ pub fn search_warm(
     index: State<SearchIndex>,
 ) -> Result<IndexStats, String> {
     let loader = sync_and_loader(&app, &index);
-    let ro = db.read_conn()?;
-    index.warm(ro.conn(), &loader)?;
+    index.warm_db(&db, &loader)?;
     Ok(index.stats())
 }
 
@@ -234,10 +230,7 @@ pub fn view_query(
 ) -> Result<ViewResponse, String> {
     let loader = sync_and_loader(&app, &index);
     let req = view_request(&db, args)?;
-    let mut resp = {
-        let ro = db.read_conn()?;
-        index.view_with_first_page(ro.conn(), &req, &loader, VIEW_FIRST_PAGE)?
-    };
+    let mut resp = index.view_with_first_page_db(&db, &req, &loader, VIEW_FIRST_PAGE)?;
     if !resp.items.is_empty() {
         icon_service::fill_cached_auto_visuals_fast(&app, &mut resp.items);
         crate::services::asset_scope::allow_items_for_cards(&app, &resp.items);
@@ -256,8 +249,7 @@ pub fn view_typeahead(
 ) -> Result<Option<i64>, String> {
     let loader = sync_and_loader(&app, &index);
     let req = view_request(&db, args)?;
-    let ro = db.read_conn()?;
-    index.typeahead(ro.conn(), &req, &text, &loader)
+    index.typeahead_db(&db, &req, &text, &loader)
 }
 
 fn view_request(db: &Database, args: ViewQueryArgs) -> Result<ViewRequest, String> {
@@ -309,8 +301,7 @@ pub fn library_stats(
     tag_groups: Vec<(i64, Vec<i64>)>,
 ) -> Result<LibraryStats, String> {
     let loader = sync_and_loader(&app, &index);
-    let ro = db.read_conn()?;
-    index.library_stats(ro.conn(), &tag_groups, &loader)
+    index.library_stats_db(&db, &tag_groups, &loader)
 }
 
 #[tauri::command(async)]
@@ -321,8 +312,7 @@ pub fn browse_target(
     id: i64,
 ) -> Result<Option<crate::view::browse::BrowseTarget>, String> {
     let loader = sync_and_loader(&app, &index);
-    let ro = db.read_conn()?;
-    index.browse_target(ro.conn(), id, &loader)
+    index.browse_target_db(&db, id, &loader)
 }
 
 #[tauri::command(async)]
@@ -334,10 +324,7 @@ pub fn get_items_page(
     warm: Option<bool>,
 ) -> Result<Vec<ItemWithTags>, String> {
     let loader = sync_and_loader(&app, &index);
-    let mut items = {
-        let ro = db.read_conn()?;
-        index.items_page(ro.conn(), &ids, &loader)?
-    };
+    let mut items = index.items_page_db(&db, &ids, &loader)?;
     if items.is_empty() {
         return Ok(items);
     }

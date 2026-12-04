@@ -67,21 +67,27 @@ pub struct SyncConfig {
     pub last_sync_ts: i64,
 }
 
-#[tauri::command]
-pub fn sync_get_config(db: State<Database>) -> SyncConfig {
-    let conn = db.get_conn();
+fn read_sync_config(conn: &rusqlite::Connection) -> SyncConfig {
     SyncConfig {
-        url: get_setting(&conn, KEY_URL).unwrap_or_default(),
-        username: get_setting(&conn, KEY_USERNAME).unwrap_or_default(),
+        url: get_setting(conn, KEY_URL).unwrap_or_default(),
+        username: get_setting(conn, KEY_USERNAME).unwrap_or_default(),
         password: String::new(),
-        has_password: get_setting(&conn, KEY_PASSWORD).map(|s| !s.is_empty()).unwrap_or(false),
-        remote_dir: get_setting(&conn, KEY_REMOTE_DIR)
+        has_password: get_setting(conn, KEY_PASSWORD).map(|s| !s.is_empty()).unwrap_or(false),
+        remote_dir: get_setting(conn, KEY_REMOTE_DIR)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_REMOTE_DIR.to_string()),
-        auto_sync: get_setting(&conn, KEY_AUTO).as_deref() == Some("1"),
-        last_sync_ts: get_setting(&conn, KEY_LAST_TS)
+        auto_sync: get_setting(conn, KEY_AUTO).as_deref() == Some("1"),
+        last_sync_ts: get_setting(conn, KEY_LAST_TS)
             .and_then(|s| s.parse().ok())
             .unwrap_or(0),
+    }
+}
+
+#[tauri::command]
+pub fn sync_get_config(db: State<Database>) -> SyncConfig {
+    match db.query_conn() {
+        Ok(ro) => read_sync_config(ro.conn()),
+        Err(_) => read_sync_config(&db.get_conn()),
     }
 }
 
@@ -297,12 +303,13 @@ fn load_context(db: &Database) -> Result<DavContext, String> {
     // 留下的 taglauncher_sync_*.db，上传残留可能含明文密钥）
     cleanup_stale_sync_temps();
     let (url, username, password, remote_dir) = {
-        let conn = db.get_conn();
+        let ro = db.query_conn()?;
+        let conn = ro.conn();
         (
-            get_setting(&conn, KEY_URL).unwrap_or_default(),
-            get_setting(&conn, KEY_USERNAME).unwrap_or_default(),
-            get_setting(&conn, KEY_PASSWORD).unwrap_or_default(),
-            get_setting(&conn, KEY_REMOTE_DIR)
+            get_setting(conn, KEY_URL).unwrap_or_default(),
+            get_setting(conn, KEY_USERNAME).unwrap_or_default(),
+            get_setting(conn, KEY_PASSWORD).unwrap_or_default(),
+            get_setting(conn, KEY_REMOTE_DIR)
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_REMOTE_DIR.to_string()),
         )

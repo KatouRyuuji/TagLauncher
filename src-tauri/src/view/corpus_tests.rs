@@ -89,16 +89,16 @@ fn view_matches_ts_pipeline() {
         .map(|it| ViewEntry {
             id: it.id,
             name_rank: ranks[display_name(it)],
-            item_type: it.item_type.clone(),
+            item_type: it.item_type.as_str().into(),
             is_favorite: it.is_favorite,
             is_missing: it.is_missing,
             hide_from_all: it.hide_from_all,
-            last_used_at: it.last_used_at.clone(),
-            created_at: it.created_at.clone(),
+            last_used_at: it.last_used_at.as_deref().map(Into::into),
+            created_at: it.created_at.as_str().into(),
             fs_created_at: it.fs_created_at,
             fs_modified_at: it.fs_modified_at,
-            parent_key: parent_key_of(&it.path),
-            tag_ids: it.tag_ids.clone(),
+            parent_key: parent_key_of(&it.path).into(),
+            tag_ids: it.tag_ids.clone().into(),
         })
         .collect();
     let frozen_sets: Vec<FrozenKeys> = corpus
@@ -106,7 +106,7 @@ fn view_matches_ts_pipeline() {
         .iter()
         .map(|m| {
             m.iter()
-                .map(|(k, v)| (k.parse().unwrap(), v.clone()))
+                .map(|(k, v)| (k.parse().unwrap(), v.as_deref().map(Into::into)))
                 .collect()
         })
         .collect();

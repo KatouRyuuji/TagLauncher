@@ -169,7 +169,8 @@ pub fn create_tables(conn: &Connection) -> Result<(), rusqlite::Error> {
         conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_items_identity \
              ON items(volume_serial, file_id) WHERE file_id IS NOT NULL; \
-             CREATE INDEX IF NOT EXISTS idx_items_path ON items(path);",
+             CREATE INDEX IF NOT EXISTS idx_items_path ON items(path); \
+             CREATE INDEX IF NOT EXISTS idx_items_path_nocase ON items(path COLLATE NOCASE);",
         )?;
     }
 

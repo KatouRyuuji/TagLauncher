@@ -412,8 +412,10 @@ pub fn collect_finish(app: AppHandle, state: State<CollectState>, id: u64, handl
     if !crate::desktop::quick_window_needed(&app) {
         let app = app.clone();
         std::thread::spawn(move || {
-            // 等本次 invoke 回包送达后再销毁
-            std::thread::sleep(Duration::from_millis(300));
+            // 等本次 invoke 回包送达后再销毁；若应用进入退出态则立即中止
+            if crate::lifecycle::sleep_or_shutdown(Duration::from_millis(300)) {
+                return;
+            }
             crate::quick::cleanup_collect_window(&app);
         });
     }
@@ -435,7 +437,10 @@ pub fn collect_submit(app: AppHandle, paths: Vec<String>) -> Result<CollectSessi
 
 #[tauri::command]
 pub fn get_collect_preference(db: State<Database>) -> Option<CollectPreference> {
-    read_preference(&db.get_conn())
+    match db.query_conn() {
+        Ok(ro) => read_preference(ro.conn()),
+        Err(_) => read_preference(&db.get_conn()),
+    }
 }
 
 /// 保存（Some）或清除（None）记住的收纳选择
@@ -444,6 +449,7 @@ pub fn set_collect_preference(
     db: State<Database>,
     preference: Option<CollectPreference>,
 ) -> Result<Option<CollectPreference>, String> {
+    crate::db::ensure_writes_allowed()?;
     let conn = db.get_conn();
     match &preference {
         Some(p) => {

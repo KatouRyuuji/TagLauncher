@@ -226,9 +226,9 @@ pub fn get_mod_install_state(
         .get_mod_manifest(&mod_id)
         .ok_or_else(|| format!("Mod '{}' not found", mod_id))?;
 
-    let conn = db.get_conn();
+    let ro = db.query_conn()?;
     let key = format!("mod_version::{}", mod_id);
-    match settings_service::get_setting(&conn, &key) {
+    match settings_service::get_setting(ro.conn(), &key) {
         None => Ok("new".to_string()),
         Some(old_version) if old_version != manifest.version => {
             Ok(format!("updated:{}", old_version))
@@ -275,8 +275,8 @@ pub fn mod_kv_get(
     key: String,
 ) -> Result<Option<String>, String> {
     ensure_valid_mod_id(&registry, &mod_id)?;
-    let conn = db.get_conn();
-    conn.query_row(
+    let ro = db.query_conn()?;
+    ro.conn().query_row(
         "SELECT value FROM mod_kv WHERE mod_id = ?1 AND key = ?2",
         [&mod_id, &key],
         |r| r.get::<_, String>(0),
@@ -333,8 +333,9 @@ pub fn mod_records_list(
     collection: String,
 ) -> Result<Vec<String>, String> {
     ensure_valid_mod_id(&registry, &mod_id)?;
-    let conn = db.get_conn();
-    let mut stmt = conn
+    let ro = db.query_conn()?;
+    let mut stmt = ro
+        .conn()
         .prepare("SELECT value FROM mod_records WHERE mod_id = ?1 AND collection = ?2 ORDER BY updated_at DESC")
         .map_err(|e| e.to_string())?;
     let rows = stmt

@@ -13,6 +13,120 @@ pub fn search_items(
     search_items_filtered(conn, query, tag_ids, true)
 }
 
+/// CLI 限量搜索：直接把 `type_filter` 与 `LIMIT` 下推至 SQLite 查询（避免在 50k 库上全表水合数万条对象与标签再截断）。
+pub fn search_items_limited(
+    conn: &Connection,
+    query: &str,
+    type_filter: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Vec<ItemWithTags>, String> {
+    if limit == Some(0) {
+        return Ok(Vec::new());
+    }
+    let items: Vec<Item> = if query.is_empty() {
+        query_all_items_limited(conn, type_filter, limit)?
+    } else {
+        query_items_by_text_limited(conn, query, type_filter, limit)?
+    };
+    tag_service::items_with_tags(conn, items)
+}
+
+fn query_all_items_limited(
+    conn: &Connection,
+    type_filter: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Vec<Item>, String> {
+    let mut sql = format!("SELECT {} FROM items", ITEM_COLS);
+    let mut boxed: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    if let Some(t) = type_filter {
+        sql.push_str(" WHERE type = ?");
+        boxed.push(Box::new(t.to_string()));
+    }
+    sql.push_str(&format!(" ORDER BY {}", ITEM_ORDER));
+    if let Some(lim) = limit {
+        sql.push_str(" LIMIT ?");
+        boxed.push(Box::new(lim as i64));
+    }
+    let params: Vec<&dyn rusqlite::ToSql> = boxed.iter().map(|b| b.as_ref()).collect();
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let items = stmt
+        .query_map(params.as_slice(), item_from_row)
+        .map_err(|e| e.to_string())?
+        .filter_map(crate::services::item_service::skip_err_with_log("query_all_items_limited"))
+        .collect();
+    Ok(items)
+}
+
+fn query_items_by_text_limited(
+    conn: &Connection,
+    query: &str,
+    type_filter: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Vec<Item>, String> {
+    let search_query = format_fts_query(query);
+    if search_query.is_empty() {
+        return query_items_by_text_like_limited(conn, query, type_filter, limit);
+    }
+    let mut sql = format!(
+        "SELECT {ITEM_COLS_I}
+         FROM items i
+         WHERE (i.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?1)
+                OR i.alias LIKE ?2 ESCAPE '\')"
+    );
+    let mut boxed: Vec<Box<dyn rusqlite::ToSql>> =
+        vec![Box::new(search_query), Box::new(like_contains_pattern(query))];
+    if let Some(t) = type_filter {
+        sql.push_str(&format!(" AND i.type = ?{}", boxed.len() + 1));
+        boxed.push(Box::new(t.to_string()));
+    }
+    sql.push_str(" ORDER BY i.is_favorite DESC, i.last_used_at DESC NULLS LAST, i.name");
+    if let Some(lim) = limit {
+        sql.push_str(&format!(" LIMIT ?{}", boxed.len() + 1));
+        boxed.push(Box::new(lim as i64));
+    }
+    let params: Vec<&dyn rusqlite::ToSql> = boxed.iter().map(|b| b.as_ref()).collect();
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows: Result<Vec<Item>, rusqlite::Error> = match stmt.query_map(params.as_slice(), item_from_row) {
+        Ok(r) => r.collect(),
+        Err(_) => return query_items_by_text_like_limited(conn, query, type_filter, limit),
+    };
+    match rows {
+        Ok(items) => Ok(items),
+        Err(_) => query_items_by_text_like_limited(conn, query, type_filter, limit),
+    }
+}
+
+fn query_items_by_text_like_limited(
+    conn: &Connection,
+    query: &str,
+    type_filter: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Vec<Item>, String> {
+    let search_query = like_contains_pattern(query);
+    let mut sql = format!(
+        "SELECT {} FROM items WHERE (name LIKE ?1 ESCAPE '\' OR path LIKE ?1 ESCAPE '\' OR alias LIKE ?1 ESCAPE '\')",
+        ITEM_COLS
+    );
+    let mut boxed: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(search_query)];
+    if let Some(t) = type_filter {
+        sql.push_str(&format!(" AND type = ?{}", boxed.len() + 1));
+        boxed.push(Box::new(t.to_string()));
+    }
+    sql.push_str(&format!(" ORDER BY {}", ITEM_ORDER));
+    if let Some(lim) = limit {
+        sql.push_str(&format!(" LIMIT ?{}", boxed.len() + 1));
+        boxed.push(Box::new(lim as i64));
+    }
+    let params: Vec<&dyn rusqlite::ToSql> = boxed.iter().map(|b| b.as_ref()).collect();
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let items = stmt
+        .query_map(params.as_slice(), item_from_row)
+        .map_err(|e| e.to_string())?
+        .filter_map(crate::services::item_service::skip_err_with_log("query_items_by_text_like_limited"))
+        .collect();
+    Ok(items)
+}
+
 /// `include_descendants` 默认 true（选父含子）；false 时仅匹配直接标签。
 pub fn search_items_filtered(
     conn: &Connection,
