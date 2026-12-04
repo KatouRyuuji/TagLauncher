@@ -1,6 +1,6 @@
 # TagLauncher 项目手册
 
-> 适用版本：v2.0.0-beta · 面向开发者 · 最终用户请见 [USER_GUIDE.md](./USER_GUIDE.md)
+> 适用版本：v2.0.0 · 面向开发者 · 最终用户请见 [USER_GUIDE.md](./USER_GUIDE.md)
 
 ## 一、项目简介
 
@@ -13,7 +13,7 @@ TagLauncher 是一个基于 Tauri 2.x 的 Windows 桌面应用，用于通过「
 - 对象类型：`folder` / `image` / `audio` / `video` / `text` / `document` / `exe` / `bat` / `ps1`；纯文本与配置类扩展名（txt、md、json、yaml、ini、log、csv、xml、info 等 17 种）归入 `text`；PDF / Office / OpenDocument / EPUB 等办公与版式文档归入 `document`（v024 把已入库的此类 `exe` 迁为 `document`）；其他未知文件按可启动对象归入 `exe`（展示为「程序」）。
 - 对象身份：以「NTFS 卷序列号 + 文件ID」为唯一标识，跨重命名/同盘移动稳定；`path` 降级为可更新的「最近已知位置」。跨盘符移动（卷序列号变化）时，以内容签名（文件大小 + 首/尾 16KB 的 FNV-1a 哈希）提供候选，用户确认后才更新关联，详见 `file_identity.rs`。
 - 标签系统（图状层级，DAG）：标签是集合、可多父继承构成有向无环图；选中父标签筛选时并入其所有后代标签的对象。四类筛选（标签/文件柜/收藏夹/最近使用）互斥；标签多选取交集（正选 AND），顶部筛选条支持右键反选（灰色删除线态，排除含该标签的对象，正反选互斥，反选同样展开后代闭包）；提供关系编辑器与独立图谱视图。
-- 工作台查询：类型筛选与 11 种排序（`SortMode`）在 `src/lib/itemQuery.ts` 纯函数完成，搜索命中顺序不被排序打乱；视图偏好（网格/列表/大图标、搜索模式、排序、类型）写入 localStorage 键 `taglauncher.workspace_prefs`。全屏弹层与选中锚点见 `workspaceChrome.ts`。
+- 工作台查询：范围过滤、标签组位图匹配、目录层级可见性、类型/失效筛选与 11 种排序（含智能排序冻结快照）统一在 Rust `src-tauri/src/view/` + `services/search_index.rs` 完成，前端通过 `view_query` 获取有序 ID 并由 `ItemStore`（`src/lib/itemView.ts`）按 50 条/页分页拉取；`src/lib/itemQuery.ts` 保留键盘几何步进、O(1) 选中集合运算、路径复制格式与同构排序工具。视图偏好写入 localStorage 键 `taglauncher.workspace_prefs`。
 - 键盘优先：`/` 聚焦搜索，Ctrl+K 命令面板，空格预览（方向键/Home/End 切换），Enter 启动；网格方向键按列跳转；Ctrl+C 复制选中路径、Ctrl+D 收藏。
 - 批量操作：主视图框选复选对象后，可批量加入/移除标签、加入文件柜、移出当前文件柜、批量收藏/取消收藏（与 Ctrl+D 同逻辑：有未收藏项则全部收藏）、批量重命名、复制路径、批量删除。框选默认正选（命中集替换选中集），Alt+框选为减选（虚线灰框，从既有选中集扣除命中项，结算纯函数 `applyMarqueeSelection`）。
 - 失效对象可感知恢复：库内存在失效对象（文件丢失/跨盘移动）时，底部状态栏显示警示徽标，点击即手动触发按内容签名的跨盘找回扫描（含扫描中状态与「未找到」反馈）；自动扫描仍在刷新链路后台执行；弱签名结果只提供候选，不自动回写关联。
@@ -27,7 +27,7 @@ TagLauncher 是一个基于 Tauri 2.x 的 Windows 桌面应用，用于通过「
 - 顶层错误边界：`AppErrorBoundary.tsx` 捕获渲染期崩溃，替代白屏为可操作错误页（复制错误详情/重新加载）；崩溃早于主题就绪时强制移除 FOUC 门控并显示窗口，避免进程挂死不可见。列表加载失败时工作台呈现可重试错误面板而非"暂无项目"假象。
 - Mod 扩展系统：支持 `css` / `css+js` / `theme` 三类 Mod，提供权限声明（能力/意图标注 + API 误用防呆，**非安全沙箱**——Mod 属可信扩展，JS 以完全权限运行于主 realm，启用前须确认来源可信）、生命周期回调、工具栏按钮、侧栏/浮动面板、卡片与列表行对等插槽、Mod 数据存储、文件读写、受约束的网络请求原语（`net.fetch` 经 Rust 后端代理）、只读标签关系等接口（API 版本 3.2.0）。
 - AI 自动打标：兼容 Anthropic Messages API（官方或第三方兼容地址），在设置中填写 base URL / API key / 模型后，可为全部或未打标对象批量打标，支持「新对象自动打标」「允许创建新标签」「每对象最多标签数」等选项；请求体显式禁用思考（`thinking:{type:"disabled"}`，结构化输出任务不需要思考），「200 但无文本」瞬态响应有限重试；后端仅提供无状态「建议标签」原语，批量遍历/并发/进度/取消由前端编排。
-- 数据管理：默认数据目录为 `%LOCALAPPDATA%\TagLauncher\Save\`（与程序目录解耦，升级/重装不丢数据）；数据目录可自定义（exe 旁 `datapath.json` 记录重定向，仅重定向 `Save/`）；旧版本（exe 同级 `Save/`）数据首次启动自动复制到用户目录、原位置留底；支持一键备份、导出、导入，统一走 SQLite Online Backup API（页级一致快照），导入前自动安全备份、可回退；启动时每 24h 自动本机备份（保留 7 份，导入/恢复前安全备份各保留 5 份，一键备份不清理），实库损坏时用最新备份自愈；切换目录或导入后自动重启生效。
+- 数据管理：默认数据目录为 `%LOCALAPPDATA%\TagLauncher\Save\`（与程序目录解耦，升级/重装不丢数据）；数据目录可自定义（exe 旁 `datapath.json` 记录重定向，仅重定向 `Save/`）；旧版本（exe 同级 `Save/`）数据首次启动自动复制到用户目录、原位置留底；支持一键备份、导出、导入，统一走 SQLite Online Backup API（页级一致快照），导入前自动安全备份、可回退；启动时每 24h 自动本机备份（保留 7 份，导入/恢复前安全备份各保留 5 份，一键备份不清理），实库损坏时按时间倒序校验健康度并跳过坏备份自愈；切换目录或导入后自动重启生效。
 - 云同步（WebDAV）：备份/恢复到任意 WebDAV 服务（NAS/Nextcloud/坚果云），云端副本剔除敏感配置（`ai.*`/`sync.*`），恢复保留本机凭据；远端保留最近 10 份；可选启动时自动备份（24h 节流）。详见 §十一。
 - 在线更新（GitHub Releases）：`update_check` 拉取 latest release，语义版本比较 + 按架构匹配安装包资产；设置页手动检查 + 启动后台自动检查（24h 节流、同版本只提示一次）。详见 §十一。
 - NAS/UNC/软链接场景：对象身份重定位支持 UNC 共享根与扩展前缀路径形态（`\\server\share\`、`\\?\C:\`、`\\?\UNC\`）作为卷句柄候选；网络文件系统无文件 ID 时优雅回退按路径管理。
@@ -72,7 +72,7 @@ TagLauncher 是一个基于 Tauri 2.x 的 Windows 桌面应用，用于通过「
 │  ┌─────────────────────────────────────────┐  │
 │  │          Rust 后端 (Tauri)              │  │
 │  │                                         │  │
-│  │  commands/  ← 112 个 Tauri 命令         │  │
+│  │  commands/  ← 157 个 Tauri 命令（含桌面/快速窗/钉住/收纳/监视）         │  │
 │  │             (按 item/cabinet/tag/mod/   │  │
 │  │              net/ai/data/sync/update/   │  │
 │  │              settings/synonym/launch/   │  │
@@ -181,7 +181,7 @@ tag-launcher/
 │   ├── src/
 │   │   ├── main.rs               # 程序入口
 │   │   ├── lib.rs                # Tauri 初始化、插件注册、命令注册
-│   │   ├── commands/             # Tauri 命令（按业务域分模块，112 个）
+│   │   ├── commands/             # Tauri 命令（按业务域分模块，共注册 157 个命令）
 │   │   │   ├── item_commands.rs
 │   │   │   ├── cabinet_commands.rs
 │   │   │   ├── tag_commands.rs
@@ -367,7 +367,7 @@ items_fts (FTS5 虚拟表，自动同步 items 的 name/path)
               ↓
   useItems：把范围/标签组/搜索/类型/排序/浏览目录拼成 ViewQueryArgs
               ↓ invoke("view_query", {args})（latestOnly：只认最后一次请求）
-  SearchIndex（Mutex）：读连接 PRAGMA data_version 变了 → 重读行、复用未变字符串的派生文本
+  SearchIndex（双锁分离 state + rebuild_lock）：~0.5µs 读 read_data_version()，变更时借 query_pool 主键双游标流式增量归并（零阻塞并发读）
               ├─ view：范围 → 标签组筛选 → 目录可见性 → 类型/丢失筛选
               ├─ search：表达式解析（&& || 空格OR () @ !!）+ 同义词扩展 + 逐项打分
               └─ sort：字段排序 / 智能排序，refreeze=false 时沿用冻结顺序 → 全部有序 ID
@@ -388,7 +388,7 @@ items_fts (FTS5 虚拟表，自动同步 items 的 name/path)
 - 命令面板对象结果：同一 `view_query`（面板范围）+ 前 8 条 `get_items_by_ids`；typeahead 走 `view_typeahead`；打开文件夹/隐藏对象的浏览落点走 `browse_target`。
 - 测量：E2E `E-PERF-MAIN-MEM`（`e2e/tests/ui/test_main_perf.py`）记录分进程内存、JS 堆、首屏、跳转滚动（含每次跳转的取页起点与往返），阈值依据见该文件说明。
 
-索引在首屏后 `search_warm` 预建；data_sync 发出 `data-changed` 后调用 `refresh_if_built`，本进程写入经 data_version 变化在下次搜索前刷新。拼音由 `pinyin.rs` 移植 pinyin-pro 的分词与多音字规则，字典 `pinyin_data.txt` 由 `scripts/search-corpus/export-pinyin-data.mjs` 从 pinyin-pro 导出；`src-tauri/tests/fixtures/search_corpus.json` 是旧 TS 实现生成的逐查询对照语料（`corpus_tests.rs`）。
+索引在首屏后 `search_warm` 预建（含后台线程构建 `ArenaAccel` 零碎片倒排加速表）；`data_sync` 检测到外部或跨连接变更时**先**调用 `refresh_if_built_db` 在锁外完成增量快照发布，**再**广播 `data-changed`，使各窗口随后的查询零等待直接命中新快照。拼音由 `pinyin.rs` 移植 pinyin-pro 的分词与多音字规则，字典 `pinyin_data.txt` 由 `scripts/search-corpus/export-pinyin-data.mjs` 从 pinyin-pro 导出；`src-tauri/tests/fixtures/search_corpus.json` 是旧 TS 实现生成的逐查询对照语料（`corpus_tests.rs`）。
 
 ### 6.2 搜索引擎能力（src-tauri/src/search/engine.rs）
 
@@ -415,7 +415,7 @@ items_fts (FTS5 虚拟表，自动同步 items 的 name/path)
 - 同义词字典优先读取 exe 同级目录的 `synonyms.json`。
 - 若该位置不可写/不可用，回退到应用数据目录（Windows 为 `%APPDATA%/com.taglauncher.app/synonyms.json`）。
 - 首次运行时自动从内置默认数据生成。
-- 用户可直接编辑该文件，重启应用生效。
+- 用户可直接编辑该文件，保存后后端按文件 `(mtime, size)` 指纹自动热重载并更新内存同义词等价类，无需重启应用。
 - 格式：`[["游戏","game","娱乐"], ["工具","tool","utility"], ...]`
 
 ---
@@ -663,16 +663,13 @@ npm run test:migrate      # 真实 exe 的数据目录迁移与自愈场景
 - **云同步凭据最小暴露面**：WebDAV 密码只存后端 `app_meta`，`sync_get_config` 不下发明文（仅 `hasPassword`）；云端副本剔除 `ai.*`/`sync.*` 并 VACUUM；恢复回填本机凭据。Mod 文件读写有 32MiB 上限，目录复制跳过符号链接，`import_mod` 校验 id 合法性防目录逃逸。
 - **通用 KV 命令收紧**：`get_setting` / `set_setting` 拒绝读写 `ai.*` / `sync.*` 前缀——这两类凭据只能走各自的专用脱敏通道（`ai_get_config` / `sync_get_config` 均不下发明文），通用原语不再是绕过脱敏的旁路；读敏感键按「键不存在」处理（不泄露存在性），写敏感键明确报错并引导至专用入口。
 
-### 性能
+### 性能与全生命周期高可用
 
-- **列表加载和刷新**在 async 工作线程执行，依次完成锁内快照、锁外文件对账、锁内批量回写与查询。工作台请求纯列表数据，可见组件通过 `get_item_visual` 加载图标，共享相同对象的请求，并发上限为 4；离屏组件撤销排队任务。完成的图标缓存上限为 512 项，刷新成功后更新缓存快照。
-- **系统图像**由 Windows Shell 原生接口提取普通文件图标、目录图标和视频缩略图，PNG 编码保留透明通道；快捷方式经目标解析提取图标。图片对象直接使用原图。
-- **拖拽导入**在 async 工作线程执行。批量导入先在锁外采集文件身份、签名和类型，再用单个事务落库；单项导入在自身事务中完成元数据与身份校验。
-- **批量标签与文件柜操作**在单个事务中批量验证对象和标签，复用预编译语句；标签顺序、去重和整批回滚保持一致。批量命令运行于工作线程。
-- **索引维护**：正常初始化复用已存在的完整路径索引。全文索引跟随对象 id、名称和路径的实际变更更新；schema v012 升级时重建全文索引一次。
-- **文件扫描**：按大小和首尾签名分组匹配，确认歧义的签名退出扫描索引；达到遍历上限时返回扫描未完成。唯一候选在锁外复核并生成计划，回写同时校验原路径、签名和失效状态。每轮文件身份对账复用卷句柄。
-- 其余重 IO 命令同样以 async 工作线程执行：跨盘找回 `relocate_missing`、数据 `backup_data` / `export_data` / `import_data` / `set_data_directory`、AI `ai_test_connection` / `ai_suggest_tags`、Mod `net_fetch`。
-- **前端排序热点用缓存 Collator**：`localeCompare` 每次调用隐式构造 `Intl.Collator`，大库排序（工作台排序、upsert 后重排、标签/文件柜列表）是可测热点；`itemQuery.compareNames` 模块级缓存一份 zh-CN Collator（`numeric: true` 自然数字排序，file2 < file10）供全应用复用，ISO 时间戳降级为纯字符串比较。
+- **SQLite 1 写 + 5 只读连接池与极速冷启动（`db/connection.rs`、`db/schema.rs`）**：1 路写连接（WAL、`synchronous=NORMAL`、64MB cache、256MB mmap）搭配 1 路新鲜度探针连接 `read`（`read_data_version` 仅 ~0.5µs）与 4 路轮询 `query_pool`（`query_only=ON`、256MB mmap、32MB cache），所有纯读命令（标签、文件柜、统计、监视状态、设置、Mod 读取、AI 候选、剪贴板路径解析等）全部走只读池，写事务期间读请求零锁等待。干净退出时持久化 `clean_shutdown=(schema_version, db_size)` 哨兵并将 WAL 归零，下次启动免除全库 `quick_check`（50k 库冷开仅 ~4ms）；异常退出自动回退完整自检，按时间倒序校验健康度跳过坏备份自愈。路径表同时建有 `idx_items_path` 与 `idx_items_path_nocase`，使监视补扫与关联目录计数走覆盖索引区间查找。
+- **双锁无阻塞 `SearchIndex` 与 `ArenaAccel` 倒排加速（`search/`、`services/search_index.rs`）**：快照发布锁 `state`（持锁低于 1µs）与重建锁 `rebuild_lock` 分离；重建通过主键 `items` 与 `idx_item_tags_item_position` 双游标线性归并及上一代 `id_sorted_slots` 游标直接复用未变对象的 `Arc<Record>`、`Entry`（含预计算 `fp` 指纹）、`ViewEntry`（`Arc<str>` + `Arc<[i64]>`）与 `Arc<PathLookup>`，配合自适应排序与密集 `PosIndex` 数组寻址，后台刷新期间读端零阻塞。`ArenaAccel` 以连续字节池 + 64K 双字节目录 + 6.25KB L1 位图 `CandBits` 在毫秒内完成布尔、拼音、容错与缩写候选收窄；`pin_items` 与 `registered_preview_owner` 直接命中内存快照。
+- **4 路常驻 STA COM 图标工作池与首帧零 IPC 直出（`icon_service.rs`、`itemVisualCache.ts`）**：4 个常驻 STA 线程持有预初始化的 COM + GDI+ 环境并行提取系统图标、视频首帧与 `.lnk` 目标图标（单 `.lnk` ~1.5ms，不拉起任何子进程）；提取与哈希前检测 `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` / `OFFLINE` 跳过 OneDrive 未脱机占位文件防阻塞。列表与分页返回时顺带直出磁盘已落盘的 `auto_icon_path`（基于无 `stat` 目录名集合缓存），前端 `itemVisualCache` LRU 上限扩展至 8,192 项，仅未缓存项才经最大 4 路并发队列请求 `get_item_visual`。
+- **工作台交互与侧栏虚拟化**：橡皮筋框选直接由虚拟滚动偏移与卡片网格行列几何数学反推命中区间，消除全量 DOM `querySelectorAll`；多选采用 `Set<number>` O(1) 判定；内部指针拖拽浮层由 `requestAnimationFrame` + GPU `translate3d` 直驱，拖拽帧内零 Zustand 重渲染；侧栏标签数超阈值自动启用 `@tanstack/react-virtual` 虚拟滚动，图谱支持视口裁剪与拖拽防环位图预计算。
+- **全链路退出、系统直接关机与断电原子写（`lifecycle.rs`、`fs_util.rs`）**：隐藏顶层会话守卫拦截 `WM_QUERYENDSESSION` / `WM_ENDSESSION` 并提升系统关机通知优先级，「关闭到托盘」开启时绝不阻断 Windows 关机，并在进程被终止前幂等完成窗口几何保存、最近记录清理、停止目录监听、卸载 WinEvent 钩子、排空 5 路只读连接与 `wal_checkpoint(TRUNCATE)`；全部后台休眠线程使用 `Condvar` 毫秒级即时唤醒退出；所有 JSON 配置、Mod/主题安装与脱敏导出统一经同卷 `.tmp` + `sync_all()` + `MoveFileExW(WRITE_THROUGH)` 原子替换。
 
 ---
 
@@ -856,7 +853,7 @@ npm run demo:shots  # 自动截图：功能巡演 + 全部内置主题主要页�
 
 ### 17.2 tl tui 终端界面
 
-`tl tui` 进入 ratatui 单屏界面：顶部搜索框输入即过滤（数据库全文搜索），↑/↓/PgUp/PgDn 选择，Enter 启动，Ctrl+D 收藏切换（对齐 GUI），Esc/Ctrl+C 退出。实现：`src-tauri/src/cli/tui.rs`（ratatui + crossterm）。
+`tl tui` 进入 ratatui 单屏界面：挂载与桌面端完全同构的 `SearchIndex` 内存索引（支持中文拼音/首字母、英文容错、多词缩写、同义词扩展与布尔表达式实时过滤）并采用按需脏标记重绘（空闲零 CPU 占用），↑/↓/PgUp/PgDn 选择，Enter 启动，Ctrl+D 收藏切换（对齐 GUI），Esc/Ctrl+C 退出。实现：`src-tauri/src/cli/tui.rs`（ratatui + crossterm）。
 
 ### 17.3 AISkill
 

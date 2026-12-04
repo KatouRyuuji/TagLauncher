@@ -147,7 +147,7 @@ npm run pack:portable  # 打便携版 zip（build.bat 会在构建后自动完�
 <summary><b>命令行（tl）</b></summary>
 
 - 安装包 / 便携版附带 `tl.exe`：搜索 / 启动 / 添加 / 移除 / 标签 / 收藏 / 文件柜 / 统计，全命令支持 `--json` 输出。
-- `tl tui` 终端交互界面（输入即搜索，Enter 启动，Ctrl+D 收藏）。
+- `tl tui` 终端交互界面（共享桌面端拼音/容错/缩写/布尔表达式内存搜索引擎，输入即搜，Enter 启动，Ctrl+D 收藏）。
 - 与 GUI 共享同一 SQLite 库；设置页可复制 `tl.exe` 路径。仓库提供 `skills/tag-launcher/SKILL.md` 供 AI 助手通过 `tl` 使用本应用。本应用不提供 MCP 服务。
 
 </details>
@@ -155,7 +155,7 @@ npm run pack:portable  # 打便携版 zip（build.bat 会在构建后自动完�
 <details>
 <summary><b>数据与同步</b></summary>
 
-- 数据全部本地存储（SQLite WAL + FTS5）；自定义数据目录（exe 旁 `datapath.json` 重定向）。
+- 数据全部本地存储（SQLite WAL 多路只读池 + 内存倒排加速索引 + 全链路断电原子写与关机 WAL 归零）；自定义数据目录（exe 旁 `datapath.json` 重定向）。
 - 一键备份 / 导出 / 导入：SQLite 在线备份 API 生成页级一致快照，导入前自动备份可回退。
 - WebDAV 云同步：群晖 / 威联通 / Nextcloud / 坚果云等；云端副本脱敏，远端保留最近 10 份。这是单机备份 / 迁移，不是多机实时同步。
 

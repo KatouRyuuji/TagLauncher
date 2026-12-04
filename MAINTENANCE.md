@@ -96,7 +96,7 @@ git push origin main --tags
 
 > 破坏性迁移备份保留策略：历史（非本轮）备份**仅保留最新一份、按 mtime 判定**，本轮新建的一律保留（多破坏性迁移连跳会产生多份，最早一份是「升级前原始态」）。因此 `*.pre-vN.bak` 不适合作为长期存档——想长期保留某份迁移前备份的用户，请在升级后尽快把它复制到 `Save/` 以外的位置。
 
-本机备份保留策略：自动备份保留最近 7 份，导入前、恢复前安全备份各保留最近 5 份，由启动时的自动备份流程清理；一键备份不自动删除。启动时实库打不开或 `quick_check` 不通过，`open_or_recover` 用上述四类备份中文件名时间戳最新的一份恢复，损坏文件改名留存为 `.corrupt-*`。
+本机备份保留策略：自动备份保留最近 7 份，导入前、恢复前安全备份各保留最近 5 份，由启动时的自动备份流程清理；一键备份不自动删除。启动时实库打不开或 `quick_check` 不通过，`open_or_recover` 按时间戳从新到旧逐份校验上述四类备份的健康度（非空、`schema_version` 可读且 `PRAGMA quick_check == "ok"`，自动跳过 0 字节或半截损坏备份），通过 `.recovering.tmp` + `sync_all` 原子恢复最新健康备份，损坏文件改名留存为 `.corrupt-*`。应用正常退出或收到系统关机会话通知（`WM_ENDSESSION`）时，`Database::shutdown` 先排空关闭全部 5 路只读连接，再以 `PRAGMA synchronous = FULL` 写入干净退出标记并执行 `wal_checkpoint(TRUNCATE)` 将 `-wal` 归零。
 
 所有快照统一走 SQLite Online Backup API（页级一致，不受 WAL 未 checkpoint 影响），带 15s 忙等超时防死锁。
 

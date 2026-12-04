@@ -12,7 +12,7 @@ TagLauncher 把文件、文件夹、应用组织为「对象」并以标签管�
 `tl.exe` 与主程序同目录，命令以 `tl --help` 为准。加全局开关 `--json` 输出 JSON，优先使用；对象多时用 `--limit` 控制条数。
 
 ```bash
-tl --json search "视频" --type video --limit 20   # 全文搜索
+tl --json search "视频" --type video --limit 20   # 全文/路径/别名/标签搜索（类型与条数下推 SQLite 截断）
 tl --json get 42                                 # 对象详情（含标签）
 tl launch 42                                     # 数字按 id，否则按搜索首个结果
 tl --json add "D:\Tools\app.exe" "D:\Projects"
