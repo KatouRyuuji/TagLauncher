@@ -143,6 +143,8 @@ fn restore_prefers_local_credentials_over_embedded_ones() {
 /// 更新解析：真实形态的 GitHub Release payload（字段齐全 + 干扰资产）。
 #[test]
 fn update_parse_handles_realistic_github_payload() {
+    use tag_launcher_lib::pick_installer_asset_for_platform;
+
     let payload = r###"{
         "url": "https://api.github.com/repos/KatouRyuuji/TagLauncher/releases/1",
         "tag_name": "v2.0.0",
@@ -154,15 +156,26 @@ fn update_parse_handles_realistic_github_payload() {
         "assets": [
             {"name": "TagLauncher_2.0.0_x64-setup.exe.sig", "browser_download_url": "https://github.com/KatouRyuuji/TagLauncher/releases/download/v2.0.0/x64.sig", "size": 100},
             {"name": "TagLauncher_2.0.0_x64-setup.exe", "browser_download_url": "https://github.com/KatouRyuuji/TagLauncher/releases/download/v2.0.0/x64-setup.exe", "size": 9000000},
-            {"name": "TagLauncher_2.0.0_arm64-setup.exe", "browser_download_url": "https://github.com/KatouRyuuji/TagLauncher/releases/download/v2.0.0/arm64-setup.exe", "size": 8500000}
+            {"name": "TagLauncher_2.0.0_arm64-setup.exe", "browser_download_url": "https://github.com/KatouRyuuji/TagLauncher/releases/download/v2.0.0/arm64-setup.exe", "size": 8500000},
+            {"name": "TagLauncher_2.0.0_aarch64.dmg.sig", "browser_download_url": "https://github.com/KatouRyuuji/TagLauncher/releases/download/v2.0.0/aarch64.dmg.sig", "size": 100},
+            {"name": "TagLauncher_2.0.0_aarch64.dmg", "browser_download_url": "https://github.com/KatouRyuuji/TagLauncher/releases/download/v2.0.0/aarch64.dmg", "size": 9200000},
+            {"name": "TagLauncher_2.0.0_x64.dmg", "browser_download_url": "https://github.com/KatouRyuuji/TagLauncher/releases/download/v2.0.0/x64.dmg", "size": 9400000},
+            {"name": "TagLauncher_2.0.0_amd64.AppImage", "browser_download_url": "https://github.com/KatouRyuuji/TagLauncher/releases/download/v2.0.0/amd64.AppImage", "size": 9600000}
         ]
     }"###;
     let info = parse_release_response(payload, "1.4.0").expect("parse");
     assert!(info.has_update);
     assert_eq!(info.latest_version, "2.0.0");
-    // 当前架构（x86_64 或 aarch64）都应命中对应 -setup.exe 而非 .sig
-    assert!(info.installer_url.ends_with("-setup.exe"));
+    assert!(!info.installer_url.ends_with(".sig"));
     assert!(info.installer_size > 1_000_000);
+
+    let parsed: serde_json::Value = serde_json::from_str(payload).unwrap();
+    let assets = parsed["assets"].as_array().unwrap();
+    assert!(pick_installer_asset_for_platform(assets, "windows", "x86_64").0.ends_with("/x64-setup.exe"));
+    assert!(pick_installer_asset_for_platform(assets, "windows", "aarch64").0.ends_with("/arm64-setup.exe"));
+    assert!(pick_installer_asset_for_platform(assets, "macos", "aarch64").0.ends_with("/aarch64.dmg"));
+    assert!(pick_installer_asset_for_platform(assets, "macos", "x86_64").0.ends_with("/x64.dmg"));
+    assert!(pick_installer_asset_for_platform(assets, "linux", "x86_64").0.ends_with("/amd64.AppImage"));
 }
 
 fn contains_subsequence(haystack: &[u8], needle: &[u8]) -> bool {

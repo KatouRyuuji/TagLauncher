@@ -4133,6 +4133,7 @@ dependencies = [
  "crossterm",
  "icu_collator",
  "icu_locale_core",
+ "libc",
  "lofty",
  "log",
  "notify-debouncer-full",

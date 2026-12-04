@@ -5,6 +5,7 @@
 //! 与 DLL 的 AppendStatus 相同，不用进程环境里的 LOCALAPPDATA（沙箱可能不同）。
 //! `transport_ack` 是窗口过程返回 1（插件 2.5.3 在 dwData 不匹配时也会返回 1）。
 //! `merge_committed` 只来自本次 CollectState::merge 的 receipt，不能用 transport_ack 冒充。
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};

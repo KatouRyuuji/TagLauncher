@@ -11,9 +11,7 @@ pub mod tui;
 
 /// 解析实库路径：exe 同级重定向优先，其次默认数据目录。
 pub fn resolve_db_path() -> Result<PathBuf, String> {
-    let root_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+    let root_dir = path_service::resolve_writable_root_dir()
         .unwrap_or_else(|| PathBuf::from("."));
     let save_dir = match path_service::read_data_dir_redirect(&root_dir)? {
         Some(dir) => dir,

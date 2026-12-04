@@ -1,5 +1,5 @@
 import { assert, test, run } from "./__testutil";
-import { browseCrumbs, currentBrowseDir, isUnderDir, itemsInDir, parentBrowseDir, parentDir } from "./cabinetBrowse";
+import { browseCrumbs, currentBrowseDir, isUnderDir, itemsInDir, normalizeDir, parentBrowseDir, parentDir } from "./cabinetBrowse";
 
 const root = "D:\\Photos";
 const items = [
@@ -49,6 +49,31 @@ test("browseCrumbs 从文件柜名起逐级列出", () => {
     { label: "2024", dir: "D:\\Photos\\2024" },
     { label: "Trip", dir: "D:\\Photos\\2024\\Trip" },
   ]);
+});
+
+test("macOS / POSIX 正斜杠路径与根目录浏览完整保留原生分隔符", () => {
+  const macRoot = "/Users/alice/Photos";
+  const macItems = [
+    { id: 10, path: "/Users/alice/Photos/cover.heic" },
+    { id: 11, path: "/Users/alice/Photos/2026" },
+    { id: 12, path: "/Users/alice/Photos/2026/kyoto.mov" },
+  ];
+  assert.equal(normalizeDir("/"), "/");
+  assert.equal(normalizeDir("/Users/alice/Photos/"), "/Users/alice/Photos");
+  assert.equal(parentDir("/Applications"), "/");
+  assert.equal(parentDir("/"), "");
+  assert.deepEqual(itemsInDir(macItems, macRoot).map((i) => i.id), [10, 11]);
+  assert.deepEqual(itemsInDir(macItems, "/users/alice/photos/2026").map((i) => i.id), [12]);
+  assert.equal(parentBrowseDir(macRoot, "/Users/alice/Photos/2026"), null);
+  assert.deepEqual(browseCrumbs("相册", macRoot, "/Users/alice/Photos/2026/Summer"), [
+    { label: "相册", dir: null },
+    { label: "2026", dir: "/Users/alice/Photos/2026" },
+    { label: "Summer", dir: "/Users/alice/Photos/2026/Summer" },
+  ]);
+  assert.deepEqual(
+    itemsInDir([{ path: "/Applications" }, { path: "/Users/alice" }], "/").map((i) => i.path),
+    ["/Applications"],
+  );
 });
 
 await run("cabinetBrowse");

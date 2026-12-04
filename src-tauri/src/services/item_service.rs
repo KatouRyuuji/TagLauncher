@@ -115,13 +115,23 @@ pub const DOCUMENT_EXTS: &[&str] = &[
 /// 故这里 `"exe"` 的语义是「当作可用关联程序 shell 打开的通用文件」，而非"必为可执行程序"。
 /// 该归类仅影响前端图标/分类展示，不影响启动正确性；新增类型需同步放宽 items.type
 /// 的 CHECK 约束（见 v020、v024 迁移）。
+/// 判断路径名称是否具有 macOS `.app` 应用程序包后缀（如 `/Applications/Safari.app`）。
+/// `.app` 在磁盘上是目录结构，但在用户心智、启动（`open`）、图标提取与导入中都是单个可执行应用对象。
+pub fn is_app_bundle_name_or_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+}
+
 pub fn classify_by_extension(ext: Option<&str>) -> &'static str {
     match ext {
         Some(e) if IMAGE_EXTS.contains(&e) => "image",
         Some(e) if AUDIO_EXTS.contains(&e) => "audio",
         Some(e) if VIDEO_EXTS.contains(&e) => "video",
-        Some("exe") => "exe",
-        Some("bat") | Some("cmd") => "bat",
+        Some("exe") | Some("app") => "exe",
+        Some("bat") | Some("cmd") | Some("sh") | Some("zsh") | Some("bash") | Some("command") => {
+            "bat"
+        }
         Some("ps1") => "ps1",
         Some(e) if TEXT_EXTS.contains(&e) => "text",
         Some(e) if DOCUMENT_EXTS.contains(&e) => "document",
@@ -133,6 +143,9 @@ pub fn classify_by_extension(ext: Option<&str>) -> &'static str {
 pub fn detect_type(path: &str) -> &'static str {
     let p = Path::new(path);
     if p.is_dir() {
+        if is_app_bundle_name_or_path(p) {
+            return "exe";
+        }
         return "folder";
     }
     classify_by_extension(
@@ -186,7 +199,15 @@ pub fn has_user_path_form(path: &str) -> bool {
     if sl_lower.starts_with("volume{") {
         return false;
     }
-    if sl_lower.contains(r#"\$recycle.bin\"#) || sl_lower.ends_with(r#"\$recycle.bin"#) {
+    if sl_lower.contains(r#"\$recycle.bin\"#)
+        || sl_lower.ends_with(r#"\$recycle.bin"#)
+        || sl_lower.contains(r#"\.trash\"#)
+        || sl_lower.ends_with(r#"\.trash"#)
+        || sl_lower.contains(r#"\.trashes\"#)
+        || sl_lower.ends_with(r#"\.trashes"#)
+        || sl_lower.contains(r#"\.local\share\trash\"#)
+        || sl_lower.ends_with(r#"\.local\share\trash"#)
+    {
         return false;
     }
     // 盘符路径：X:\...
@@ -302,7 +323,11 @@ fn path_file_times(path: &str) -> FileTimes {
 fn collect_add_meta(path: &str) -> AddFileMeta {
     if let Some(probe) = file_identity::probe_path_fast(path) {
         let item_type = if probe.is_dir {
-            "folder"
+            if is_app_bundle_name_or_path(Path::new(path)) {
+                "exe"
+            } else {
+                "folder"
+            }
         } else {
             classify_by_extension(
                 Path::new(path)
@@ -345,7 +370,11 @@ fn probe_import_entry(path: String) -> Result<AddFileMeta, AddItemFailure> {
     }
     if let Some(probe) = file_identity::probe_path_fast(&path) {
         let item_type = if probe.is_dir {
-            "folder"
+            if is_app_bundle_name_or_path(Path::new(&path)) {
+                "exe"
+            } else {
+                "folder"
+            }
         } else {
             classify_by_extension(
                 Path::new(&path)
@@ -1852,7 +1881,7 @@ const SCAN_SKIP_DIRS: &[&str] = &[
     "__pycache__",
 ];
 /// 仅在盘根一级跳过的系统目录（子目录里同名的用户文件夹照常扫描）。
-const SCAN_SKIP_ROOT_DIRS: &[&str] = &["Windows"];
+const SCAN_SKIP_ROOT_DIRS: &[&str] = &["Windows", "System", "private", "dev", "cores", "Volumes", "proc", "sys"];
 /// 全机唯一性扫描的条目上限。开发机常见 500 万以上条目（BUG-05：3M 上限在真实机器上必然触顶失败）。
 const SCAN_MAX_ENTRIES: usize = 12_000_000;
 
@@ -1863,6 +1892,7 @@ fn is_regenerable_cache_dir(parent: &std::path::Path, name: &str) -> bool {
         && parent.join("Assets").is_dir()
         && parent.join("ProjectSettings").is_dir()
 }
+#[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// 每个失效对象最多保留的候选匹配数，供用户确认。达到 2 即可展示歧义并停止再找，避免浪费扫描预算。
@@ -2026,6 +2056,7 @@ fn scan_dir_tree(
     budget: &mut usize,
     ctl: &ScanControl<'_>,
 ) -> Result<(), String> {
+    #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
     let start_budget = *budget;
     let mut seen: usize = 0;
@@ -2059,18 +2090,31 @@ fn scan_dir_tree(
                 (ctl.progress)((SCAN_MAX_ENTRIES.saturating_sub(*budget)) as u64, root);
             }
 
+            #[cfg(not(windows))]
+            if entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(true) {
+                continue;
+            }
             let meta = match entry.metadata() {
                 Ok(m) => m,
                 Err(_) => continue,
             };
             // 跳过 junction/符号链接，避免遍历成环
+            #[cfg(windows)]
             if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 continue;
             }
 
             if meta.is_dir() {
+                let entry_path = entry.path();
+                // 跳过 macOS .app 应用程序包内部（海量 Contents/Frameworks 资源并非用户散落文件）
+                if is_app_bundle_name_or_path(&entry_path) {
+                    continue;
+                }
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
+                if name == ".Trash" || name == ".Trashes" {
+                    continue;
+                }
                 if SCAN_SKIP_DIRS.iter().any(|s| name.eq_ignore_ascii_case(s)) {
                     continue;
                 }
@@ -2346,6 +2390,23 @@ mod tests {
         assert_eq!(detect_type(r"D:\Music\track.wma"), "exe");
     }
 
+
+    #[test]
+    fn macos_app_bundle_and_shell_scripts_classify_and_trash_paths_rejected() {
+        let dir = std::env::temp_dir().join(format!("tl_mac_app_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = dir.join("Keynote.app");
+        std::fs::create_dir_all(&app).unwrap();
+        assert_eq!(detect_type(&app.to_string_lossy()), "exe", ".app 目录包应识别为应用而非普通文件夹");
+        assert_eq!(classify_by_extension(Some("app")), "exe");
+        assert_eq!(classify_by_extension(Some("sh")), "bat");
+        assert_eq!(classify_by_extension(Some("zsh")), "bat");
+        assert_eq!(classify_by_extension(Some("command")), "bat");
+        assert!(!has_user_path_form("/Users/alice/.Trash/Keynote.app"), "macOS 废纸篓路径不得作为合法用户重定位路径");
+        assert!(!has_user_path_form("/Volumes/USB/.Trashes/501/doc.pdf"), "外置盘 .Trashes 路径不得作为合法用户重定位路径");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn detect_type_keeps_existing_file_types() {
         assert_eq!(detect_type(r"D:\Images\cover.png"), "image");
@@ -2475,7 +2536,12 @@ mod tests {
         let outer = base.to_string_lossy().into_owned();
         let inner = base.join("inner").to_string_lossy().into_owned();
         let sibling = base.join("innerX").to_string_lossy().into_owned();
-        let roots = resolve_scan_roots(Some(&[inner.clone(), outer.to_uppercase(), outer.clone()][..])).unwrap();
+        let dup = if std::path::Path::new(&outer.to_uppercase()).is_dir() {
+            outer.to_uppercase()
+        } else {
+            format!(" {outer} ")
+        };
+        let roots = resolve_scan_roots(Some(&[inner.clone(), dup, outer.clone()][..])).unwrap();
         assert_eq!(roots.len(), 1, "嵌套/重复只保留最外层：{roots:?}");
         assert_eq!(roots[0].to_lowercase(), outer.to_lowercase());
         let roots = resolve_scan_roots(Some(&[inner.clone(), sibling.clone()][..])).unwrap();

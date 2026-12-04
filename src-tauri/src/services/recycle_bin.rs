@@ -30,7 +30,17 @@ pub fn move_to_recycle_bin(path: &str) -> Result<(), String> {
         return move_to_recycle_bin_windows(location);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        return move_to_recycle_bin_macos(location);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        return move_to_recycle_bin_xdg(location);
+    }
+
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = location;
         Err("当前平台不支持将本地文件移到回收站".to_string())
@@ -49,7 +59,15 @@ pub fn assess_recycle_eligibility(path: &str) -> Result<(), String> {
     if is_unc_or_network_path(&lower) {
         return Err("网络路径无法移到回收站，已取消删除以免永久丢失".to_string());
     }
-    if lower.contains(r"\$recycle.bin\") || lower.ends_with(r"\$recycle.bin") {
+    if lower.contains(r"\$recycle.bin\")
+        || lower.ends_with(r"\$recycle.bin")
+        || lower.contains(r"\.trash\")
+        || lower.ends_with(r"\.trash")
+        || lower.contains(r"\.trashes\")
+        || lower.ends_with(r"\.trashes")
+        || lower.contains(r"\.local\share\trash\")
+        || lower.ends_with(r"\.local\share\trash")
+    {
         return Err("不能对回收站路径执行回收删除".to_string());
     }
     Ok(())
@@ -169,6 +187,192 @@ pub fn path_is_definitely_missing(path: &Path) -> Result<bool, String> {
     interpret_try_exists(path.try_exists())
 }
 
+#[cfg(target_os = "macos")]
+fn volume_allows_recycle_macos(path: &Path) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("无法解析当前目录：{e}"))?
+            .join(path)
+    };
+    let c_path = CString::new(abs.as_os_str().as_bytes())
+        .map_err(|_| "路径包含非法字符".to_string())?;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut st) } != 0 {
+        return Err("无法确认文件所在卷信息，已取消删除以免永久丢失".to_string());
+    }
+    if (st.f_flags & (libc::MNT_LOCAL as u32)) == 0 {
+        return Err("网络或远程卷无法安全移到废纸篓，已取消删除以免永久丢失".to_string());
+    }
+    if (st.f_flags & (libc::MNT_RDONLY as u32)) != 0 {
+        return Err("所在磁盘处于只读状态，无法移到废纸篓".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn move_to_recycle_bin_macos(path: &Path) -> Result<(), String> {
+    volume_allows_recycle_macos(path)?;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("无法解析当前目录：{e}"))?
+            .join(path)
+    };
+    // 走 Foundation NSFileManager.trashItemAtURL（JXA 直调 Objective-C，无需 AppleEvents 自动化授权，
+    // 支持外置 APFS/HFS+ 卷独立 .Trashes、保留访达“放回原处”元数据，且卷不支持废纸篓时直接报错绝不降级永久删除）。
+    const JXA_TRASH: &str = r#"ObjC.import('Foundation');
+function run(argv) {
+  var fm = $.NSFileManager.defaultManager;
+  var url = $.NSURL.fileURLWithPath($(argv[0]));
+  var err = Ref();
+  var ok = fm.trashItemAtURLResultingItemURLError(url, null, err);
+  if (!ok) {
+    var msg = err[0] && err[0].localizedDescription ? ObjC.unwrap(err[0].localizedDescription) : '无法移到废纸篓';
+    throw new Error(msg);
+  }
+}"#;
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", JXA_TRASH, "--"])
+        .arg(&abs)
+        .output()
+        .map_err(|e| format!("无法调用 macOS 废纸篓服务：{e}"))?;
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            "移到废纸篓失败，源文件未删除".to_string()
+        } else {
+            format!("移到废纸篓失败：{detail}")
+        });
+    }
+    if !path_is_definitely_missing(&abs)? {
+        return Err("未能移到废纸篓，源文件仍在原位".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn copy_dir_recursive_for_trash(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("无法创建回收站目录：{e}"))?;
+    for entry in std::fs::read_dir(src).map_err(|e| format!("无法读取待回收目录：{e}"))? {
+        let entry = entry.map_err(|e| format!("无法读取待回收目录项：{e}"))?;
+        let ft = entry.file_type().map_err(|e| format!("无法读取文件类型：{e}"))?;
+        let to = dst.join(entry.file_name());
+        if ft.is_symlink() {
+            let target = std::fs::read_link(entry.path()).map_err(|e| e.to_string())?;
+            std::os::unix::fs::symlink(target, &to).map_err(|e| e.to_string())?;
+        } else if ft.is_dir() {
+            copy_dir_recursive_for_trash(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), &to).map_err(|e| format!("无法复制文件至回收站：{e}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn move_to_recycle_bin_xdg(path: &Path) -> Result<(), String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("无法解析当前目录：{e}"))?
+            .join(path)
+    };
+    let trash_base = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".local").join("share"))
+        })
+        .ok_or_else(|| "无法解析 XDG 回收站目录，已取消删除以免永久丢失".to_string())?
+        .join("Trash");
+    let files_dir = trash_base.join("files");
+    let info_dir = trash_base.join("info");
+    std::fs::create_dir_all(&files_dir).map_err(|e| format!("无法创建回收站目录：{e}"))?;
+    std::fs::create_dir_all(&info_dir).map_err(|e| format!("无法创建回收站元数据目录：{e}"))?;
+
+    let orig_name = abs
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("item");
+    let mut seq = 0u64;
+    let (dest_file, info_file) = loop {
+        let candidate = if seq == 0 {
+            orig_name.to_string()
+        } else {
+            format!("{orig_name}.{seq}")
+        };
+        let df = files_dir.join(&candidate);
+        let inf = info_dir.join(format!("{candidate}.trashinfo"));
+        if !df.exists() && !inf.exists() {
+            break (df, inf);
+        }
+        seq += 1;
+    };
+
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let info_body = format!(
+        "[Trash Info]\nPath={}\nDeletionDate=1970-01-01T00:00:00\n#UnixTimestamp={secs}\n",
+        abs.to_string_lossy()
+    );
+    crate::extensions::fs_util::atomic_write_str(&info_file, &info_body)
+        .map_err(|e| format!("无法写入回收站还原信息：{e}"))?;
+
+    match std::fs::rename(&abs, &dest_file) {
+        Ok(()) => {}
+        Err(_) => {
+            // 跨挂载点（如 /tmp tmpfs -> ~/.local/share/Trash）：先完整复制校验存在后再移除原路径，绝不裸删
+            let meta = std::fs::symlink_metadata(&abs)
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&info_file);
+                    format!("无法读取待回收对象：{e}")
+                })?;
+            let copy_res = if meta.is_dir() {
+                copy_dir_recursive_for_trash(&abs, &dest_file)
+            } else {
+                std::fs::copy(&abs, &dest_file)
+                    .map(|_| ())
+                    .map_err(|e| format!("无法复制待回收文件：{e}"))
+            };
+            if let Err(e) = copy_res {
+                let _ = std::fs::remove_file(&info_file);
+                let _ = std::fs::remove_file(&dest_file);
+                let _ = std::fs::remove_dir_all(&dest_file);
+                return Err(e);
+            }
+            if !dest_file.exists() {
+                let _ = std::fs::remove_file(&info_file);
+                return Err("未能写入回收站目标文件，已取消删除".to_string());
+            }
+            let rm_res = if meta.is_dir() {
+                std::fs::remove_dir_all(&abs)
+            } else {
+                std::fs::remove_file(&abs)
+            };
+            if let Err(e) = rm_res {
+                return Err(format!("已复制到回收站但移除原文件失败：{e}"));
+            }
+        }
+    }
+    if !path_is_definitely_missing(&abs)? {
+        return Err("未能移到回收站，源文件仍在原位".to_string());
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 fn path_tree_size(path: &Path) -> Result<u64, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("无法读取待回收对象大小：{e}"))?;
     if meta.is_file() {
@@ -255,6 +459,7 @@ fn query_recycle_capacity(path: &Path) -> Result<RecycleCapacity, String> {
 }
 
 /// 官方 SHQUERYRBINFO 仅有已用空间与项目数，不含上限。
+#[cfg(windows)]
 #[repr(C)]
 struct ShQueryRbInfo {
     cb_size: u32,
@@ -262,6 +467,7 @@ struct ShQueryRbInfo {
     num_items: i64,
 }
 
+#[cfg(windows)]
 fn query_recycle_used(path: &Path) -> Result<i64, String> {
     use windows_sys::Win32::UI::Shell::SHQueryRecycleBinW;
 
@@ -286,6 +492,7 @@ fn query_recycle_used(path: &Path) -> Result<i64, String> {
     Ok(info.size.max(0))
 }
 
+#[cfg(windows)]
 fn query_recycle_max_bytes(path: &Path) -> Result<i64, String> {
     use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
     use windows_sys::Win32::System::Registry::{
@@ -665,6 +872,12 @@ mod tests {
         assert!(assess_recycle_eligibility(r"C:\$Recycle.Bin\S-1-5-18\file")
             .unwrap_err()
             .contains("回收站"));
+        assert!(assess_recycle_eligibility("/Users/alice/.Trash/report.pdf")
+            .unwrap_err()
+            .contains("回收站"));
+        assert!(assess_recycle_eligibility("/Volumes/Ext/.Trashes/501/report.pdf")
+            .unwrap_err()
+            .contains("回收站"));
         // 本地扩展前缀不是网络路径
         assert!(assess_recycle_eligibility(r"\\?\C:\Users\a\file.exe").is_ok());
         assert!(assess_recycle_eligibility(r"C:\Users\a\file.exe").is_ok());
@@ -673,7 +886,10 @@ mod tests {
 
     #[test]
     fn missing_path_is_already_gone_success() {
-        let err_or_ok = move_to_recycle_bin(r"D:\__tl_test_recycle_missing__\gone.exe");
+        let missing = std::env::temp_dir()
+            .join(format!("__tl_test_recycle_missing_{}__", std::process::id()))
+            .join("gone.exe");
+        let err_or_ok = move_to_recycle_bin(&missing.to_string_lossy());
         assert_eq!(err_or_ok, Ok(()));
     }
 

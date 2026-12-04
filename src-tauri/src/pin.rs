@@ -45,9 +45,11 @@ const DRAG_SETTLE: Duration = Duration::from_millis(350);
 const LEAVE_COLLAPSE: Duration = Duration::from_millis(400);
 /// 顶栏原生拖动命中高度（逻辑像素）。与 `.pin-chrome` 的 `min-height: 32px` 对齐；
 /// E2E D-PIN-03 / D-PIN-04 点 `t+16`（已在此范围内）。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const PIN_CAPTION_LOGIC: i32 = 32;
 
 /// 客户区 Y 是否落在钉住顶栏拖动区（物理像素，按 DPI 缩放）。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn caption_hit(client_y: i32, scale: f64) -> bool {
     client_y >= 0 && client_y < (PIN_CAPTION_LOGIC as f64 * scale).round() as i32
 }
@@ -689,13 +691,24 @@ fn anim_start(pw: u32, hw: u32) -> u32 {
 /// 收起：quick 窗口隐藏，原生把手贴边显示（见 pin_strip）
 fn show_handle(app: &AppHandle) {
     if let Some((rect, _, _)) = drawer_geometry(app, false) {
-        let edge = rt().settings.edge;
-        refresh_peek(app);
-        crate::pin_strip::show(app, rect, edge);
+        #[cfg(windows)]
+        {
+            let edge = rt().settings.edge;
+            refresh_peek(app);
+            crate::pin_strip::show(app, rect, edge);
+        }
+        // 非 Windows（如 macOS）：直接复用 quick WebView 缩放到贴边探头尺寸（68×148 逻辑像素），
+        // 由前端收起态探头卡片承接悬停展开，无需 Win32 分层窗口即可实现完整边缘抽屉体验。
+        #[cfg(not(windows))]
+        if let Some(window) = app.get_webview_window(crate::quick::QUICK_LABEL) {
+            set_bounds(&window, rect);
+            show_no_activate(&window);
+        }
     }
 }
 
 /// 从当前钉住来源取标题、数量、前三项名称和来源色，交给原生探头绘制。
+#[cfg_attr(not(windows), allow(dead_code))]
 fn refresh_peek(app: &AppHandle) {
     let source = settings().source;
     let (title, count, names, stripe) = if let Some(db) = app.try_state::<Database>() {
@@ -731,6 +744,7 @@ fn refresh_peek(app: &AppHandle) {
     );
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn source_color(conn: &rusqlite::Connection, source: Option<PinSource>) -> Option<String> {
     match source? {
         PinSource::Cabinet(id) => conn
@@ -792,7 +806,8 @@ pub fn restore(app: &AppHandle) -> Result<(), String> {
             // 无阴影：tao 给带阴影的无边框窗口在客户区四周留出系统边框宽的内缩（Win10 每边约 8px），
             // 抽屉的内容就会比窗口窄、且贴不到屏幕边（实测窗口 320 / 页面 304）
             let _ = window.set_shadow(false);
-            // 收起 = quick 窗口隐藏（WebView 不画），只留原生把手
+            // Windows 收起 = quick 窗口隐藏（只留 Win32 原生把手）；macOS 在 show_handle 中把 quick 置为贴边探头矩形显示
+            #[cfg(windows)]
             hide_window(&window);
             emit_view(&window);
             set_foreground_hook(app, true);
@@ -801,6 +816,8 @@ pub fn restore(app: &AppHandle) -> Result<(), String> {
             {
                 rt().drawer = DrawerState::HiddenFullscreen;
                 crate::pin_strip::hide(app);
+                #[cfg(not(windows))]
+                hide_window(&window);
                 emit_view(&window);
             } else {
                 show_handle(app);
@@ -927,6 +944,7 @@ pub fn collapse(app: &AppHandle, from_leave: bool) -> Result<bool, String> {
     rt().drawer = DrawerState::Collapsed;
     animate(app, &window, pw, anim_start(pw, hw));
     show_handle(app);
+    #[cfg(windows)]
     hide_window(&window);
     emit_view(&window);
     Ok(true)
@@ -1103,8 +1121,19 @@ fn cursor_inside(window: &WebviewWindow) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = window;
-        false
+        let (Ok(pt), Ok(pos), Ok(size)) = (
+            window.app_handle().cursor_position(),
+            window.outer_position(),
+            window.outer_size(),
+        ) else {
+            return false;
+        };
+        let x = pt.x.round() as i32;
+        let y = pt.y.round() as i32;
+        x >= pos.x
+            && x < pos.x + size.width as i32
+            && y >= pos.y
+            && y < pos.y + size.height as i32
     }
 }
 
@@ -1142,8 +1171,7 @@ fn is_foreground(window: &WebviewWindow) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = window;
-        false
+        window.is_focused().unwrap_or(false)
     }
 }
 
@@ -1256,6 +1284,7 @@ fn settle_after_move(app: &AppHandle) {
 }
 
 /// 前台变化（WinEvent 回调，主线程）：抽屉把手按前台全屏隐藏 / 恢复
+#[cfg_attr(not(windows), allow(dead_code))]
 fn on_foreground_changed(app: &AppHandle) {
     let (surface, mode, drawer) = {
         let r = rt();
@@ -1593,6 +1622,7 @@ pub struct PinItems {
 
 /// 钉住视图内容：柜含全部子柜（F16 默认口径）、标签含全部子标签；排序同文件柜视图。
 /// 直接在 SQLite 层下推 `ORDER BY ... LIMIT 500` 与去重计数，免除为 15k~30k 对象全量分块水合后再丢弃。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn load_items(
     conn: &rusqlite::Connection,
     source: Option<PinSource>,
@@ -1676,6 +1706,7 @@ pub fn load_items(
     })
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn cabinet_path(cabinets: &[crate::models::cabinet::Cabinet], id: i64) -> String {
     let mut names = Vec::new();
     let mut seen = std::collections::HashSet::new();

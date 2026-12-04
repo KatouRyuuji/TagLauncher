@@ -30,6 +30,7 @@ const PRECREATE_DELAY: Duration = Duration::from_millis(1500);
 /// 隐藏超过这么久后把快速窗的 WebView2 降为低内存目标（MemoryUsageTargetLevel=Low，§3.3）；
 /// 唤出时先恢复 Normal。不用 TrySuspend：恢复有延迟，和「极速」冲突。
 const LOW_MEMORY_AFTER: Duration = Duration::from_secs(300);
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const QUICK_MEMORY_EVENT: &str = "quick-memory-level";
 pub const HIDE_ON_BLUR_KEY: &str = "quick.hide_on_blur";
 pub const KEEP_INPUT_KEY: &str = "quick.keep_input";
@@ -442,6 +443,7 @@ pub(crate) fn apply_glass_effect(window: &WebviewWindow) {
     if !INTENDED_VISIBLE.load(Ordering::SeqCst) {
         return;
     }
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut native = false;
     #[cfg(windows)]
     {
@@ -807,7 +809,12 @@ fn native_show(window: &tauri::WebviewWindow, activate: bool) {
         set_controller_visible(window, true);
     }
     #[cfg(not(windows))]
-    let _ = (window, activate);
+    {
+        let _ = window.show();
+        if activate {
+            let _ = window.set_focus();
+        }
+    }
 }
 
 /// 同 [`native_show`]：tao 标志可能停在「隐藏」（钉住表面原生显示过），tauri hide 会跳过
@@ -825,7 +832,9 @@ fn native_hide(window: &tauri::WebviewWindow) {
         }
     }
     #[cfg(not(windows))]
-    let _ = window;
+    {
+        let _ = window.hide();
+    }
 }
 
 fn hide_for_epoch(app: &AppHandle, epoch: u64) {

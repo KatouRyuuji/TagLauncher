@@ -51,12 +51,18 @@ pub struct AudioPreviewInfo {
 pub fn get_object_file_info(path: &str) -> Result<ObjectFileInfo, String> {
     let path_buf = PathBuf::from(path);
     let meta = std::fs::metadata(&path_buf).map_err(|e| e.to_string())?;
-    let is_dir = meta.is_dir();
+    let is_app_bundle =
+        meta.is_dir() && crate::services::item_service::is_app_bundle_name_or_path(&path_buf);
+    let is_dir = meta.is_dir() && !is_app_bundle;
     let is_file = meta.is_file();
     Ok(ObjectFileInfo {
         name: display_name(&path_buf, path),
         path: path.to_string(),
-        item_type: detect_preview_type_with_dir(&path_buf, is_dir).to_string(),
+        item_type: if is_app_bundle {
+            "exe".to_string()
+        } else {
+            detect_preview_type_with_dir(&path_buf, is_dir).to_string()
+        },
         is_file,
         is_dir,
         size: is_file.then_some(meta.len()),
@@ -84,11 +90,17 @@ pub fn list_object_directory(path: &str) -> Result<Vec<ObjectDirectoryEntry>, St
         if meta.file_type().is_symlink() {
             continue;
         }
-        let is_dir = meta.is_dir();
-        let is_file = meta.is_file();
         let path_buf = entry.path();
+        let is_app_bundle =
+            meta.is_dir() && crate::services::item_service::is_app_bundle_name_or_path(&path_buf);
+        let is_dir = meta.is_dir() && !is_app_bundle;
+        let is_file = meta.is_file();
         // 直接复用 DirEntry::metadata() 已缓存的 is_dir，避免旧实现 detect_preview_type 再做 5000 次 stat 系统调用
-        let item_type = detect_preview_type_with_dir(&path_buf, is_dir).to_string();
+        let item_type = if is_app_bundle {
+            "exe".to_string()
+        } else {
+            detect_preview_type_with_dir(&path_buf, is_dir).to_string()
+        };
         entries.push(ObjectDirectoryEntry {
             name: entry.file_name().to_string_lossy().into_owned(),
             path: path_buf.to_string_lossy().into_owned(),

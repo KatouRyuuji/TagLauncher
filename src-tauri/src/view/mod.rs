@@ -179,8 +179,18 @@ pub(crate) fn dir_equals(a: &str, b: &str) -> bool {
     dir_chars_lower(pa).eq(dir_chars_lower(pb))
 }
 
-/// `normalizeDir`：`/` → `\`，去掉末尾的 `\`
+/// `normalizeDir`：Windows 路径统一为 `\`，POSIX 绝对路径（`/Users/...`）保留 `/`，去掉末尾分隔符
 pub fn normalize_dir(path: &str) -> String {
+    if path.starts_with('/') && !path.starts_with("//") {
+        let trimmed = trim_dir_seps(path);
+        if trimmed.is_empty() {
+            return "/".to_string();
+        }
+        if !trimmed.as_bytes().contains(&b'\\') {
+            return trimmed.to_string();
+        }
+        return trimmed.replace('\\', "/");
+    }
     let trimmed = trim_dir_seps(path);
     if !trimmed.as_bytes().contains(&b'/') {
         return trimmed.to_string();
@@ -203,6 +213,7 @@ pub fn dir_key(path: &str) -> String {
 pub fn parent_dir(path: &str) -> String {
     let trimmed = trim_dir_seps(path);
     match trimmed.rfind(['/', '\\']) {
+        Some(0) if trimmed.starts_with('/') && !trimmed.starts_with("//") => "/".to_string(),
         Some(i) => normalize_dir(&trimmed[..i]),
         None => String::new(),
     }

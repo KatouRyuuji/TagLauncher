@@ -597,9 +597,22 @@ fn own_cabinet_items(conn: &Connection, cabinet_id: i64) -> Result<Vec<ItemWithT
 /// 分隔符统一为 `\`；LIKE 对 ASCII 不区分大小写，与 Windows 路径语义一致。
 const UNDER_FOLDER: &str = "replace(path, '/', '\\') LIKE ?1 ESCAPE '^'";
 
-/// 规范化关联文件夹路径：去首尾空白、分隔符统一为 `\`、去掉末尾分隔符（盘符根保留为 `D:\`）。
+/// 规范化关联文件夹路径：
+/// - Windows 盘符/UNC 路径：分隔符统一为 `\`、去掉末尾分隔符（盘符根保留为 `D:\`）；
+/// - POSIX 绝对路径（`/Users/...`，非 `//`）：保留 `/` 分隔符并去掉末尾 `/`（根 `/` 保留为 `/`），
+///   确保 macOS 下 `FSEvents` 目录监视、`Path::is_dir` 与面包屑展示均为原生路径。
 pub fn normalize_folder(folder: &str) -> String {
-    let unified = folder.trim().replace('/', "\\");
+    let raw = folder.trim();
+    if raw.starts_with('/') && !raw.starts_with("//") {
+        let unified = raw.replace('\\', "/");
+        let trimmed = unified.trim_end_matches('/');
+        return if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        };
+    }
+    let unified = raw.replace('/', "\\");
     let trimmed = unified.trim_end_matches('\\');
     if trimmed.len() == 2 && trimmed.ends_with(':') {
         format!("{trimmed}\\")
@@ -608,9 +621,9 @@ pub fn normalize_folder(folder: &str) -> String {
     }
 }
 
-/// 关联文件夹的前缀（规范化后带末尾 `\`），用于判断路径是否位于其下。
+/// 关联文件夹的前缀（内部匹配统一转为 `\` 并带末尾 `\`），用于 `UNDER_FOLDER` 与 `path_under`。
 pub fn folder_prefix(folder: &str) -> String {
-    let normalized = normalize_folder(folder);
+    let normalized = normalize_folder(folder).replace('/', "\\");
     if normalized.ends_with('\\') {
         normalized
     } else {
@@ -879,6 +892,18 @@ pub fn set_cabinet_folder(
                 return Err("该文件柜包含子柜；关联文件夹的文件柜只能在最底层，请先移走子柜".to_string());
             }
             let normalized = normalize_folder(folder);
+            if !normalized.is_empty() {
+                let conflict: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM cabinets WHERE id != ?1 AND folder_path IS NOT NULL AND lower(replace(folder_path, '/', '\\')) = lower(replace(?2, '/', '\\')))",
+                        params![cabinet_id, &normalized],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if conflict {
+                    return Err("该文件夹已关联到其他文件柜".to_string());
+                }
+            }
             let exists_dir = {
                 #[cfg(windows)]
                 {
@@ -1009,6 +1034,12 @@ mod tests {
         ));
         assert!(!path_under(r"D:\Media", &folder_prefix(r"D:\Media")));
         assert!(!path_under(r"D:\MediaX\y", &folder_prefix(r"D:\Media")));
+        assert_eq!(normalize_folder(" /Users/alice/Movies/ "), "/Users/alice/Movies");
+        assert_eq!(normalize_folder("/"), "/");
+        assert!(path_under(
+            "/Users/alice/Movies/clip.mp4",
+            &folder_prefix("/Users/alice/Movies")
+        ));
     }
 
     fn parent_of(conn: &Connection, id: i64) -> Option<i64> {

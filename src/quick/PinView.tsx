@@ -8,6 +8,7 @@ import { latestOnly, SKIPPED } from "../lib/latestOnly";
 import { announceWindowWrite, onAnyDataChanged } from "../lib/dataSync";
 import { itemDisplayName } from "../lib/itemDisplay";
 import type { PinViewState } from "../lib/desktopShortcut";
+import { isMacPlatform } from "../lib/platform";
 import { quickKeyAction, stepIndex } from "./quickModel";
 import { filterPinItems, PIN_LEAVE_COLLAPSE_MS, pinCountText } from "./pinModel";
 import { ItemTypeIcon } from "../components/ItemVisualIcon";
@@ -29,7 +30,9 @@ export function PinView({ view }: { view: PinViewState }) {
   const [selected, setSelected] = useState(0);
   const [tick, setTick] = useState(0);
   const [load] = useState(() => latestOnly((_: null) => db.pinItems()));
+  const isMac = isMacPlatform();
   const leaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const enterTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => onAnyDataChanged(() => setTick((t) => t + 1)), []);
   useEffect(() => {
@@ -49,6 +52,8 @@ export function PinView({ view }: { view: PinViewState }) {
   const clearTimers = () => {
     if (leaveTimer.current) clearTimeout(leaveTimer.current);
     leaveTimer.current = null;
+    if (enterTimer.current) clearTimeout(enterTimer.current);
+    enterTimer.current = null;
   };
 
   useEffect(() => {
@@ -139,8 +144,30 @@ export function PinView({ view }: { view: PinViewState }) {
       data-testid="pin-panel"
       data-mode={settings.mode}
       data-edge={settings.edge}
-      style={isDrawer ? { width: "var(--pin-drawer-width)" } : undefined}
+      data-collapsed={collapsed ? "true" : undefined}
+      style={isDrawer ? { width: isMac && collapsed ? "100%" : "var(--pin-drawer-width)" } : undefined}
     >
+      {isMac && collapsed && drawer === "collapsed" && (
+        <button
+          type="button"
+          className="pin-mac-peek"
+          data-testid="pin-mac-peek"
+          aria-label="展开边缘抽屉"
+          onMouseEnter={() => {
+            if (enterTimer.current) clearTimeout(enterTimer.current);
+            enterTimer.current = setTimeout(() => void db.pinExpand().catch(() => {}), 120);
+          }}
+          onMouseLeave={() => {
+            if (enterTimer.current) clearTimeout(enterTimer.current);
+            enterTimer.current = null;
+          }}
+          onClick={() => void db.pinExpand().catch(() => {})}
+        >
+          <span className="pin-mac-peek-bar" aria-hidden="true" />
+          <span className="pin-mac-peek-title">{missing ? "钉住" : (data?.title ?? "钉住")}</span>
+          {data && !missing && <span className="pin-mac-peek-count">{data.total}</span>}
+        </button>
+      )}
       <div className="pin-chrome" data-tauri-drag-region data-testid="pin-header">
       <div className="pin-stripe" aria-hidden="true" />
       <div className="pin-header" data-tauri-drag-region>

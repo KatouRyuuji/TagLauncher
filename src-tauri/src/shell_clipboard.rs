@@ -2,6 +2,7 @@
 //!
 //! CF_HDROP 的内存布局（DROPFILES 头 + 双零结尾的 UTF-16 路径表）由纯函数生成与解析，便于单测；
 //! 真正读写剪贴板、弹对话框的部分只在 Windows 上编译。
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use crate::db::Database;
 use crate::services::item_service;
@@ -244,6 +245,95 @@ mod win {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod mac {
+    /// 将本地文件路径作为 Finder 文件对象（`NSURL`）写入 `NSPasteboard.generalPasteboard`，
+    /// 支持直接粘贴到访达文件夹、微信/飞书/Slack 等桌面软件或文本编辑器。
+    pub fn write_files(paths: &[String]) -> Result<(), String> {
+        const JXA_WRITE: &str = r#"ObjC.import('AppKit');
+function run(argv) {
+  var pb = $.NSPasteboard.generalPasteboard;
+  pb.clearContents;
+  var arr = $.NSMutableArray.alloc.init;
+  for (var i = 0; i < argv.length; i++) {
+    arr.addObject($.NSURL.fileURLWithPath($(argv[i])));
+  }
+  if (!pb.writeObjects(arr)) {
+    throw new Error('写入 macOS 剪贴板失败');
+  }
+}"#;
+        let out = std::process::Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", JXA_WRITE, "--"])
+            .args(paths)
+            .output()
+            .map_err(|e| format!("无法调用 macOS 剪贴板服务：{e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "写入剪贴板失败：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+
+    /// 读取 macOS 剪贴板中的文件 URL（优先）或纯文本路径行。
+    pub fn read_paths() -> Result<Vec<String>, String> {
+        const JXA_READ: &str = r#"ObjC.import('AppKit');
+function run() {
+  var pb = $.NSPasteboard.generalPasteboard;
+  var classes = $.NSArray.arrayWithObject($.NSURL.class);
+  var opts = $.NSDictionary.dictionaryWithObjectForKey($(true), $.NSPasteboardURLReadingFileURLsOnlyKey);
+  var urls = pb.readObjectsForClassesOptions(classes, opts);
+  var out = [];
+  if (urls && urls.count > 0) {
+    for (var i = 0; i < urls.count; i++) {
+      var p = urls.objectAtIndex(i).path;
+      if (p) out.push(ObjC.unwrap(p));
+    }
+    return JSON.stringify(out);
+  }
+  var s = pb.stringForType($.NSPasteboardTypeString);
+  if (s) {
+    return JSON.stringify(ObjC.unwrap(s).split(/\r?\n/));
+  }
+  return '[]';
+}"#;
+        let out = std::process::Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", JXA_READ])
+            .output()
+            .map_err(|e| format!("读取剪贴板失败：{e}"))?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(serde_json::from_str::<Vec<String>>(text.trim()).unwrap_or_default())
+    }
+
+    /// 弹出 macOS 原生应用选择面板并用所选 `.app` 打开目标文件。
+    pub fn open_with(path: String) {
+        let _ = std::thread::Builder::new()
+            .name("tl-open-with".into())
+            .spawn(move || {
+                const SCRIPT: &str = r#"on run argv
+    set chosenApp to POSIX path of (choose application with prompt "选择用于打开此文件的应用程序：")
+    do shell script "/usr/bin/open -a " & quoted form of chosenApp & " -- " & quoted form of (item 1 of argv)
+end run"#;
+                let res = std::process::Command::new("/usr/bin/osascript")
+                    .args(["-e", SCRIPT, "--", &path])
+                    .output();
+                if let Ok(out) = res {
+                    if !out.status.success() {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        // 用户点「取消」（-128）属正常交互，不记告警
+                        if !err.contains("-128") {
+                            log::warn!("[open-with] macOS 选择打开方式失败：{}", err.trim());
+                        }
+                    }
+                }
+            });
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CopyFilesResult {
@@ -255,12 +345,18 @@ pub struct CopyFilesResult {
 /// 经只读连接池批量取数并在锁外完成路径校验与卷句柄复用重定位，避免大选集复制时长时间独占全局写锁。
 #[tauri::command(async)]
 pub fn copy_items_as_files(db: State<Database>, ids: Vec<i64>) -> Result<CopyFilesResult, String> {
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_variables))]
     let (paths, missing) = item_service::resolve_existing_paths_batch(&db, &ids)?;
     if paths.is_empty() {
         return Err("所选对象的文件都不存在，无法复制".into());
     }
     #[cfg(windows)]
     win::write_files(&paths)?;
+    #[cfg(target_os = "macos")]
+    mac::write_files(&paths)?;
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    return Err("当前平台暂不支持将文件写入系统剪贴板".into());
+    #[cfg(any(windows, target_os = "macos"))]
     Ok(CopyFilesResult {
         copied: paths.len(),
         missing,
@@ -277,7 +373,9 @@ pub fn read_clipboard_candidates() -> Vec<String> {
 pub fn clipboard_collect_candidates() -> Result<Vec<String>, String> {
     #[cfg(windows)]
     let raw = win::read_paths()?;
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let raw = mac::read_paths()?;
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     let raw: Vec<String> = Vec::new();
     Ok(sanitize_paths(raw))
 }
@@ -294,6 +392,11 @@ pub fn open_with_dialog(db: State<Database>, id: i64) -> Result<(), String> {
     }
     #[cfg(windows)]
     win::open_with(path);
+    #[cfg(target_os = "macos")]
+    mac::open_with(path);
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    return Err("当前平台暂不支持系统打开方式对话框".into());
+    #[cfg(any(windows, target_os = "macos"))]
     Ok(())
 }
 

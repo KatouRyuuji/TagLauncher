@@ -208,6 +208,7 @@ impl PressGate {
 }
 
 /// 窗口矩形 (l, t, r, b) 是否覆盖整个显示器矩形
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn covers_monitor(window: (i32, i32, i32, i32), monitor: (i32, i32, i32, i32)) -> bool {
     window.0 <= monitor.0 && window.1 <= monitor.1 && window.2 >= monitor.2 && window.3 >= monitor.3
 }

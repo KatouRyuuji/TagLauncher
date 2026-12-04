@@ -19,6 +19,7 @@
 //! 不用 `SetWindowRgn`（会锯齿）也不用 `SetLayeredWindowAttributes`（与按像素 alpha 冲突）。
 //! HWND 比卡片大一圈阴影边距（约 10 逻辑像素）；贴边一侧边距为 0，仍与工作区齐平。阴影区点击穿透。
 //! 颜色：强调色由前端 `pin_handle_color` 告知；正文 / 底色由 `set_chrome`；探头内容由 `set_peek`。
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use crate::pin::{PinEdge, Rect};
 use std::sync::Mutex;

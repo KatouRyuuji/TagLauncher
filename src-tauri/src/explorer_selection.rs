@@ -102,7 +102,39 @@ pub fn selection_of(foreground: isize) -> Result<Vec<String>, String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn selection_of(_foreground: isize) -> Result<Vec<String>, String> {
+    // 若当前最前应用是 Finder（com.apple.finder），读取当前访达选中项的 POSIX 路径；
+    // 未授予自动化权限或前台非访达时平缓返回空列表，由上层自动降级为读取剪贴板文件。
+    const JXA_FINDER_SEL: &str = r#"ObjC.import('AppKit');
+function run() {
+  var front = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+  if (!front) return '[]';
+  var bid = front.bundleIdentifier ? ObjC.unwrap(front.bundleIdentifier) : '';
+  if (bid !== 'com.apple.finder') return '[]';
+  var finder = Application('Finder');
+  var sel = finder.selection();
+  var out = [];
+  for (var i = 0; i < sel.length; i++) {
+    try {
+      var u = $.NSURL.URLWithString($(sel[i].url()));
+      if (u && u.path) out.push(ObjC.unwrap(u.path));
+    } catch (e) {}
+  }
+  return JSON.stringify(out);
+}"#;
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", JXA_FINDER_SEL])
+        .output()
+        .map_err(|e| format!("读取访达选中项失败：{e}"))?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(serde_json::from_str::<Vec<String>>(text.trim()).unwrap_or_default())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn selection_of(_foreground: isize) -> Result<Vec<String>, String> {
     Ok(Vec::new())
 }

@@ -25,6 +25,7 @@ import { QUICK_COLLECT_EVENT, type CollectSession } from "../lib/collect";
 import { QuickCollect } from "./QuickCollect";
 import { ItemTypeIcon, ItemVisualIcon } from "../components/ItemVisualIcon";
 import type { PinViewState } from "../lib/desktopShortcut";
+import { isMacPlatform } from "../lib/platform";
 import { PinView } from "./PinView";
 
 export const QUICK_SHOWN_EVENT = "quick-shown";
@@ -495,8 +496,12 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
     });
   }, [clipboardPaths, clearClipboardPaths, run]);
 
+  const isMac = isMacPlatform();
+  const modLabel = isMac ? "⌘" : "Ctrl";
+  const altLabel = isMac ? "⌥" : "Alt";
+
   const onKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === "v" && clipboardPaths.length > 0) {
+    if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === "v" && clipboardPaths.length > 0) {
       event.preventDefault();
       collectClipboard();
       return;
@@ -614,7 +619,7 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
       </div>
       {clipboardPaths.length > 0 && !picker && (
         <button type="button" className="quick-button quick-clipboard" data-testid="quick-clipboard" data-count={clipboardPaths.length} onMouseDown={(e) => e.preventDefault()} onClick={collectClipboard}>
-          收纳剪贴板中的 {clipboardPaths.length} 项（Ctrl+Shift+V）
+          收纳剪贴板中的 {clipboardPaths.length} 项（{modLabel}+Shift+V）
         </button>
       )}
       {picker ? (
@@ -680,12 +685,12 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
             {status ? status.text : `收纳失败：${dropError}`}
           </span>
         ) : (
-          <span className="quick-shortcuts" title="Enter 打开 · Ctrl+Enter 位置 · Ctrl+Shift+C 复制路径 · Alt+Enter 主窗定位 · Ctrl+T 标签 · Esc 收起">
+          <span className="quick-shortcuts" title={`Enter 打开 · ${modLabel}+Enter 位置 · ${modLabel}+Shift+C 复制路径 · ${altLabel}+Enter 主窗定位 · ${modLabel}+T 标签 · Esc 收起`}>
             <span className="quick-kbd"><kbd>Enter</kbd>打开</span>
-            <span className="quick-kbd"><kbd>Ctrl+Enter</kbd>位置</span>
-            <span className="quick-kbd quick-kbd-optional"><kbd>Ctrl+Shift+C</kbd>复制</span>
-            <span className="quick-kbd quick-kbd-optional"><kbd>Alt+Enter</kbd>主窗</span>
-            <span className="quick-kbd"><kbd>Ctrl+T</kbd>标签</span>
+            <span className="quick-kbd"><kbd>{modLabel}+Enter</kbd>位置</span>
+            <span className="quick-kbd quick-kbd-optional"><kbd>{modLabel}+Shift+C</kbd>复制</span>
+            <span className="quick-kbd quick-kbd-optional"><kbd>{altLabel}+Enter</kbd>主窗</span>
+            <span className="quick-kbd"><kbd>{modLabel}+T</kbd>标签</span>
             <span className="quick-kbd"><kbd>Esc</kbd>收起</span>
           </span>
         )}

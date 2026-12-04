@@ -85,7 +85,7 @@ pub fn compose_status(
         .all(|c| registered_exe(c).is_some_and(|e| same_path(&e, current_exe)))
         && present > 0;
     ShellIntegrationStatus {
-        supported: cfg!(windows),
+        supported: cfg!(windows) || cfg!(target_os = "macos"),
         enabled: present == total,
         partial: present > 0 && present < total,
         registered_exe: registered,
@@ -238,16 +238,229 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use std::path::PathBuf;
+
+    const WORKFLOW_DIR_NAME: &str = "用 TagLauncher 收纳.workflow";
+
+    fn workflow_dir() -> Option<PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Services")
+                .join(WORKFLOW_DIR_NAME),
+        )
+    }
+
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    fn xml_unescape(s: &str) -> String {
+        s.replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&gt;", ">")
+            .replace("&lt;", "<")
+            .replace("&amp;", "&")
+    }
+
+    pub fn workflow_info_plist() -> &'static str {
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>用 TagLauncher 收纳…</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>runWorkflowAsService</string>
+			<key>NSRequiredContext</key>
+			<dict>
+				<key>NSApplicationIdentifier</key>
+				<string>com.apple.finder</string>
+			</dict>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.item</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>
+"#
+    }
+
+    pub fn workflow_document_wflow(exe: &str) -> String {
+        let cmd = xml_escape(&command_line(exe, "$@"));
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AMApplicationBuild</key>
+	<string>523</string>
+	<key>AMApplicationVersion</key>
+	<string>2.10</string>
+	<key>AMDocumentVersion</key>
+	<string>2</string>
+	<key>actions</key>
+	<array>
+		<dict>
+			<key>action</key>
+			<dict>
+				<key>AMAccepts</key>
+				<dict>
+					<key>Container</key>
+					<string>List</string>
+					<key>Optional</key>
+					<true/>
+					<key>Types</key>
+					<array>
+						<string>com.apple.cocoa.path</string>
+					</array>
+				</dict>
+				<key>ActionBundlePath</key>
+				<string>/System/Library/Automator/Run Shell Script.action</string>
+				<key>ActionName</key>
+				<string>Run Shell Script</string>
+				<key>ActionParameters</key>
+				<dict>
+					<key>COMMAND_STRING</key>
+					<string>{cmd}</string>
+					<key>CheckedForUserDefaultShell</key>
+					<true/>
+					<key>inputMethod</key>
+					<integer>1</integer>
+					<key>shell</key>
+					<string>/bin/zsh</string>
+					<key>source</key>
+					<string></string>
+				</dict>
+				<key>BundleIdentifier</key>
+				<string>com.apple.RunShellScript</string>
+				<key>CFBundleVersion</key>
+				<string>2.0.3</string>
+				<key>Class Name</key>
+				<string>RunShellScriptAction</string>
+			</dict>
+		</dict>
+	</array>
+	<key>workflowMetaData</key>
+	<dict>
+		<key>applicationBundleID</key>
+		<string>com.apple.finder</string>
+		<key>applicationBundleIDsByPath</key>
+		<dict>
+			<key>/System/Library/CoreServices/Finder.app</key>
+			<string>com.apple.finder</string>
+		</dict>
+		<key>serviceApplicationBundleID</key>
+		<string>com.apple.finder</string>
+		<key>serviceApplicationPath</key>
+		<string>/System/Library/CoreServices/Finder.app</string>
+		<key>serviceInputTypeIdentifier</key>
+		<string>com.apple.Automator.fileSystemObject</string>
+		<key>serviceOutputTypeIdentifier</key>
+		<string>com.apple.Automator.nothing</string>
+		<key>serviceProcessesInput</key>
+		<integer>0</integer>
+		<key>workflowTypeIdentifier</key>
+		<string>com.apple.Automator.servicesMenu</string>
+	</dict>
+</dict>
+</plist>
+"#
+        )
+    }
+
+    fn read_registered_command() -> Option<String> {
+        let dir = workflow_dir()?;
+        let wflow = std::fs::read_to_string(dir.join("Contents").join("document.wflow")).ok()?;
+        let marker = "<key>COMMAND_STRING</key>";
+        let after_key = &wflow[wflow.find(marker)? + marker.len()..];
+        let start = after_key.find("<string>")? + "<string>".len();
+        let end = after_key[start..].find("</string>")?;
+        Some(xml_unescape(after_key[start..start + end].trim()))
+    }
+
+    pub fn read_commands() -> Vec<Option<String>> {
+        let cmd = read_registered_command();
+        let has_info = workflow_dir()
+            .is_some_and(|d| d.join("Contents").join("Info.plist").is_file());
+        if has_info && cmd.is_some() {
+            vec![cmd.clone(), cmd.clone(), cmd]
+        } else if has_info || cmd.is_some() {
+            vec![cmd, None, None]
+        } else {
+            vec![None, None, None]
+        }
+    }
+
+    pub fn send_to_exists() -> bool {
+        workflow_dir().is_some_and(|d| {
+            d.join("Contents").join("Info.plist").is_file()
+                && d.join("Contents").join("document.wflow").is_file()
+        })
+    }
+
+    pub fn write_all(exe: &str) -> Result<(), String> {
+        let dir = workflow_dir().ok_or_else(|| "无法解析 HOME 目录".to_string())?;
+        let contents = dir.join("Contents");
+        std::fs::create_dir_all(&contents)
+            .map_err(|e| format!("创建 ~/Library/Services 快速操作目录失败：{e}"))?;
+        crate::extensions::fs_util::atomic_write_str(
+            &contents.join("Info.plist"),
+            workflow_info_plist(),
+        )
+        .map_err(|e| format!("写入快速操作 Info.plist 失败：{e}"))?;
+        crate::extensions::fs_util::atomic_write_str(
+            &contents.join("document.wflow"),
+            &workflow_document_wflow(exe),
+        )
+        .map_err(|e| format!("写入快速操作 document.wflow 失败：{e}"))?;
+        // 通知系统刷新 Services 缓存（失败不阻断）
+        let _ = std::process::Command::new("/System/Library/CoreServices/pbs")
+            .arg("-update")
+            .status();
+        Ok(())
+    }
+
+    pub fn remove_all() -> Result<(), String> {
+        if let Some(dir) = workflow_dir() {
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir)
+                    .map_err(|e| format!("移除访达快速操作失败：{e}"))?;
+                let _ = std::process::Command::new("/System/Library/CoreServices/pbs")
+                    .arg("-update")
+                    .status();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 mod platform {
     pub fn read_commands() -> Vec<Option<String>> {
-        super::VERB_CLASSES.iter().map(|_| None).collect()
+        vec![None, None, None]
     }
     pub fn send_to_exists() -> bool {
         false
     }
     pub fn write_all(_exe: &str) -> Result<(), String> {
-        Err("资源管理器右键菜单仅支持 Windows".into())
+        Err("系统右键菜单集成仅支持 Windows 与 macOS".into())
     }
     pub fn remove_all() -> Result<(), String> {
         Ok(())

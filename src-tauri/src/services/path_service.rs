@@ -33,12 +33,49 @@ impl AppPaths {
     }
 }
 
-pub fn resolve_app_paths(app: &AppHandle) -> Result<AppPaths, String> {
-    let root_dir = std::env::current_exe()
+/// 当二进制运行在 macOS `.app/Contents/MacOS` 包内（只读且带代码签名）时，
+/// 将应用可写根目录重定向至 `~/Library/Application Support/TagLauncher`，
+/// 使 `Builtin`、`Plugins_Theme`、`Plugins_Mods`、`Save`、`datapath.json` 与 `synonyms.json`
+/// 在 GUI 与 `tl` CLI 两侧共享同一可写用户目录，且拖入新版本 `.app` 覆盖升级时完整保留数据与插件。
+pub fn macos_bundle_support_dir(
+    exe_dir: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    let normalized = exe_dir.to_string_lossy().replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    let in_app_bundle = lower.ends_with(".app/contents/macos")
+        || lower.contains(".app/contents/macos/")
+        || lower.ends_with(".app/contents/resources");
+    if !in_app_bundle {
+        return None;
+    }
+    let home = home_dir.filter(|p| p.is_absolute())?;
+    Some(
+        home.join("Library")
+            .join("Application Support")
+            .join("TagLauncher"),
+    )
+}
+
+/// 解析可写的应用根目录（GUI 与 CLI 共用）。
+pub fn resolve_writable_root_dir() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .or_else(|| app.path().resource_dir().ok())
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))?;
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if let Some(support) = macos_bundle_support_dir(&exe_dir, home.as_deref()) {
+            return Some(support);
+        }
+    }
+    Some(exe_dir)
+}
+
+pub fn resolve_app_paths(app: &AppHandle) -> Result<AppPaths, String> {
+    let root_dir = resolve_writable_root_dir()
         .or_else(|| app.path().app_data_dir().ok())
+        .or_else(|| app.path().resource_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
 
     // 数据目录重定向：exe 旁的 datapath.json 可将 Save/ 指向自定义位置。
@@ -191,5 +228,27 @@ mod tests {
         write_data_dir_redirect(&root, None).unwrap();
         assert_eq!(read_data_dir_redirect(&root).unwrap(), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macos_app_bundle_redirects_writable_root_to_application_support() {
+        let home = std::path::Path::new("/Users/alice");
+        assert_eq!(
+            macos_bundle_support_dir(
+                std::path::Path::new("/Applications/TagLauncher.app/Contents/MacOS"),
+                Some(home)
+            ),
+            Some(PathBuf::from(
+                "/Users/alice/Library/Application Support/TagLauncher"
+            ))
+        );
+        // 非 .app 包目录（如开发构建 target/release 或 Windows 便携目录）保持原位
+        assert_eq!(
+            macos_bundle_support_dir(
+                std::path::Path::new("/Users/alice/dev/TagLauncher/src-tauri/target/release"),
+                Some(home)
+            ),
+            None
+        );
     }
 }

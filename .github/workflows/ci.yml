@@ -1,13 +1,13 @@
-# CI 流水线：push / PR 自动运行完整测试（前端类型检查 + 逻辑/交互测试 + 后端单元/集成测试）
-# 与本地 `npm run test:all` 完全同一套脚本，保证本地绿 = CI 绿。
-# 用 windows-latest：后端含 Windows 专属代码（NTFS 文件ID FFI、ShellExecuteW），
-# 其测试只在 Windows 上有意义。安装包构建由 release.yml 负责，此处不打包。
+# CI 流水线：push / PR 自动在 Windows 与 macOS 双平台上运行完整测试
+# （前端类型检查 + 逻辑/交互测试 + 后端单元/集成测试 + 前端生产构建）
+# 与本地 `npm run test:all` 完全同一套脚本，保证本地绿 = 双端 CI 绿。
+# 安装包与签名构建由 release.yml 负责，此处不打包。
 
 name: CI
 
 on:
   push:
-    branches: ['main']
+    branches: ['main', 'v2.0.0-stable']
   pull_request:
 
 # 同一分支的旧运行自动取消，节省 runner 时间
@@ -17,7 +17,11 @@ concurrency:
 
 jobs:
   test:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
 
     steps:
@@ -40,9 +44,9 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      # externalBin sidecar 占位：tauri-build 编译主包时校验 bin/tl-<triple>.exe 存在，
-      # 全新克隆没有该文件会编译失败（真实二进制由 release.yml 的 prepare-cli-bin.mjs 生成）
-      - name: Ensure CLI sidecar placeholder
+      # externalBin sidecar 与 Win11 菜单占位：tauri-build 编译主包时校验对应平台资源存在，
+      # 全新克隆没有该文件会编译失败（真实二进制由 release.yml 的 prepare-*.mjs 生成）
+      - name: Ensure sidecar and menu placeholders
         run: |
           node scripts/prepare-cli-bin.mjs --placeholder
           node scripts/prepare-win11-menu.mjs --placeholder

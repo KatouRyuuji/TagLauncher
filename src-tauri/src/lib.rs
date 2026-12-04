@@ -751,6 +751,15 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                if !has_visible_windows {
+                    desktop::show_main_window(app);
+                }
+            }
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
                 lifecycle::shutdown_gracefully(app, lifecycle::ShutdownReason::NormalExit);
             }
@@ -835,7 +844,17 @@ fn show_fatal_dialog(text: &str) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn show_fatal_dialog(text: &str) {
+    const SCRIPT: &str = r#"on run argv
+    display alert "TagLauncher" message (item 1 of argv) as critical buttons {"确定"} default button "确定"
+end run"#;
+    let _ = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", SCRIPT, "--", text])
+        .status();
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn show_fatal_dialog(_text: &str) {}
 
 /// 扫描所有可能存放旧版本数据库的位置，返回最近修改的**健康**库。

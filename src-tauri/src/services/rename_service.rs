@@ -13,14 +13,19 @@ use crate::services::{file_identity, item_service};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::time::Duration;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
     ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_WRITE_PROTECT,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+#[cfg(not(windows))]
+const ERROR_SHARING_VIOLATION: u32 = libc::EBUSY as u32;
 
 /// 单段名称上限（UTF-16 码元，NTFS 限制）。
 const NAME_MAX_UNITS: usize = 255;
@@ -118,6 +123,21 @@ impl Planned {
     }
 }
 
+/// 检查同目录下是否存在另一个忽略大小写后与 `new_name` 同名的条目（兼容大小写敏感卷如 APFS Case-Sensitive / Linux）。
+fn has_case_colliding_sibling(parent: &str, current_name: &str, new_name: &str) -> bool {
+    let target_lower = new_name.to_lowercase();
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return false;
+        };
+        name_str != current_name && name_str.to_lowercase() == target_lower
+    })
+}
+
 /// 对象路径去掉末尾分隔符后，拆成（父目录前缀含分隔符, 当前名称）。
 fn split_parent(path: &str) -> Option<(&str, &str)> {
     let trimmed = path.trim_end_matches(['\\', '/']);
@@ -149,15 +169,22 @@ fn plan_one(
     if std::fs::symlink_metadata(&old_path).is_err() {
         return Err("找不到原文件，可能已被移动或删除".to_string());
     }
-    // 目标已存在且不是「同一个对象只改大小写」时记为被占用，由批内依赖解析决定能否执行
-    let target_occupied = std::fs::symlink_metadata(&new_path).is_ok()
-        && !(old_path.to_lowercase() == new_path.to_lowercase()
+    // 目标已存在（含大小写敏感卷上的同目录大小写冲突兄弟项）且不是「同一个对象只改大小写」时记为被占用，
+    // 由批内依赖解析决定能否执行。
+    let target_occupied = if std::fs::symlink_metadata(&new_path).is_ok() {
+        !(old_path.to_lowercase() == new_path.to_lowercase()
             && match (file_identity::get_identity(&old_path), file_identity::get_identity(&new_path)) {
                 (Some(a), Some(b)) => a == b,
                 _ => true,
-            });
+            })
+    } else {
+        has_case_colliding_sibling(parent, current, new_name)
+    };
     let is_folder = item_type == "folder";
-    let new_type = if is_folder {
+    let was_dir_on_disk = std::fs::symlink_metadata(&old_path)
+        .map(|m| m.is_dir())
+        .unwrap_or(is_folder);
+    let new_type = if was_dir_on_disk && !item_service::is_app_bundle_name_or_path(Path::new(new_name)) {
         "folder"
     } else {
         let ext = Path::new(new_name).extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase());
@@ -175,11 +202,13 @@ fn plan_one(
     }))
 }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// 同目录改名，不覆盖已存在的目标；失败返回 Win32 错误码。
+/// 同目录改名，不覆盖已存在的目标；失败返回系统错误码。
+#[cfg(windows)]
 fn move_no_replace(src: &str, dst: &str) -> Result<(), u32> {
     let (src_w, dst_w) = (wide(src), wide(dst));
     if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) } != 0 {
@@ -189,6 +218,73 @@ fn move_no_replace(src: &str, dst: &str) -> Result<(), u32> {
     }
 }
 
+#[cfg(not(windows))]
+fn move_no_replace(src: &str, dst: &str) -> Result<(), u32> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    if let (Some((parent, src_name)), Some((_, dst_name))) = (split_parent(src), split_parent(dst)) {
+        if has_case_colliding_sibling(parent, src_name, dst_name) {
+            return Err(libc::EEXIST as u32);
+        }
+    }
+    // 大小写不敏感文件系统（如默认 APFS / HFS+）下同一 inode 仅改大小写：
+    // RENAME_EXCL 会因大小写折叠命中自身而报 EEXIST，先核验确为同一文件后走标准原子 rename。
+    if src != dst && src.to_lowercase() == dst.to_lowercase() {
+        if let (Some(a), Some(b)) = (file_identity::get_identity(src), file_identity::get_identity(dst)) {
+            if a == b {
+                return std::fs::rename(src, dst)
+                    .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO) as u32);
+            }
+        }
+    }
+    let src_c = CString::new(Path::new(src).as_os_str().as_bytes()).map_err(|_| libc::EINVAL as u32)?;
+    let dst_c = CString::new(Path::new(dst).as_os_str().as_bytes()).map_err(|_| libc::EINVAL as u32)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let rc = unsafe { libc::renamex_np(src_c.as_ptr(), dst_c.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        if err != libc::ENOTSUP && err != libc::ENOSYS {
+            return Err(err as u32);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        const RENAME_NOREPLACE: libc::c_uint = 1;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                src_c.as_ptr(),
+                libc::AT_FDCWD,
+                dst_c.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        if err != libc::EINVAL && err != libc::ENOSYS {
+            return Err(err as u32);
+        }
+    }
+
+    if std::fs::symlink_metadata(dst).is_ok() {
+        return Err(libc::EEXIST as u32);
+    }
+    std::fs::rename(src, dst).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO) as u32)
+}
+
+#[cfg(windows)]
 fn move_error_text(code: u32, new_name: &str) -> String {
     match code {
         ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS => format!("「{}」已存在", new_name),
@@ -196,6 +292,18 @@ fn move_error_text(code: u32, new_name: &str) -> String {
         ERROR_ACCESS_DENIED => "没有权限重命名，或文件正被占用".to_string(),
         ERROR_WRITE_PROTECT => "磁盘处于写保护状态".to_string(),
         ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => "找不到原文件，可能已被移动或删除".to_string(),
+        other => format!("重命名失败（系统错误码 {}）", other),
+    }
+}
+
+#[cfg(not(windows))]
+fn move_error_text(code: u32, new_name: &str) -> String {
+    match code as i32 {
+        libc::EEXIST | libc::ENOTEMPTY => format!("「{}」已存在", new_name),
+        libc::EBUSY => "文件正被其他程序占用，请关闭后重试".to_string(),
+        libc::EACCES | libc::EPERM => "没有权限重命名，或文件正被锁定".to_string(),
+        libc::EROFS => "磁盘处于写保护或只读状态".to_string(),
+        libc::ENOENT | libc::ENOTDIR => "找不到原文件，可能已被移动或删除".to_string(),
         other => format!("重命名失败（系统错误码 {}）", other),
     }
 }
@@ -517,5 +625,8 @@ mod tests {
         assert_eq!(split_parent("D:\\a\\dir\\"), Some(("D:\\a\\", "dir")));
         assert_eq!(split_parent("D:\\"), None);
         assert_eq!(split_parent("D:"), None);
+        assert_eq!(split_parent("/Users/alice/doc.pdf"), Some(("/Users/alice/", "doc.pdf")));
+        assert_eq!(split_parent("/Applications/Safari.app/"), Some(("/Applications/", "Safari.app")));
+        assert_eq!(split_parent("/"), None);
     }
 }

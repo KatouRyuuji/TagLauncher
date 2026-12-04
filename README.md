@@ -5,7 +5,7 @@
 用「标签 + 文件柜 + 收藏 + 搜索」管理并启动本地文件、文件夹、程序、脚本、图片、音视频和文档。默认只做索引与启动，不移动、不复制你的文件。
 
 [![Release](https://img.shields.io/github/v/release/KatouRyuuji/TagLauncher?style=flat-square)](https://github.com/KatouRyuuji/TagLauncher/releases)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%C2%B7%20x64%20%2F%20ARM64-0078D4?style=flat-square)](https://github.com/KatouRyuuji/TagLauncher/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20macOS%2011%2B%20(x64%20%2F%20ARM64)-0078D4?style=flat-square)](https://github.com/KatouRyuuji/TagLauncher/releases)
 [![License](https://img.shields.io/github/license/KatouRyuuji/TagLauncher?style=flat-square)](./LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/KatouRyuuji/TagLauncher/ci.yml?branch=main&style=flat-square)](https://github.com/KatouRyuuji/TagLauncher/actions/workflows/ci.yml)
 
@@ -38,8 +38,8 @@
 | 📂 | **全部总览** | 监视、关联柜和递归导入的夹内文件默认不铺满「全部」。开关「显示目录内文件」只出现在默认「全部」总览；搜索、标签和文件柜里仍能看到这些对象。 |
 | 👀 | **文件夹监视** | 打开「监视此文件夹」，目录内增减会自动入库。打开监视或把文件夹关联到文件柜时，该根之下已有散文件也会藏出全部总览（根对象本身保持可见，根外对象不改）。 |
 | ⚡ | **快速搜索与钉住** | 可绑定全局快捷键唤出快速搜索窗；可以把某个标签或文件柜钉成浮动窗或屏幕边缘抽屉。 |
-| 🖱️ | **资源管理器收纳** | 可选在右键菜单加入「用 TagLauncher 收纳…」（Win11 在「显示更多选项」里），以及实验性的 Win11 一级菜单（通常需管理员授权）。没有 MCP 服务；命令行用随附的 `tl`。 |
-| 🧭 | **文件身份追踪** | 以 NTFS 文件 ID 为身份，改名、同盘移动自动追踪；跨盘移动按内容签名提供候选，须你确认后才找回；支持 NAS / 网络盘。 |
+| 🖱️ | **系统右键 / 访达收纳** | Windows 可在资源管理器右键菜单与「发送到」加入「用 TagLauncher 收纳…」（含实验性 Win11 一级菜单）；macOS 可在访达（Finder）「快速操作」安装收纳服务。随附跨平台 `tl` 命令行。 |
+| 🧭 | **文件身份追踪** | Windows 基于 NTFS 文件 ID、macOS 基于 APFS `fsgetpath`（`dev + ino` O(1) 反查），改名与同卷移动自动追踪，并对 OneDrive / iCloud 云占位文件防阻塞保护；跨盘移动按内容签名提供候选，确认后找回。 |
 | 🧩 | **Mod 与主题** | CSS / CSS+JS / Theme 三类 Mod，带权限管控；4 个配色家族（霜靛 / 藤色 / 樱花 / 素墨）× 亮/暗模式。 |
 | 🤖 | **AI 自动打标** | 兼容 Anthropic 协议（需自行填写地址与密钥），一键或自动打标；密钥只存本机，导出自动剔除。 |
 | 🔒 | **数据在本地** | SQLite 本地存储；WebDAV 云备份脱敏（远端保留最近 10 份）；可自定义数据目录，支持备份 / 导出 / 导入。 |
@@ -52,10 +52,11 @@
 
 当前正式稳定版本是 [2.0.0](https://github.com/KatouRyuuji/TagLauncher/releases/tag/2.0.0)（Stable Release）。请从 [Releases](https://github.com/KatouRyuuji/TagLauncher/releases) 按设备架构手动下载：
 
-- **安装包**（NSIS）：`TagLauncher_2.0.0_x64-setup.exe` / `…_arm64-setup.exe`
-- **便携版**（zip，解压即用）：`TagLauncher_2.0.0_x64-portable.zip` / `…_arm64-portable.zip`
+- **Windows 安装包**（NSIS）：`TagLauncher_2.0.0_x64-setup.exe` / `…_arm64-setup.exe`
+- **Windows 便携版**（zip，解压即用）：`TagLauncher_2.0.0_x64-portable.zip` / `…_arm64-portable.zip`
+- **macOS 安装镜像**（DMG）：`TagLauncher_2.0.0_aarch64.dmg`（Apple Silicon M 系列）/ `TagLauncher_2.0.0_x64.dmg`（Intel）
 
-安装包可选用中文或 English，可选桌面快捷方式。便携版请保留完整目录（含 `tag-launcher.exe`、`tl.exe` 和 `win11-menu/`），不要只拷走单个 exe。数据默认在 `%LOCALAPPDATA%\TagLauncher\Save\`，与解压位置无关。
+Windows 安装包可选中文或 English；便携版请保留完整目录（含 `tag-launcher.exe`、`tl.exe` 和 `win11-menu/`）。macOS 打开 `.dmg` 将 `TagLauncher.app` 拖入 `/Applications` 即可（若遇未公证拦截可执行 `xattr -cr /Applications/TagLauncher.app`）。数据默认存储在用户应用数据目录（Windows：`%LOCALAPPDATA%\TagLauncher\Save\`；macOS：`~/Library/Application Support/TagLauncher/Save/`），与安装位置解耦。
 
 启动后拖入文件或文件夹，即可贴标签、归档并打开。
 
@@ -64,13 +65,15 @@
 新设备双击仓库根目录的 `setup.bat`，自动检测并安装 Node.js、Rust、VS C++ Build Tools、WebView2 并完成 `npm install`；随后：
 
 ```bash
-npm run tauri dev      # 桌面开发模式
+npm run tauri dev      # 桌面开发模式（Windows / macOS）
 npm run test:all       # 全量测试（tsc + 前端 + vitest + Rust）
-npm run tauri build    # 打包 Release（NSIS 安装包）
-npm run pack:portable  # 打便携版 zip（build.bat 会在构建后自动完成）
+npm run pack           # Windows 一键打包（Win11 菜单 + tl + NSIS + 便携 zip）
+npm run pack:mac       # macOS 一键打包（tl sidecar + .app / .dmg）
 ```
 
-环境要求：Windows 10 / 11（x64 或 ARM64）· Node.js 20+ · Rust stable · Visual Studio C++ Build Tools · WebView2 Runtime。
+环境要求：
+- **Windows 10 / 11**（x64 或 ARM64）：Node.js 20+ · Rust stable · Visual Studio C++ Build Tools · WebView2 Runtime。
+- **macOS 11 Big Sur+**（Apple Silicon 或 Intel）：Node.js 20+ · Rust stable · Xcode Command Line Tools。
 
 ## 功能总览
 
@@ -120,7 +123,7 @@ npm run pack:portable  # 打便携版 zip（build.bat 会在构建后自动完�
 
 - 可绑定全局快捷键显示 / 隐藏主窗口，或唤出快速搜索窗（与主窗口同一套搜索规则）。
 - 钉住视图：把一个标签或文件柜显示为浮动窗或屏幕边缘抽屉；与快速搜索共用小窗。
-- 资源管理器：可选加入经典右键「用 TagLauncher 收纳…」和「发送到」（Win11 在「显示更多选项」里）；Win11 一级菜单为实验功能，开启时通常要管理员授权。两者均可关闭并完整移除。
+- 系统集成：Windows 可加入经典右键「用 TagLauncher 收纳…」和「发送到」（及实验性 Win11 一级菜单）；macOS 可在 `~/Library/Services` 安装访达（Finder）「快速操作 → 用 TagLauncher 收纳…」并支持 Dock 点击恢复主窗口与边缘抽屉探头卡片。均可随时关闭并完整移除。
 
 </details>
 
@@ -165,8 +168,8 @@ npm run pack:portable  # 打便携版 zip（build.bat 会在构建后自动完�
 <summary><b>更新与平台</b></summary>
 
 - 启动自动检查 GitHub Releases（24h 节流、同版本只提醒一次）；设置页可手动检查，按当前架构直达安装包下载。`/releases/latest` 不含草稿和 Pre-release；当前 2.0.0 为正式 Stable Release，会被该检查自动检测。
-- 安装包为 NSIS，另有便携版 zip（请保留完整目录）；支持 Windows 10 / 11，x64 与 ARM64。
-- 流水线：push / PR 触发 CI 与 E2E；推送版本 tag 自动构建双架构安装包 + 便携 zip 并生成草稿 Release。
+- 支持 **Windows 10 / 11**（x64 / ARM64 NSIS 安装包与便携版 zip）与 **macOS 11+**（Apple Silicon `aarch64` / Intel `x86_64` `.dmg` 安装镜像）。
+- 流水线：push / PR 在 `windows-latest` 与 `macos-latest` 双端并行运行全量 CI；推送版本 tag 自动构建 Windows + macOS 四目标安装包并汇总生成草稿 Release。
 
 </details>
 

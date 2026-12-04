@@ -1,7 +1,7 @@
 {
   "name": "tag-launcher",
   "version": "2.0.0",
-  "description": "用标签、文件柜和搜索管理并启动本地文件的 Windows 桌面应用",
+  "description": "用标签、文件柜和搜索管理并启动本地文件的跨平台桌面应用（Windows & macOS）",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
@@ -25,7 +25,8 @@
     "demo": "vite --mode demo --host 127.0.0.1",
     "pack:portable": "node scripts/build-portable.mjs",
     "pack": "node scripts/prepare-win11-menu.mjs && node scripts/prepare-cli-bin.mjs && npm run tauri build && npm run pack:portable",
-    "demo:shots": "node scripts/demo-screenshots.mjs"
+    "demo:shots": "node scripts/demo-screenshots.mjs",
+    "pack:mac": "node scripts/prepare-cli-bin.mjs && npm run tauri build"
   },
   "dependencies": {
     "@fontsource-variable/noto-sans-sc": "^5.3.0",

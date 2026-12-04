@@ -39,8 +39,51 @@ fn shell_open(path: &str) -> Result<(), String> {
     }
 }
 
-/// 启动时的工作目录：文件取其父目录；目录、URL、无父目录时返回 None（沿用系统默认）。
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(target_os = "macos")]
+fn shell_open(path: &str) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("路径不能为空".to_string());
+    }
+    if !trimmed.contains("://") && !Path::new(trimmed).exists() {
+        return Err("找不到目标文件或应用，可能已被移动或删除".to_string());
+    }
+    let mut cmd = std::process::Command::new("/usr/bin/open");
+    if let Some(wd) = launch_working_dir(trimmed) {
+        cmd.current_dir(wd);
+    }
+    let status = cmd
+        .arg("--")
+        .arg(trimmed)
+        .status()
+        .map_err(|e| format!("无法调用 macOS 打开服务：{e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("无法打开对象（open 退出码 {:?}）", status.code()))
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn shell_open(path: &str) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("路径不能为空".to_string());
+    }
+    if !trimmed.contains("://") && !Path::new(trimmed).exists() {
+        return Err("找不到目标文件，可能已被移动或删除".to_string());
+    }
+    let mut cmd = std::process::Command::new("xdg-open");
+    if let Some(wd) = launch_working_dir(trimmed) {
+        cmd.current_dir(wd);
+    }
+    cmd.arg(trimmed)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开对象：{e}"))
+}
+
+/// 启动时的工作目录：文件取其父目录；目录（含 macOS `.app` 包）、URL、无父目录时返回 None（沿用系统默认）。
 fn launch_working_dir(path: &str) -> Option<String> {
     if path.contains("://") {
         return None;
@@ -58,14 +101,7 @@ fn launch_working_dir(path: &str) -> Option<String> {
 
 /// 用关联程序打开任意路径（调用方负责先校验路径属于库内对象）。
 pub fn open_path(path: &str) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    return shell_open(path);
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = path;
-        Err("当前平台暂不支持打开文件".to_string())
-    }
+    shell_open(path)
 }
 
 /// 启动准备结果：在 DB 锁内完成快照与重定位后交给调用方，锁释放后再做 ShellExecute。
@@ -98,18 +134,9 @@ pub fn prepare_launch(conn: &Connection, id: i64) -> Result<LaunchPrep, String> 
     })
 }
 
-/// 经 ShellExecuteW 用关联程序打开。失败不更新 last_used_at。
-/// 非 Windows 没有打开动作，直接报错。
+/// 用系统关联程序打开（Windows 走 ShellExecuteW，macOS 走 `/usr/bin/open`）。失败不更新 last_used_at。
 pub fn open_prepared(path: &str) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        shell_open(path)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = path;
-        Err("当前平台暂不支持启动对象".to_string())
-    }
+    shell_open(path)
 }
 
 pub fn record_launch_success(conn: &Connection, id: i64) -> Result<(), String> {
@@ -149,7 +176,7 @@ pub fn open_in_explorer_by_id(conn: &Connection, id: i64) -> Result<(), String> 
     open_in_explorer(&path)
 }
 
-/// 在资源管理器中打开
+/// 在资源管理器 / macOS 访达（Finder）中显示并选中目标位置
 pub fn open_in_explorer(path: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -166,6 +193,44 @@ pub fn open_in_explorer(path: &str) -> Result<(), String> {
             .arg(dir)
             .spawn()
             .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let p = Path::new(path);
+        if p.exists() {
+            let status = std::process::Command::new("/usr/bin/open")
+                .arg("-R")
+                .arg("--")
+                .arg(path)
+                .status()
+                .map_err(|e| format!("无法在访达中显示：{e}"))?;
+            if !status.success() {
+                return Err(format!("访达定位失败（退出码 {:?}）", status.code()));
+            }
+        } else if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+            std::process::Command::new("/usr/bin/open")
+                .arg("--")
+                .arg(parent)
+                .status()
+                .map_err(|e| format!("无法在访达中打开所在目录：{e}"))?;
+        } else {
+            return Err("目标路径及其所在目录均不存在".to_string());
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let p = Path::new(path);
+        let dir = if p.is_dir() {
+            p.to_path_buf()
+        } else {
+            p.parent().unwrap_or(p).to_path_buf()
+        };
+        if dir.exists() {
+            std::process::Command::new("xdg-open")
+                .arg(dir)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }

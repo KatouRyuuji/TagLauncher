@@ -1,18 +1,17 @@
 # Release 流水线
-# - 推送版本 tag（如 1.3.0 / v1.3.0）：构建 Windows x64 + ARM64 双架构安装包
-#   与便携版 zip（含 GUI、tl CLI 与 Win11 菜单组件，解压后请保留完整目录），并生成草稿 Release（产物上传到同一
-#   Release，人工检查后发布）。
+# - 推送版本 tag（如 2.0.0 / v2.0.0）：并行构建
+#   1) Windows x64 + ARM64 双架构 NSIS 安装包与便携版 zip（含 GUI、tl CLI 与 Win11 菜单组件）；
+#   2) macOS Apple Silicon (aarch64) + Intel (x86_64) 双架构 .dmg 安装镜像与 .app 应用包（内嵌 tl sidecar）；
+#   所有产物汇总上传至同一草稿 Release，人工检查后发布。
 # - 手动触发（Actions 页面 workflow_dispatch）：只构建，安装包与便携 zip 以
 #   workflow artifact 形式产出，供下载测试（不创建 Release）。
-# windows-latest runner 预装 MSVC ARM64 工具链与 Clang（ring/libsqlite3-sys
-# 交叉编译所需），无需额外安装组件。
 
 name: Release
 
 on:
   push:
     tags:
-      - '*.*.*' # 匹配 1.3.0 与 v1.3.0 两种风格
+      - '*.*.*' # 匹配 2.0.0 与 v2.0.0 两种风格
   workflow_dispatch:
 
 permissions:
@@ -48,25 +47,20 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      # 缓存 Cargo 依赖与编译产物，显著缩短二次构建（matrix 每架构独立缓存）
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: win-${{ matrix.target }}
 
       - name: Install frontend dependencies
         run: npm ci
 
-      # Win11 一级右键菜单组件（tl_menu.dll + 未签名稀疏包），bundle.resources 打包前必须就位；
-      # 须在 tl sidecar 之前：编译 tl 同样跑 tauri-build，它校验 resources 存在
       - name: Build Win11 context menu component
         run: node scripts/prepare-win11-menu.mjs ${{ matrix.portableArgs }}
 
-      # CLI 二进制（tl.exe）sidecar：externalBin 打包前必须就位（x64 宿主构建 / ARM64 交叉编译）
       - name: Build tl CLI sidecar
         run: node scripts/prepare-cli-bin.mjs ${{ matrix.portableArgs }}
 
-      # 打 tag 触发：构建并上传安装包到草稿 Release
       - name: Build and upload to release
         if: startsWith(github.ref, 'refs/tags/')
         uses: tauri-apps/tauri-action@v1
@@ -75,12 +69,11 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'TagLauncher ${{ github.ref_name }}'
-          releaseBody: 'Windows installers: x64 and ARM64 (Windows on ARM, e.g. Snapdragon X Elite). Portable zip: single-exe, no install required.'
+          releaseBody: 'Windows (x64 / ARM64 NSIS installers & portable zips) and macOS (Apple Silicon arm64 & Intel x64 .dmg installers).'
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
 
-      # 手动触发：仅构建，安装包作为 workflow artifact 供测试下载
       - name: Build and upload as workflow artifact
         if: github.event_name == 'workflow_dispatch'
         uses: tauri-apps/tauri-action@v1
@@ -90,11 +83,9 @@ jobs:
           uploadWorkflowArtifacts: true
           args: ${{ matrix.args }}
 
-      # 便携版 zip（完整目录，解压即用）：两种触发方式都在构建完成后打包
       - name: Pack portable zip
         run: node scripts/build-portable.mjs ${{ matrix.portableArgs }}
 
-      # tag 触发：便携 zip 上传到同一草稿 Release
       - name: Upload portable zip to release
         if: startsWith(github.ref, 'refs/tags/')
         env:
@@ -102,7 +93,6 @@ jobs:
         shell: bash
         run: gh release upload "${{ github.ref_name }}" "${{ matrix.bundleDir }}"/*-portable.zip --clobber
 
-      # 手动触发：便携 zip 作为 workflow artifact
       - name: Upload portable zip as workflow artifact
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
@@ -110,3 +100,61 @@ jobs:
           name: taglauncher-portable-${{ matrix.target }}
           path: ${{ matrix.bundleDir }}/*-portable.zip
           retention-days: 3
+
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin # Apple Silicon (M1/M2/M3/M4)
+            args: '--target aarch64-apple-darwin'
+          - target: x86_64-apple-darwin # Intel Mac
+            args: '--target x86_64-apple-darwin'
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+        with:
+          key: mac-${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build tl CLI sidecar
+        run: node scripts/prepare-cli-bin.mjs --target ${{ matrix.target }}
+
+      - name: Build and upload macOS bundle to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'TagLauncher ${{ github.ref_name }}'
+          releaseBody: 'Windows (x64 / ARM64 NSIS installers & portable zips) and macOS (Apple Silicon arm64 & Intel x64 .dmg installers).'
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}
+
+      - name: Build and upload macOS bundle as workflow artifact
+        if: github.event_name == 'workflow_dispatch'
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          uploadWorkflowArtifacts: true
+          args: ${{ matrix.args }}

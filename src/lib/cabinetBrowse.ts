@@ -2,21 +2,35 @@
 // lib/cabinetBrowse.ts — 关联文件夹的文件柜：按目录逐层浏览
 // ============================================================================
 // 关联柜的成员是关联文件夹下全部层级的对象；目录浏览只显示「父目录 = 当前目录」
-// 的那一层。路径比较统一为反斜杠、去尾分隔符、大小写不敏感（与后端 path_under 一致）。
+// 的那一层。路径比较在内部统一分隔符、去尾分隔符、大小写不敏感（与后端 path_under 一致），
+// 同时对外保持 Windows 反斜杠路径与 macOS / POSIX 正斜杠路径各自的原生形态。
 // ============================================================================
 
-/** 统一分隔符并去掉末尾分隔符（`D:\` 归一为 `D:`） */
+function isPosixAbsolute(path: string): boolean {
+  return path.startsWith("/") && !path.startsWith("//");
+}
+
+/** 统一分隔符并去掉末尾分隔符（`D:\` 归一为 `D:`，POSIX `/` 保留为 `/`） */
 export function normalizeDir(path: string): string {
+  if (isPosixAbsolute(path)) {
+    const trimmed = path.replace(/\/+$/, "");
+    return trimmed === "" ? "/" : trimmed;
+  }
   return path.replace(/\//g, "\\").replace(/\\+$/, "");
 }
 
 function dirKey(path: string): string {
-  return normalizeDir(path).toLowerCase();
+  return path.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
 }
 
 /** 路径的父目录；没有分隔符时返回空串 */
 export function parentDir(path: string): string {
   const normalized = normalizeDir(path);
+  if (isPosixAbsolute(normalized)) {
+    if (normalized === "/") return "";
+    const index = normalized.lastIndexOf("/");
+    return index <= 0 ? "/" : normalized.slice(0, index);
+  }
   const index = normalized.lastIndexOf("\\");
   return index < 0 ? "" : normalized.slice(0, index);
 }
@@ -57,9 +71,12 @@ export function browseCrumbs(rootLabel: string, root: string, cabinetDir: string
   const dir = currentBrowseDir(root, cabinetDir);
   const crumbs: BrowseCrumb[] = [{ label: rootLabel, dir: null }];
   if (dir.length <= base.length) return crumbs;
-  let path = base;
-  for (const segment of dir.slice(base.length + 1).split("\\")) {
-    path = `${path}\\${segment}`;
+  const posix = isPosixAbsolute(base);
+  const sep = posix ? "/" : "\\";
+  const rel = base === "/" ? dir.slice(1) : dir.slice(base.length + 1);
+  let path = base === "/" ? "" : base;
+  for (const segment of rel.split(/[\\/]/).filter(Boolean)) {
+    path = `${path}${sep}${segment}`;
     crumbs.push({ label: segment, dir: path });
   }
   return crumbs;

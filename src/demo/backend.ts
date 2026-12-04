@@ -913,7 +913,7 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
     }
     case "set_cabinet_folder": {
       const cabinet = requireCabinet(num(args.id));
-      const folder = args.folder == null ? null : str(args.folder).replace(/\//g, "\\").replace(/\\+$/, "");
+      const rawFolder = args.folder == null ? null : str(args.folder); const folder = rawFolder == null ? null : (rawFolder.startsWith("/") && !rawFolder.startsWith("//") ? (rawFolder.replace(/\/+$/, "") || "/") : rawFolder.replace(/\//g, "\\").replace(/\\+$/, ""));
       if (folder === null) {
         if (cabinet.folder_path !== null) state.cabinetItems.set(cabinet.id, new Set(linkedMembers(cabinet.folder_path)));
         cabinet.folder_path = null;

@@ -95,8 +95,9 @@ pub fn parse_release_response(json: &str, current_version: &str) -> Result<Updat
     // has_update = current 语义上早于 latest（beta 当前版本也会收到同号正式版提示）
     let has_update = current_is_older(current_version, &latest);
 
-    let (installer_url, installer_size) = pick_installer_asset(
+    let (installer_url, installer_size) = pick_installer_asset_for_platform(
         value["assets"].as_array().map(|v| v.as_slice()).unwrap_or(&[]),
+        std::env::consts::OS,
         std::env::consts::ARCH,
     );
 
@@ -127,6 +128,62 @@ fn current_is_older(current: &str, latest: &str) -> bool {
         return current_is_pre && !latest_is_pre;
     }
     false
+}
+
+/// 按操作系统与 CPU 架构从 Release 资产列表中挑选匹配安装包：
+/// - Windows：`_{x64|arm64}-setup.exe`；
+/// - macOS：`_{aarch64|arm64|x64|x86_64}.dmg` 或通用包 `_universal.dmg`；
+/// - 其他平台返回空，由前端引导打开 Release 页。
+pub fn pick_installer_asset_for_platform(
+    assets: &[serde_json::Value],
+    os: &str,
+    arch: &str,
+) -> (String, u64) {
+    if os == "macos" {
+        let suffixes: &[&str] = match arch {
+            "aarch64" => &["_aarch64.dmg", "_arm64.dmg", "_universal.dmg"],
+            "x86_64" => &["_x64.dmg", "_x86_64.dmg", "_universal.dmg"],
+            _ => &["_universal.dmg", ".dmg"],
+        };
+        for suffix in suffixes {
+            for asset in assets {
+                let name = asset["name"].as_str().unwrap_or("");
+                let url = asset["browser_download_url"].as_str().unwrap_or("");
+                let size = asset["size"].as_u64().unwrap_or(0);
+                if url.is_empty() || !is_allowed_download_url(url) {
+                    continue;
+                }
+                if name.to_ascii_lowercase().ends_with(suffix) {
+                    return (url.to_string(), size);
+                }
+            }
+        }
+        return (String::new(), 0);
+    }
+    if os == "windows" {
+        return pick_installer_asset(assets, arch);
+    }
+    if os == "linux" {
+        let suffixes: &[&str] = match arch {
+            "x86_64" => &["_amd64.appimage", "_x86_64.appimage", "_amd64.deb"],
+            "aarch64" => &["_aarch64.appimage", "_arm64.appimage", "_arm64.deb"],
+            _ => &[".appimage", ".deb"],
+        };
+        for suffix in suffixes {
+            for asset in assets {
+                let name = asset["name"].as_str().unwrap_or("");
+                let url = asset["browser_download_url"].as_str().unwrap_or("");
+                let size = asset["size"].as_u64().unwrap_or(0);
+                if url.is_empty() || !is_allowed_download_url(url) {
+                    continue;
+                }
+                if name.to_ascii_lowercase().ends_with(suffix) {
+                    return (url.to_string(), size);
+                }
+            }
+        }
+    }
+    (String::new(), 0)
 }
 
 /// 从 Release 资产列表中挑选匹配当前架构的 Windows 安装包。
@@ -243,6 +300,23 @@ mod tests {
             "https://github.com/KatouRyuuji/TagLauncher/releases/download/2.0.0/arm64.exe"
         );
         assert_eq!(size, 111);
+
+        let mac_json: serde_json::Value = serde_json::from_str(
+            r#"{
+                "assets": [
+                    {"name": "TagLauncher_2.0.0_aarch64.dmg", "browser_download_url": "https://github.com/KatouRyuuji/TagLauncher/releases/download/2.0.0/TagLauncher_2.0.0_aarch64.dmg", "size": 333},
+                    {"name": "TagLauncher_2.0.0_x64.dmg", "browser_download_url": "https://github.com/KatouRyuuji/TagLauncher/releases/download/2.0.0/TagLauncher_2.0.0_x64.dmg", "size": 444}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mac_assets = mac_json["assets"].as_array().unwrap().as_slice();
+        let (m_arm_url, m_arm_sz) =
+            pick_installer_asset_for_platform(mac_assets, "macos", "aarch64");
+        assert!(m_arm_url.ends_with("aarch64.dmg") && m_arm_sz == 333);
+        let (m_x64_url, m_x64_sz) =
+            pick_installer_asset_for_platform(mac_assets, "macos", "x86_64");
+        assert!(m_x64_url.ends_with("x64.dmg") && m_x64_sz == 444);
     }
 
     #[test]

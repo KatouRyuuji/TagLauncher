@@ -13,6 +13,7 @@
 //!
 //! 窗口类名 / 标题 / dwData / 数据格式与 tauri-plugin-single-instance 2.5（未开 semver 特性）一致，
 //! 由单元测试锁定 identifier 与 tauri.conf.json 相同；插件升级时需核对。
+#![cfg_attr(not(windows), allow(dead_code))]
 
 /// tauri.conf.json 的 identifier（插件用它拼窗口类名）
 pub const IDENTIFIER: &str = "com.taglauncher.app";

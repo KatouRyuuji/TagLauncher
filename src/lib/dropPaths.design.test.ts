@@ -57,6 +57,11 @@ test("fileUriToPath：带 host 的 UNC file URI 转为 \\\\server\\share 形式"
   assert.equal(fileUriToPath("file://server/share/foo.txt"), "\\\\server\\share\\foo.txt");
 });
 
+test("fileUriToPath：macOS / POSIX file URI 保留正斜杠路径且解码空格", () => {
+  assert.equal(fileUriToPath("file:///Users/alice/My%20App.app"), "/Users/alice/My App.app");
+  assert.equal(fileUriToPath("file://localhost/Applications/Safari.app"), "/Applications/Safari.app");
+});
+
 test("fileUriToPath：百分号编码字符被正确解码", () => {
   assert.equal(fileUriToPath("file:///D:/foo%20bar/baz.txt"), "D:\\foo bar\\baz.txt");
 });
@@ -80,11 +85,11 @@ test("extractDroppedPaths：files 数组中带 path 的项被收集，空白 pat
   assert.deepEqual(extractDroppedPaths(dt), ["D:\\a.txt"]);
 });
 
-test("extractDroppedPaths：text/uri-list 跳过空行与注释行，解析出文件 URI", () => {
+test("extractDroppedPaths：text/uri-list 跳过空行与注释行，解析出 Windows 与 macOS 文件 URI", () => {
   const dt = mockDataTransfer({
-    data: { "text/uri-list": "# comment\n\nfile:///D:/b.txt\nhttp://example.com" },
+    data: { "text/uri-list": "# comment\n\nfile:///D:/b.txt\nfile:///Users/alice/design.sketch\nhttp://example.com" },
   });
-  assert.deepEqual(extractDroppedPaths(dt), ["D:\\b.txt"]);
+  assert.deepEqual(extractDroppedPaths(dt), ["D:\\b.txt", "/Users/alice/design.sketch"]);
 });
 
 test("extractDroppedPaths：text/plain 仅解析以 file:// 开头的行，其余文本忽略", () => {

@@ -138,4 +138,18 @@ describe("PinView", () => {
     expect(db.pinCollapse).toHaveBeenCalledTimes(1);
     expect(db.pinCollapse).toHaveBeenCalledWith(true);
   });
+
+  it("macOS 抽屉收起时渲染 68×148 边缘探头卡片，悬停或点击触发 pinExpand", async () => {
+    vi.useFakeTimers();
+    const platformSpy = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      render(<PinView view={view({ mode: "drawer" }, "collapsed")} />);
+      const peek = screen.getByTestId("pin-mac-peek");
+      fireEvent.mouseEnter(peek);
+      act(() => { vi.advanceTimersByTime(150); });
+      expect(db.pinExpand).toHaveBeenCalledTimes(1);
+    } finally {
+      platformSpy.mockRestore();
+    }
+  });
 });

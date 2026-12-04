@@ -200,7 +200,12 @@ pub const MAX_MOD_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 读取 mod 的入口文件内容
 pub fn read_mod_entrypoint(mod_dir: &Path, filename: &str) -> Result<String, String> {
-    let file_path = mod_dir.join(filename);
+    let normalized = filename.replace('\\', "/");
+    let b = normalized.as_bytes();
+    if normalized.starts_with('/') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+        return Err("Path traversal detected".to_string());
+    }
+    let file_path = mod_dir.join(&normalized);
     if !file_path.exists() {
         return Err(format!("Entrypoint not found: {}", filename));
     }

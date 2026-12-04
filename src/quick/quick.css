@@ -275,3 +275,14 @@ html:not([data-surface="pin"]) .pin-shell { display: none; }
 /* 窗口隐藏：停动画。 */
 html[data-quick-hidden] .quick-shell,
 html[data-quick-hidden] .pin-shell { animation: none; }
+
+/* macOS 非原生 GDI 把手环境下的 68×148 边缘抽屉收起态探头卡片 */
+.pin-mac-peek { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: var(--spacing-xs); padding: var(--spacing-sm) var(--spacing-xs);
+  border: none; background: var(--glass-bg-strong); color: var(--text-primary); font: inherit; cursor: pointer;
+  transition: background-color var(--transition-fast); }
+.pin-mac-peek:hover { background: color-mix(in srgb, var(--accent-primary) 14%, var(--glass-bg-strong)); }
+.pin-mac-peek-bar { width: var(--glass-accent-bar); height: 2.2em; border-radius: var(--radius-full); background: var(--accent-primary); }
+.pin-mac-peek-title { max-width: 100%; font-size: 0.82em; font-weight: var(--font-weight-semibold);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pin-mac-peek-count { font-size: 0.78em; color: var(--text-muted); font-weight: var(--font-weight-medium); }

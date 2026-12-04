@@ -407,8 +407,19 @@ pub fn resolve_mod_file_path(
         .get_mod_path(mod_id)
         .ok_or_else(|| format!("Mod '{}' not found", mod_id))?;
 
+    if relative_path.contains('\0') {
+        return Err("Invalid path".to_string());
+    }
+    let normalized_rel = relative_path.replace('\\', "/");
+    let rel_bytes = normalized_rel.as_bytes();
+    if normalized_rel.starts_with('/')
+        || (rel_bytes.len() >= 2 && rel_bytes[0].is_ascii_alphabetic() && rel_bytes[1] == b':')
+    {
+        return Err("Absolute path not allowed".to_string());
+    }
+
     let canonical_mod = mod_path.canonicalize().map_err(|e| e.to_string())?;
-    let target = canonical_mod.join(relative_path);
+    let target = canonical_mod.join(&normalized_rel);
 
     if target.exists() {
         let canonical_target = target.canonicalize().map_err(|e| e.to_string())?;
@@ -419,7 +430,7 @@ pub fn resolve_mod_file_path(
     } else {
         // 目标不存在时（如写入新文件），手动校验组件不逃出目录
         let mut check = canonical_mod.clone();
-        for component in std::path::Path::new(relative_path).components() {
+        for component in std::path::Path::new(&normalized_rel).components() {
             match component {
                 std::path::Component::Normal(name) => check.push(name),
                 std::path::Component::ParentDir => {

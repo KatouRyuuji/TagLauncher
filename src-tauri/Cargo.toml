@@ -2,7 +2,7 @@
 name = "tag-launcher"
 default-run = "tag-launcher"
 version = "2.0.0"
-description = "用标签、文件柜和搜索管理并启动本地文件的 Windows 桌面应用"
+description = "用标签、文件柜和搜索管理并启动本地文件的跨平台桌面应用（Windows / macOS）"
 authors = ["RyuuJi Soft"]
 edition = "2021"
 
@@ -50,6 +50,10 @@ png = "0.17"
 [features]
 # debug 构建也用 Windows GUI 子系统（见 main.rs；E2E desktop 作业用）
 gui-subsystem = []
+
+[target.'cfg(unix)'.dependencies]
+# macOS APFS/HFS+ fsgetpath 按 inode O(1) 重定位、SF_DATALESS 云端占位检测、renamex_np(RENAME_EXCL) 原子不覆盖改名与 statfs 本地卷校验
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # 快速窗隐藏后降低 WebView2 内存目标（ICoreWebView2_19::SetMemoryUsageTargetLevel）；与 tauri/wry 同版本

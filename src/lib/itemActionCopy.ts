@@ -78,8 +78,10 @@ export function relocateRecoveredCopy(recovered: number): string {
 
 export function parentDirectoryPath(path: string): string | null {
   const normalized = path.replace(/[/\\]+$/, "");
+  if (!normalized) return null;
   const slash = Math.max(normalized.lastIndexOf("\\"), normalized.lastIndexOf("/"));
-  if (slash <= 0) return null;
+  if (slash < 0) return null;
+  if (slash === 0) return normalized.startsWith("/") ? "/" : null;
   return normalized.slice(0, slash);
 }
 

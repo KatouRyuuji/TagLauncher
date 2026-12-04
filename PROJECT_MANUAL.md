@@ -4,14 +4,14 @@
 
 ## 一、项目简介
 
-TagLauncher 是一个基于 Tauri 2.x 的 Windows 桌面应用，用于通过「标签」管理和快速启动本地文件夹、程序、脚本、图片、音视频、办公文档等对象（folder/image/audio/video/text/document/exe/bat/ps1）。
+TagLauncher 是一个基于 Tauri 2.x 的跨平台桌面应用（原生支持 Windows 10/11 与 macOS 11+），用于通过「标签」管理和快速启动本地文件夹、应用程序（含 macOS `.app` 包）、脚本（`.bat`/`.ps1`/`.sh`/`.zsh`/`.command`）、图片、音视频、办公文档等对象（folder/image/audio/video/text/document/exe/bat/ps1）。
 
 核心理念：用标签代替传统的树形目录分类，支持一个项目挂多个标签，通过组合筛选快速定位。
 
 ### 现有能力概览
 
 - 对象类型：`folder` / `image` / `audio` / `video` / `text` / `document` / `exe` / `bat` / `ps1`；纯文本与配置类扩展名（txt、md、json、yaml、ini、log、csv、xml、info 等 17 种）归入 `text`；PDF / Office / OpenDocument / EPUB 等办公与版式文档归入 `document`（v024 把已入库的此类 `exe` 迁为 `document`）；其他未知文件按可启动对象归入 `exe`（展示为「程序」）。
-- 对象身份：以「NTFS 卷序列号 + 文件ID」为唯一标识，跨重命名/同盘移动稳定；`path` 降级为可更新的「最近已知位置」。跨盘符移动（卷序列号变化）时，以内容签名（文件大小 + 首/尾 16KB 的 FNV-1a 哈希）提供候选，用户确认后才更新关联，详见 `file_identity.rs`。
+- 对象身份：Windows 以「NTFS 卷序列号 + 文件ID」、macOS 以「`st_dev` + `st_ino`（配合 Darwin `fsgetpath` 内核 O(1) 路径反查）」为唯一标识，跨重命名/同卷移动稳定，并内置 OneDrive 重解析点与 iCloud `SF_DATALESS` / `.icloud` 防拉取守卫；跨盘/跨卷移动时，以内容签名（文件大小 + 首/尾 16KB 的 FNV-1a 哈希）提供候选，用户确认后才更新关联，详见 `file_identity.rs`。
 - 标签系统（图状层级，DAG）：标签是集合、可多父继承构成有向无环图；选中父标签筛选时并入其所有后代标签的对象。四类筛选（标签/文件柜/收藏夹/最近使用）互斥；标签多选取交集（正选 AND），顶部筛选条支持右键反选（灰色删除线态，排除含该标签的对象，正反选互斥，反选同样展开后代闭包）；提供关系编辑器与独立图谱视图。
 - 工作台查询：范围过滤、标签组位图匹配、目录层级可见性、类型/失效筛选与 11 种排序（含智能排序冻结快照）统一在 Rust `src-tauri/src/view/` + `services/search_index.rs` 完成，前端通过 `view_query` 获取有序 ID 并由 `ItemStore`（`src/lib/itemView.ts`）按 50 条/页分页拉取；`src/lib/itemQuery.ts` 保留键盘几何步进、O(1) 选中集合运算、路径复制格式与同构排序工具。视图偏好写入 localStorage 键 `taglauncher.workspace_prefs`。
 - 键盘优先：`/` 聚焦搜索，Ctrl+K 命令面板，空格预览（方向键/Home/End 切换），Enter 启动；网格方向键按列跳转；Ctrl+C 复制选中路径、Ctrl+D 收藏。
@@ -19,7 +19,7 @@ TagLauncher 是一个基于 Tauri 2.x 的 Windows 桌面应用，用于通过「
 - 失效对象可感知恢复：库内存在失效对象（文件丢失/跨盘移动）时，底部状态栏显示警示徽标，点击即手动触发按内容签名的跨盘找回扫描（含扫描中状态与「未找到」反馈）；自动扫描仍在刷新链路后台执行；弱签名结果只提供候选，不自动回写关联。
 - 加载与通知体验：首屏按当前视图渲染与真实布局同构的骨架屏（`WorkspaceSkeleton`，reduced-motion 下静止）；Toast 悬停暂停自动关闭、错误/警告驻留更久（7s/5s）。
 - 视图虚拟化：网格与列表视图均经 `@tanstack/react-virtual` 虚拟化（measureElement 动态测高），仅渲染可见项，大库滚动流畅、内存可控。
-- 缩略图：支持手动设置/更换/清除；图片对象直接用图片，视频对象经系统缩略图服务提取首帧画面（`shell_thumbnail.rs`，IShellItemImageFactory + GDI+ 落盘 PNG；取不到时负缓存 10 分钟后重试），快捷方式（.lnk）先解析到目标再取图标（不含 Windows 箭头角标），其余非图片对象提取系统图标缓存为 PNG（缓存在数据目录 `Save/item-icons/`，随 datapath 走），再其余回退到类型图标。
+- 缩略图与系统图标：支持手动设置/更换/清除；Windows 经 4 路常驻 STA COM 池（`IShellItemImageFactory` + GDI+）提取 `.lnk` 无箭头目标图标与视频首帧；macOS 经 `plutil` + `sips` 解析 `.app` 包内 `.icns` 高清图标、经 QuickLook `qlmanage -t` 提取视频/文档缩略图，音频内嵌封面由跨平台 `lofty` 提取，统一缓存在 `Save/item-icons/`（内存 `IconCacheIndex` 8,192 上限 LRU）。
 - 音视频：音频提供 `get_audio_preview`（时长/采样率/封面等元数据）；视频对象在快速预览中走独立播放器皮（首帧 poster 取系统缩略图；解码失败仍保留播放器外观）。
 - AI 集成（CLI/TUI/AISkill）：随安装包附带 `tl` 命令行（externalBin sidecar），覆盖搜索/启动/添加/移除/标签/收藏/文件柜/统计全功能，全命令支持 `--json` 机器可读输出；`tl tui` 提供终端交互界面；`skills/tag-launcher/SKILL.md` 为 AI 使用本应用的行为准则。详见 §十七。
 - 主题系统：内置主题 + 自定义 JSON 主题 + Mod 主题，支持变量/分层 token/组件 token/资源/字体/变体/自定义 CSS，以及导入、导出、刷新；启动时等待主题就绪再显示主窗口，避免闪烁。
@@ -27,7 +27,7 @@ TagLauncher 是一个基于 Tauri 2.x 的 Windows 桌面应用，用于通过「
 - 顶层错误边界：`AppErrorBoundary.tsx` 捕获渲染期崩溃，替代白屏为可操作错误页（复制错误详情/重新加载）；崩溃早于主题就绪时强制移除 FOUC 门控并显示窗口，避免进程挂死不可见。列表加载失败时工作台呈现可重试错误面板而非"暂无项目"假象。
 - Mod 扩展系统：支持 `css` / `css+js` / `theme` 三类 Mod，提供权限声明（能力/意图标注 + API 误用防呆，**非安全沙箱**——Mod 属可信扩展，JS 以完全权限运行于主 realm，启用前须确认来源可信）、生命周期回调、工具栏按钮、侧栏/浮动面板、卡片与列表行对等插槽、Mod 数据存储、文件读写、受约束的网络请求原语（`net.fetch` 经 Rust 后端代理）、只读标签关系等接口（API 版本 3.2.0）。
 - AI 自动打标：兼容 Anthropic Messages API（官方或第三方兼容地址），在设置中填写 base URL / API key / 模型后，可为全部或未打标对象批量打标，支持「新对象自动打标」「允许创建新标签」「每对象最多标签数」等选项；请求体显式禁用思考（`thinking:{type:"disabled"}`，结构化输出任务不需要思考），「200 但无文本」瞬态响应有限重试；后端仅提供无状态「建议标签」原语，批量遍历/并发/进度/取消由前端编排。
-- 数据管理：默认数据目录为 `%LOCALAPPDATA%\TagLauncher\Save\`（与程序目录解耦，升级/重装不丢数据）；数据目录可自定义（exe 旁 `datapath.json` 记录重定向，仅重定向 `Save/`）；旧版本（exe 同级 `Save/`）数据首次启动自动复制到用户目录、原位置留底；支持一键备份、导出、导入，统一走 SQLite Online Backup API（页级一致快照），导入前自动安全备份、可回退；启动时每 24h 自动本机备份（保留 7 份，导入/恢复前安全备份各保留 5 份，一键备份不清理），实库损坏时按时间倒序校验健康度并跳过坏备份自愈；切换目录或导入后自动重启生效。
+- 数据管理：默认数据目录为系统用户数据目录（Windows：`%LOCALAPPDATA%\TagLauncher\Save\`；macOS：`~/Library/Application Support/TagLauncher/Save/`，并在 `.app/Contents/MacOS` 只读签名包内自动将配置/插件可写根重定向至 `Application Support`）；数据目录可自定义（`datapath.json` 记录重定向，仅重定向 `Save/`）；旧版本（exe 同级 `Save/`）数据首次启动自动复制到用户目录、原位置留底；支持一键备份、导出、导入，统一走 SQLite Online Backup API（页级一致快照），导入前自动安全备份、可回退；启动时每 24h 自动本机备份（保留 7 份，导入/恢复前安全备份各保留 5 份，一键备份不清理），实库损坏时按时间倒序校验健康度并跳过坏备份自愈；切换目录或导入后自动重启生效。
 - 云同步（WebDAV）：备份/恢复到任意 WebDAV 服务（NAS/Nextcloud/坚果云），云端副本剔除敏感配置（`ai.*`/`sync.*`），恢复保留本机凭据；远端保留最近 10 份；可选启动时自动备份（24h 节流）。详见 §十一。
 - 在线更新（GitHub Releases）：`update_check` 拉取 latest release，语义版本比较 + 按架构匹配安装包资产；设置页手动检查 + 启动后台自动检查（24h 节流、同版本只提示一次）。详见 §十一。
 - NAS/UNC/软链接场景：对象身份重定位支持 UNC 共享根与扩展前缀路径形态（`\\server\share\`、`\\?\C:\`、`\\?\UNC\`）作为卷句柄候选；网络文件系统无文件 ID 时优雅回退按路径管理。

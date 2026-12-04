@@ -2,13 +2,15 @@
 // lib/desktopShortcut.ts — 全局快捷键录制与显示（F18，纯逻辑）
 // ============================================================================
 // 录制结果写成后端可解析的加速键串（修饰键 + KeyboardEvent.code，如 "Ctrl+Alt+KeyK"）：
-// code 与键盘布局无关，和 Windows 注册热键的物理键一致。规则与后端 parse_user_shortcut
-// 相同：必须含 Ctrl / Alt / Win 之一，单键或只加 Shift 会拦截日常输入。
+// code 与键盘布局无关，和系统注册热键的物理键一致。规则与后端 parse_user_shortcut
+// 相同：必须含 Ctrl / Alt / Super(Win·Cmd) 之一，单键或只加 Shift 会拦截日常输入。
 // ============================================================================
+
+import { isMacPlatform } from "./platform";
 
 export type CloseAction = "exit" | "tray";
 /** 可绑定全局快捷键的动作；与后端 HotkeyAction 一致。open_quick 绑定即开启快速搜索窗；
- *  collect_selection 收纳前台资源管理器的选中项（没有选中项时收纳剪贴板里的文件） */
+ *  collect_selection 收纳前台资源管理器 / 访达的选中项（没有选中项时收纳剪贴板里的文件） */
 export type HotkeyAction = "toggle_main" | "open_quick" | "collect_selection";
 export type LaunchMode = "show" | "background";
 
@@ -90,13 +92,18 @@ interface KeyLike {
 
 const MODIFIER_KEYS = new Set(["Control", "Alt", "Shift", "Meta", "OS", "AltGraph"]);
 
-export function captureShortcut(event: KeyLike): ShortcutCapture {
+export function captureShortcut(event: KeyLike, mac = isMacPlatform()): ShortcutCapture {
   if (MODIFIER_KEYS.has(event.key)) return { kind: "pending" };
   const anyModifier = event.ctrlKey || event.altKey || event.shiftKey || event.metaKey;
   if (event.key === "Escape" && !anyModifier) return { kind: "cancel" };
   if (!event.code || event.code === "Unidentified") return { kind: "invalid", message: "无法识别这个按键，请换一个" };
   if (!(event.ctrlKey || event.altKey || event.metaKey)) {
-    return { kind: "invalid", message: "全局快捷键至少要包含 Ctrl、Alt 或 Win 之一，避免拦截日常输入" };
+    return {
+      kind: "invalid",
+      message: mac
+        ? "全局快捷键至少要包含 ⌘ Cmd、⌥ Option 或 ⌃ Ctrl 之一，避免拦截日常输入"
+        : "全局快捷键至少要包含 Ctrl、Alt 或 Win 之一，避免拦截日常输入",
+    };
   }
   const parts: string[] = [];
   if (event.ctrlKey) parts.push("Ctrl");
@@ -127,11 +134,19 @@ const KEY_LABELS: Record<string, string> = {
   ArrowRight: "→",
 };
 
-/** "Ctrl+Alt+KeyK" → "Ctrl + Alt + K" */
-export function formatShortcut(accelerator: string): string {
+const MAC_MODIFIER_LABELS: Record<string, string> = {
+  Super: "⌘ Cmd",
+  Alt: "⌥ Option",
+  Shift: "⇧ Shift",
+  Ctrl: "⌃ Ctrl",
+};
+
+/** "Ctrl+Alt+KeyK" → Windows: "Ctrl + Alt + K" / macOS: "⌃ Ctrl + ⌥ Option + K" */
+export function formatShortcut(accelerator: string, mac = isMacPlatform()): string {
   return accelerator
     .split("+")
     .map((part) => {
+      if (mac && MAC_MODIFIER_LABELS[part]) return MAC_MODIFIER_LABELS[part];
       if (KEY_LABELS[part]) return KEY_LABELS[part];
       const key = /^Key([A-Z])$/.exec(part);
       if (key) return key[1];

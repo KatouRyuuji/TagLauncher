@@ -2,7 +2,7 @@
 
 > 适用版本：v2.0.0（正式版） · 面向最终用户 · 开发者请见 [PROJECT_MANUAL.md](./PROJECT_MANUAL.md)
 >
-> GitHub 上的 [2.0.0](https://github.com/KatouRyuuji/TagLauncher/releases/tag/2.0.0) 为正式稳定版（Stable Release），提供 x64 与 ARM64 的安装包及解压即用便携版。
+> GitHub 上的 [2.0.0](https://github.com/KatouRyuuji/TagLauncher/releases/tag/2.0.0) 为正式稳定版（Stable Release），同时提供 Windows（x64 / ARM64 安装包与便携版）和 macOS（Apple Silicon `aarch64` / Intel `x64` `.dmg` 安装镜像）。
 
 TagLauncher 用「标签 + 文件柜 + 收藏 + 搜索」管理你的本地文件、文件夹、程序、脚本、图片、音视频和文档。默认只做轻量索引与启动，不移动、不复制文件；只有你明确选择「删除本地文件」时，才会把源文件送进回收站。
 
@@ -10,18 +10,17 @@ TagLauncher 用「标签 + 文件柜 + 收藏 + 搜索」管理你的本地文�
 
 ## 1. 安装与首次启动
 
-1. 从 [GitHub Releases](https://github.com/KatouRyuuji/TagLauncher/releases) 下载对应架构的版本：
-   - 常规电脑选 x64；Windows on ARM 设备（如骁龙本）选 arm64。
-   - **安装包**：`TagLauncher_x.y.z_x64-setup.exe`（NSIS 安装程序，推荐大多数用户）。
-   - **便携版**：`TagLauncher_x.y.z_x64-portable.zip`（免安装，解压到任意目录——含 U 盘——运行其中的 `tag-launcher.exe` 即可）。请保留完整目录（含 `tl.exe` 与 `win11-menu/`），不要只拷走单个 exe。
-2. 安装包：运行后按向导完成，语言可选中文/英文，桌面快捷方式在功能选择页勾选。
-3. 首次启动会显示欢迎页；应用数据默认存放在用户数据目录 `%LOCALAPPDATA%\TagLauncher\Save\`（与程序目录解耦——升级版本、重装、删除程序目录都不影响数据；可在「设置 → 数据管理」改到任意目录）。
+1. 从 [GitHub Releases](https://github.com/KatouRyuuji/TagLauncher/releases) 下载对应系统与架构的版本：
+   - **Windows（x64 / ARM64）**：提供 NSIS 安装包（`TagLauncher_x.y.z_x64-setup.exe`）与免安装便携版（`TagLauncher_x.y.z_x64-portable.zip`，请保留含 `tl.exe` 与 `win11-menu/` 的完整目录）。
+   - **macOS（Apple Silicon / Intel）**：M1/M2/M3/M4 芯片选 `TagLauncher_x.y.z_aarch64.dmg`，Intel Mac 选 `TagLauncher_x.y.z_x64.dmg`。打开 `.dmg` 将 `TagLauncher.app` 拖入 `/Applications` 即可（首次打开未签名版本若遇 Gatekeeper 提示，可在终端执行 `xattr -cr /Applications/TagLauncher.app`）。
+2. Windows 安装包：运行后按向导完成，语言可选中文/英文，桌面快捷方式在功能选择页勾选。
+3. 首次启动会显示欢迎页；应用数据默认存放在系统用户数据目录（Windows：`%LOCALAPPDATA%\TagLauncher\Save\`；macOS：`~/Library/Application Support/TagLauncher/Save/`），与程序安装目录解耦——升级版本、重装都不影响数据；可在「设置 → 数据管理」改到任意可写目录。
 
 > **便携版升级方式**：数据在用户目录，换版本与解压位置无关——新版 zip 解压到任意目录运行即可。zip 内固定为 `TagLauncher/` 顶层目录，解压到原位置覆盖可同时保留 exe 旁的自定义主题（`Plugins_Theme/`）与 Mod（`Plugins_Mods/`）。
 >
 > 从 v1.7.4 及更早版本升级：旧版本数据在旧程序目录的 `Save/` 里，新版首次启动会**自动复制**到用户目录（原位置留底，确认数据完整后可自行删除旧目录）。
 
-> 系统要求：Windows 10 1803+ / Windows 11，需要 WebView2 Runtime（安装包会自动引导安装；便携版不做引导，Win11 与多数 Win10 已预装，若启动白屏请先从微软官网安装 WebView2 Runtime）。
+> 系统要求：Windows 10 1803+ / Windows 11（需 WebView2 Runtime，安装包自动引导）或 macOS 11 Big Sur 及更高版本（内置 WKWebView，无需额外运行时）。
 
 ## 1.1 界面速览
 
@@ -47,7 +46,7 @@ TagLauncher 用「标签 + 文件柜 + 收藏 + 搜索」管理你的本地文�
 
 ### 对象追踪（重命名 / 移动后不丢）
 
-- 同一磁盘内重命名、移动文件，TagLauncher 通过 NTFS 文件 ID 自动追踪，标签归类不丢失。只改大小写的重命名不会被自动识别；可以在软件内重命名。
+- 同一磁盘/卷内重命名、移动文件，TagLauncher 在 Windows 上通过 NTFS 文件 ID、在 macOS 上通过 APFS `fsgetpath`（`dev + ino` O(1) 内核反查）自动追踪，标签归类不丢失；并对 OneDrive 与 iCloud Drive 未下载云占位文件自动跳过读取以避免阻塞。
 - **跨盘符移动**后，通过内容签名在可读候选盘中查找。内容签名只用于找候选，即使只有一个候选，也须在失效项目对话框中确认后才更新关联；扫描达到上限时会提示未完成，可将文件重新拖入应用恢复关联。全盘扫描较慢（大硬盘可能要几分钟）；如果知道文件大概挪到了哪里，在失效项目对话框里用「在选定文件夹中找回…」只扫描选定的文件夹，速度快得多，唯一性也只在这些文件夹内核验。扫描时对话框会显示进度（已扫描多少项、正在扫哪个盘、用时），可随时「停止扫描」；单次扫描最长 5 分钟（发现对象丢失后自动开始的全盘扫描也一样），超时或停止都不会改动任何对象，只提示「未完成唯一性核验」；自动扫描超时会以警告提示并建议改用「在选定文件夹中找回…」。
 - 文件被删除或磁盘离线时，对象标记为「失效」但保留归类，文件恢复后自动复原。
 

@@ -33,7 +33,9 @@ pub fn classify_import_paths(paths: Vec<String>) -> ImportPathClass {
         if trimmed.is_empty() {
             continue;
         }
-        if Path::new(trimmed).is_dir() {
+        let p = Path::new(trimmed);
+        // macOS .app 应用包在文件系统中是目录，但语义上是单个可启动程序（绝不拆解 Contents/）
+        if p.is_dir() && !crate::services::item_service::is_app_bundle_name_or_path(p) {
             folders.push(trimmed.to_string());
         } else {
             files.push(trimmed.to_string());
@@ -54,7 +56,7 @@ pub fn expand_folder_import(paths: Vec<String>) -> ExpandFolderImportResult {
             continue;
         }
         let location = Path::new(trimmed);
-        if location.is_dir() {
+        if location.is_dir() && !crate::services::item_service::is_app_bundle_name_or_path(location) {
             if !walk_files(location, &mut out, &mut budget, false) {
                 truncated = true;
                 break;
@@ -230,6 +232,12 @@ fn walk_files(root: &Path, out: &mut Vec<String>, budget: &mut usize, include_di
             continue;
         }
         if metadata.is_dir() {
+            // macOS .app 应用包作为单个可执行对象直接收集，绝不递归拆解其内部 Contents/
+            if crate::services::item_service::is_app_bundle_name_or_path(&path) {
+                out.push(path.to_string_lossy().to_string());
+                *budget = budget.saturating_sub(1);
+                continue;
+            }
             if include_dirs {
                 out.push(path.to_string_lossy().to_string());
                 *budget = budget.saturating_sub(1);
@@ -367,6 +375,26 @@ mod tests {
         assert_eq!(result.paths.len(), 2);
         assert!(result.paths[0].ends_with("alone.exe"));
         assert!(result.paths[1].ends_with("in.mp3"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macos_app_bundle_treated_as_single_launchable_file_not_expanded_folder() {
+        let root = temp_root();
+        let app_bundle = root.join("Safari.app");
+        fs::create_dir_all(app_bundle.join("Contents").join("MacOS")).unwrap();
+        fs::write(
+            app_bundle.join("Contents").join("MacOS").join("Safari"),
+            b"macho",
+        )
+        .unwrap();
+
+        let classified = classify_import_paths(vec![app_bundle.to_string_lossy().to_string()]);
+        assert_eq!(classified.files.len(), 1, ".app 应归入单个可启动文件项");
+        assert!(classified.folders.is_empty(), ".app 不得归入待展开文件夹");
+
+        let expanded = expand_folder_import(vec![root.to_string_lossy().to_string()]);
+        assert_eq!(expanded.paths, vec![app_bundle.to_string_lossy().to_string()]);
         let _ = fs::remove_dir_all(&root);
     }
 }

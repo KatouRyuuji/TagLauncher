@@ -1,16 +1,19 @@
-//! 对象身份：用 NTFS 卷序列号 + 文件ID 标识同一个文件/文件夹，
-//! 使其在同一磁盘卷内重命名/移动后仍可被追踪并重定位到新路径。
+//! 对象身份：用磁盘卷序列号（NTFS VolumeSerial / Unix st_dev）+ 文件ID（NTFS FileIndex / APFS·POSIX ino）
+//! 标识同一个文件/文件夹，使其在同一磁盘卷内重命名/移动后仍可被追踪并 O(1) 重定位到新路径。
 //!
-//! - 快速单句柄探针 `probe_path_fast`：单次 `CreateFileW` + `GetFileInformationByHandle` 同时采齐
-//!   目录属性、云盘占位符标记、NTFS `FileIdentity`、文件大小与创建/修改时间戳，消除重复元数据系统调用；
-//! - 身份捕获 `get_identity`：只读属性句柄与 Windows 文件身份 API；
-//! - 路径重定位 `resolve_path`：`OpenFileById` + `GetFinalPathNameByHandleW` O(1) 反查当前路径。
+//! - Windows：单次 `CreateFileW` + `GetFileInformationByHandle` 快速探针，`OpenFileById` + `GetFinalPathNameByHandleW` O(1) 反查；
+//! - macOS：单次 `stat` 采集 `st_dev`、`st_ino`、`st_birthtime` 与 `SF_DATALESS`（iCloud 未水合云占位守卫），
+//!   重定位经 Darwin 内核 `fsgetpath(fsid_t, ino)` O(1) 反查 APFS / HFS+ 当前路径；
+//! - 其他 Unix：`MetadataExt` 采集 `(dev, ino)` 并在同卷工作目录树内复用缓存反查。
 
 use std::io::{Read, Seek, SeekFrom};
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileAttributesW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
     GetLogicalDriveStringsW, OpenFileById, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
@@ -19,16 +22,25 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
 };
 
+#[cfg(windows)]
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+#[cfg(windows)]
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+#[cfg(windows)]
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+#[cfg(windows)]
 const CLOUD_PLACEHOLDER_MASK: u32 =
     FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 
 /// Windows `FILETIME`（1601-01-01 起 100ns 刻度）与 Unix 纪元（1970-01-01）的秒差。
+#[cfg(windows)]
 const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
 
-/// 文件身份：卷序列号 + 文件索引（NTFS 上跨重命名/同盘移动稳定）。
+/// macOS `stat.st_flags` 中的 `SF_DATALESS`（APFS 云端未水合占位符，如 iCloud Drive 仅云端文件）。
+#[cfg(target_os = "macos")]
+const MACOS_SF_DATALESS: u32 = 0x4000_0000;
+
+/// 文件身份：卷序列号 + 文件索引（NTFS / APFS / HFS+ / ext4 上跨重命名与同卷移动稳定）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileIdentity {
     pub volume_serial: u32,
@@ -56,6 +68,7 @@ pub struct FastPathProbe {
     pub fs_modified_at: Option<i64>,
 }
 
+#[cfg(windows)]
 #[inline]
 fn filetime_to_unix_secs(ft: FILETIME) -> Option<i64> {
     let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
@@ -66,7 +79,8 @@ fn filetime_to_unix_secs(ft: FILETIME) -> Option<i64> {
     (secs >= 0).then_some(secs)
 }
 
-/// 单次打开属性句柄获取文件/目录存在性、类型、云占位状态、文件身份与时间戳（避免逐项 4~6 次重复 stat/open）。
+/// 单次系统调用获取文件/目录存在性、类型、云占位状态、文件身份与时间戳（避免逐项 4~6 次重复 stat/open）。
+#[cfg(windows)]
 pub fn probe_path_fast(path: &str) -> Option<FastPathProbe> {
     let handle = open_metadata_handle(path)?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -91,7 +105,62 @@ pub fn probe_path_fast(path: &str) -> Option<FastPathProbe> {
     })
 }
 
-/// 捕获给定路径的文件身份（FFI：CreateFileW + GetFileInformationByHandle）。
+#[cfg(target_os = "macos")]
+pub fn probe_path_fast(path: &str) -> Option<FastPathProbe> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(Path::new(path).as_os_str().as_bytes()).ok()?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::stat(c_path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+    let is_dataless =
+        (st.st_flags & MACOS_SF_DATALESS) != 0 || is_icloud_stub_filename(Path::new(path));
+    let file_id = st.st_ino;
+    let identity = (file_id != 0).then_some(FileIdentity {
+        volume_serial: st.st_dev as u32,
+        file_id,
+    });
+    let fs_created_at = (st.st_birthtime > 0).then_some(st.st_birthtime);
+    let fs_modified_at = (st.st_mtime >= 0).then_some(st.st_mtime);
+    Some(FastPathProbe {
+        is_dir,
+        is_cloud_placeholder: is_dataless,
+        identity,
+        size: st.st_size.max(0) as u64,
+        fs_created_at,
+        fs_modified_at,
+    })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn probe_path_fast(path: &str) -> Option<FastPathProbe> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    let file_id = meta.ino();
+    let identity = (file_id != 0).then_some(FileIdentity {
+        volume_serial: meta.dev() as u32,
+        file_id,
+    });
+    let to_secs = |t: std::io::Result<std::time::SystemTime>| -> Option<i64> {
+        t.ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+    };
+    Some(FastPathProbe {
+        is_dir: meta.is_dir(),
+        is_cloud_placeholder: is_icloud_stub_filename(Path::new(path)),
+        identity,
+        size: meta.len(),
+        fs_created_at: to_secs(meta.created()),
+        fs_modified_at: to_secs(meta.modified()),
+    })
+}
+
+/// 捕获给定路径的文件身份。
+#[cfg(windows)]
 pub fn get_identity(path: &str) -> Option<FileIdentity> {
     let handle = open_metadata_handle(path)?;
     let identity = identity_from_handle(handle);
@@ -99,6 +168,18 @@ pub fn get_identity(path: &str) -> Option<FileIdentity> {
     identity
 }
 
+#[cfg(unix)]
+pub fn get_identity(path: &str) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    let file_id = meta.ino();
+    (file_id != 0).then_some(FileIdentity {
+        volume_serial: meta.dev() as u32,
+        file_id,
+    })
+}
+
+#[cfg(windows)]
 fn identity_from_handle(handle: HANDLE) -> Option<FileIdentity> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
@@ -115,6 +196,7 @@ fn identity_from_handle(handle: HANDLE) -> Option<FileIdentity> {
     })
 }
 
+#[cfg(windows)]
 fn open_metadata_handle(path: &str) -> Option<HANDLE> {
     let wide = to_wide(path);
     let handle = unsafe {
@@ -139,21 +221,37 @@ pub fn resolve_path(identity: FileIdentity, hint_path: &str) -> Option<String> {
     FileResolver::default().resolve(identity, hint_path)
 }
 
+#[cfg(windows)]
 struct VolumeHandle(HANDLE);
 
+#[cfg(windows)]
 impl Drop for VolumeHandle {
     fn drop(&mut self) {
         unsafe { CloseHandle(self.0) };
     }
 }
 
-/// 单次对账期间复用卷句柄和盘符枚举，释放解析器时关闭句柄。
+#[cfg(not(windows))]
 #[derive(Default)]
-pub struct FileResolver {
-    roots: Option<Vec<String>>,
-    volumes: std::collections::HashMap<String, Option<VolumeHandle>>,
+struct VolumeSlot {
+    #[cfg(not(target_os = "macos"))]
+    search_root: std::path::PathBuf,
+    #[cfg(not(target_os = "macos"))]
+    inode_cache: std::collections::HashMap<u64, String>,
 }
 
+/// 单次对账期间复用卷句柄/卷缓存和盘符枚举，释放解析器时自动回收。
+#[derive(Default)]
+pub struct FileResolver {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    roots: Option<Vec<String>>,
+    #[cfg(windows)]
+    volumes: std::collections::HashMap<String, Option<VolumeHandle>>,
+    #[cfg(not(windows))]
+    volumes: std::collections::HashMap<String, Option<VolumeSlot>>,
+}
+
+#[cfg(windows)]
 impl FileResolver {
     pub fn resolve(&mut self, identity: FileIdentity, hint_path: &str) -> Option<String> {
         let preferred = drive_root_of(hint_path).or_else(|| unc_root_of(hint_path));
@@ -188,6 +286,163 @@ impl FileResolver {
     }
 }
 
+#[cfg(not(windows))]
+impl FileResolver {
+    pub fn resolve(&mut self, identity: FileIdentity, hint_path: &str) -> Option<String> {
+        let vol_key = format!("dev:{:08x}", identity.volume_serial);
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = hint_path;
+            self.volumes
+                .entry(vol_key)
+                .or_insert_with(|| Some(VolumeSlot::default()));
+            if let Some(resolved) = macos_fsgetpath(identity) {
+                if get_identity(&resolved) == Some(identity) {
+                    return Some(resolved);
+                }
+            }
+            return None;
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let slot_opt = self.volumes.entry(vol_key).or_insert_with(|| {
+                let root = unix_hint_anchor(hint_path, identity.volume_serial)?;
+                Some(VolumeSlot {
+                    search_root: root,
+                    inode_cache: std::collections::HashMap::new(),
+                })
+            });
+            let slot = slot_opt.as_mut()?;
+            if let Some(cached) = slot.inode_cache.get(&identity.file_id) {
+                if get_identity(cached) == Some(identity) {
+                    return Some(cached.clone());
+                }
+                slot.inode_cache.remove(&identity.file_id);
+            }
+            scan_unix_tree_for_inode(
+                &slot.search_root,
+                identity,
+                &mut slot.inode_cache,
+                50_000,
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_fsgetpath(identity: FileIdentity) -> Option<String> {
+    extern "C" {
+        fn fsgetpath(
+            buf: *mut libc::c_char,
+            buflen: libc::size_t,
+            fsid: *mut libc::fsid_t,
+            obj_id: u64,
+        ) -> libc::ssize_t;
+    }
+    let mut fsid = libc::fsid_t {
+        val: [identity.volume_serial as i32, 0],
+    };
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe {
+        fsgetpath(
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            &mut fsid,
+            identity.file_id,
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    let end = buf[..n as usize]
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(n as usize);
+    std::str::from_utf8(&buf[..end]).ok().map(str::to_string)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn unix_hint_anchor(hint_path: &str, expected_dev: u32) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let p = Path::new(hint_path);
+    let mut best: Option<std::path::PathBuf> = None;
+    let mut cur = p.parent();
+    let mut climbed = 0usize;
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() || dir == Path::new("/") {
+            break;
+        }
+        if let Ok(meta) = std::fs::metadata(dir) {
+            if (meta.dev() as u32) == expected_dev {
+                best = Some(dir.to_path_buf());
+                climbed += 1;
+                if climbed >= 2 {
+                    break;
+                }
+            } else if best.is_some() {
+                break;
+            }
+        }
+        cur = dir.parent();
+    }
+    best
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn scan_unix_tree_for_inode(
+    root: &Path,
+    target: FileIdentity,
+    cache: &mut std::collections::HashMap<u64, String>,
+    mut budget: usize,
+) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut stack = vec![root.to_path_buf()];
+    let mut hit: Option<String> = None;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if budget == 0 {
+                return hit;
+            }
+            budget -= 1;
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if (meta.dev() as u32) != target.volume_serial {
+                continue;
+            }
+            let path = entry.path();
+            let path_str = path.to_string_lossy().into_owned();
+            cache.insert(meta.ino(), path_str.clone());
+            if meta.ino() == target.file_id {
+                hit = Some(path_str);
+            }
+            if ft.is_dir() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if s != ".git" && s != "node_modules" && s != "target" {
+                    stack.push(path);
+                }
+            }
+        }
+        if hit.is_some() {
+            break;
+        }
+    }
+    hit
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 fn drive_root_of(path: &str) -> Option<String> {
     let normalized = path.strip_prefix(r"\\?\").unwrap_or(path);
     let bytes = normalized.as_bytes();
@@ -198,6 +453,7 @@ fn drive_root_of(path: &str) -> Option<String> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn unc_root_of(path: &str) -> Option<String> {
     let body = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
         rest
@@ -215,6 +471,7 @@ fn unc_root_of(path: &str) -> Option<String> {
     Some(format!(r"\\{}\{}\", server, share))
 }
 
+#[cfg(windows)]
 fn logical_drive_roots() -> Vec<String> {
     let mut buf = [0u16; 512];
     let len = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) };
@@ -228,6 +485,7 @@ fn logical_drive_roots() -> Vec<String> {
         .collect()
 }
 
+#[cfg(windows)]
 fn open_volume(volume_root: &str) -> Option<VolumeHandle> {
     let root_wide = to_wide(volume_root);
     let hvol = unsafe {
@@ -248,6 +506,7 @@ fn open_volume(volume_root: &str) -> Option<VolumeHandle> {
     }
 }
 
+#[cfg(windows)]
 fn open_by_id_on_volume(hvol: HANDLE, file_id: u64) -> Option<(FileIdentity, String)> {
     let descriptor = FILE_ID_DESCRIPTOR {
         dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
@@ -279,6 +538,7 @@ fn open_by_id_on_volume(hvol: HANDLE, file_id: u64) -> Option<(FileIdentity, Str
     }
 }
 
+#[cfg(windows)]
 fn final_path_by_handle(handle: HANDLE) -> Option<String> {
     let mut buf = vec![0u16; 1024];
     loop {
@@ -302,6 +562,7 @@ fn final_path_by_handle(handle: HANDLE) -> Option<String> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn strip_extended_prefix(path: &str) -> String {
     if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{}", rest)
@@ -312,6 +573,7 @@ fn strip_extended_prefix(path: &str) -> String {
     }
 }
 
+#[cfg(windows)]
 fn to_wide(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s)
         .encode_wide()
@@ -341,10 +603,44 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// iCloud Drive 未下载到本地的占位文件名形如 `.Report.pdf.icloud`。
+#[cfg_attr(windows, allow(dead_code))]
+pub fn is_icloud_stub_filename(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.starts_with('.') && name.len() > 8 && name.to_ascii_lowercase().ends_with(".icloud")
+}
+
+/// 判断路径是否为云盘未水合占位符（OneDrive RecallOnDataAccess / macOS APFS `SF_DATALESS` / `.icloud` 占位）。
+pub fn is_cloud_placeholder_path(path: &str) -> bool {
+    is_cloud_placeholder_attr(path)
+}
+
+#[cfg(windows)]
 fn is_cloud_placeholder_attr(path: &str) -> bool {
     let wide = to_wide(path);
     let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
     attrs != INVALID_FILE_ATTRIBUTES && (attrs & CLOUD_PLACEHOLDER_MASK) != 0
+}
+
+#[cfg(target_os = "macos")]
+fn is_cloud_placeholder_attr(path: &str) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    if is_icloud_stub_filename(Path::new(path)) {
+        return true;
+    }
+    let Ok(c_path) = CString::new(Path::new(path).as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    unsafe { libc::lstat(c_path.as_ptr(), &mut st) == 0 && (st.st_flags & MACOS_SF_DATALESS) != 0 }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn is_cloud_placeholder_attr(path: &str) -> bool {
+    is_icloud_stub_filename(Path::new(path))
 }
 
 /// 计算文件内容签名。仅对**已水合本地文件**生效（目录/云端未水合占位符/空文件/读失败返回 None）。
@@ -388,7 +684,61 @@ pub fn compute_signature(path: &str) -> Option<FileSignature> {
 }
 
 pub fn candidate_roots() -> Vec<String> {
-    logical_drive_roots()
+    #[cfg(windows)]
+    {
+        logical_drive_roots()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut out = Vec::new();
+        if let Some(home) = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir())
+        {
+            out.push(home.to_string_lossy().into_owned());
+        } else if Path::new("/Users").is_dir() {
+            out.push("/Users".to_string());
+        }
+        if Path::new("/Applications").is_dir() {
+            out.push("/Applications".to_string());
+        }
+        if let Ok(entries) = std::fs::read_dir("/Volumes") {
+            for entry in entries.flatten() {
+                // 跳过指向根分区的符号链接（如 /Volumes/Macintosh HD -> /），只扫外接卷与独立分区
+                if entry.file_type().is_ok_and(|ft| ft.is_dir() && !ft.is_symlink()) {
+                    out.push(entry.path().to_string_lossy().into_owned());
+                }
+            }
+        }
+        let tmp = std::env::temp_dir();
+        if tmp.is_dir() {
+            let tmp_str = tmp.to_string_lossy().into_owned();
+            let tmp_low = tmp_str.to_lowercase();
+            if !out.iter().any(|r| tmp_low.starts_with(&r.to_lowercase())) {
+                out.push(tmp_str);
+            }
+        }
+        out
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let mut out = Vec::new();
+        if let Some(home) = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir())
+        {
+            out.push(home.to_string_lossy().into_owned());
+        }
+        let tmp = std::env::temp_dir();
+        if tmp.is_dir() {
+            let tmp_str = tmp.to_string_lossy().into_owned();
+            let tmp_low = tmp_str.to_lowercase();
+            if !out.iter().any(|r| tmp_low.starts_with(&r.to_lowercase())) {
+                out.push(tmp_str);
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -439,6 +789,12 @@ mod tests {
         std::fs::write(&path, []).unwrap();
         assert!(compute_signature(&path.to_string_lossy()).is_none());
         assert!(compute_signature(&dir.to_string_lossy()).is_none());
+        let icloud_stub = dir.join(".DesignSpec.pdf.icloud");
+        std::fs::write(&icloud_stub, b"bplist00").unwrap();
+        assert!(
+            compute_signature(&icloud_stub.to_string_lossy()).is_none(),
+            "iCloud .icloud 占位文件不得计算内容签名以免触发云下载或误匹配 stub 内容"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

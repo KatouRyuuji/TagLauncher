@@ -18,6 +18,7 @@
 //! 启动时若意图为开且未注册/版本不符，后台补注册——只在无需 UAC 时做（不在启动时弹授权框），
 //! 否则设置页显示「重新注册」。意图为关时启动不做任何事（不起 PowerShell）。
 //! 与经典 HKCU 菜单（shell_integration.rs）相互独立，可同时开启。
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use serde::Serialize;
 

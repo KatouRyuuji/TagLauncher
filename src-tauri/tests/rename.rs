@@ -42,7 +42,8 @@ fn assert_no_temp_left(t: &common::TestDb) {
     assert!(temps.is_empty(), "不应残留临时名：{temps:?}");
 }
 
-/// 以不共享方式打开文件，模拟被其他程序占用。
+/// 以不共享方式打开文件，模拟 Windows 下被其他程序独占打开（POSIX rename 语义允许改名已打开文件）。
+#[cfg(windows)]
 fn lock(t: &common::TestDb, name: &str) -> std::fs::File {
     use std::os::windows::fs::OpenOptionsExt;
     std::fs::OpenOptions::new().read(true).share_mode(0).open(t.dir.join(name)).unwrap()
@@ -240,6 +241,7 @@ fn batch_duplicate_targets_and_outside_occupant() {
 }
 
 /// 部分失败：被占用的对象失败，其余照常完成；链中占用者失败时依赖它的对象不执行。
+#[cfg(windows)]
 #[test]
 fn batch_partial_failure_keeps_successes() {
     let t = common::temp_db();
@@ -263,6 +265,7 @@ fn batch_partial_failure_keeps_successes() {
 }
 
 /// 环中途失败：已完成的步骤按相反顺序改回，首个对象由临时名改回原名，磁盘与库内恢复原状。
+#[cfg(windows)]
 #[test]
 fn batch_cycle_failure_rolls_back() {
     let t = common::temp_db();

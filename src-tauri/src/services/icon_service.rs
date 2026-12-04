@@ -1,26 +1,28 @@
 use crate::models::{Item, ItemWithTags};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use crate::services::file_identity;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use crate::services::object_preview_service;
 #[cfg(target_os = "windows")]
 use crate::services::shell_thumbnail;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::collections::HashSet;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::sync::{OnceLock, RwLock};
 use tauri::AppHandle;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 static AUTO_ICON_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 struct IconCacheIndex {
     loaded: bool,
     files: HashSet<Box<str>>,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn cache_index() -> &'static RwLock<IconCacheIndex> {
     static INDEX: OnceLock<RwLock<IconCacheIndex>> = OnceLock::new();
     INDEX.get_or_init(|| {
@@ -31,7 +33,7 @@ fn cache_index() -> &'static RwLock<IconCacheIndex> {
     })
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn resolve_cache_dir(app: &AppHandle) -> Option<&'static PathBuf> {
     if let Some(dir) = AUTO_ICON_CACHE_DIR.get() {
         return Some(dir);
@@ -44,7 +46,7 @@ fn resolve_cache_dir(app: &AppHandle) -> Option<&'static PathBuf> {
     Some(AUTO_ICON_CACHE_DIR.get_or_init(|| resolved))
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn ensure_cache_index_loaded(cache_dir: &Path) {
     {
         let r = cache_index().read().unwrap_or_else(|e| e.into_inner());
@@ -72,14 +74,14 @@ fn ensure_cache_index_loaded(cache_dir: &Path) {
     w.loaded = true;
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn record_cached_file(file_name: &str) {
     let mut w = cache_index().write().unwrap_or_else(|e| e.into_inner());
     w.files.insert(file_name.into());
 }
 
 /// 跨版本确定性 64-bit FNV-1a 缓存键（仅依赖路径与已知 `fs_modified_at`，热路径零磁盘 stat 系统调用）。
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn item_cache_key(input_path: &str, fs_modified_at: Option<i64>) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in input_path.bytes() {
@@ -111,7 +113,7 @@ fn has_icon_path(item: &Item) -> bool {
 /// 零磁盘 IO 快速回填已落盘的自动图标路径（写入 `item.auto_icon_path`，绝不污染自定义 `item.icon_path`）。
 /// 供 `view_query` / `get_items_page` / `quick_search` 分页直出，让前端首帧直接显示已缓存图标，省去逐卡 IPC 往返。
 pub fn fill_cached_auto_visuals_fast(app: &AppHandle, items: &mut [ItemWithTags]) {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         let Some(cache_dir) = resolve_cache_dir(app) else {
             return;
@@ -159,19 +161,19 @@ pub fn fill_cached_auto_visuals_fast(app: &AppHandle, items: &mut [ItemWithTags]
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (app, items);
     }
 }
 
-/// 计算自动缩略图/图标路径（慢路径：缓存未命中时经原生 STA COM 池提取并落盘）。
+/// 计算自动缩略图/图标路径（慢路径：缓存未命中时按平台原生能力提取并原子落盘）。
 fn auto_visual_path(app: &AppHandle, item: &Item) -> Option<String> {
     if item.item_type == "image" {
         return Some(item.path.clone());
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         let cache_dir = resolve_cache_dir(app)?;
         ensure_cache_index_loaded(cache_dir);
@@ -222,7 +224,7 @@ fn auto_visual_path(app: &AppHandle, item: &Item) -> Option<String> {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = app;
 
     None
@@ -239,7 +241,7 @@ pub fn fill_item_visual(app: &AppHandle, item: &mut Item) {
 }
 
 /// 手动刷新时清除图标失败标记（.none）并重扫内存缓存集合。
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub fn clear_none_markers(app: &AppHandle) -> Result<(), String> {
     let cache_dir = crate::services::path_service::resolve_app_paths(app)?
         .save_dir
@@ -270,12 +272,12 @@ pub fn clear_none_markers(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn clear_none_markers(_app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn is_shortcut_path(path: &str) -> bool {
     Path::new(path)
         .extension()
@@ -284,7 +286,7 @@ fn is_shortcut_path(path: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn audio_cover_cached_path(cache_dir: &Path, key: &str, input_path: &str) -> Option<PathBuf> {
     let no_cover_marker = cache_dir.join(format!("{key}-cover.none"));
     if none_marker_is_fresh(&no_cover_marker, VIDEO_THUMB_NONE_TTL) {
@@ -300,8 +302,8 @@ fn audio_cover_cached_path(cache_dir: &Path, key: &str, input_path: &str) -> Opt
         }
     }
 
-    // 云端未水合占位音频：禁止直接打开文件提取内嵌封面，防止触发云盘后台拉取大文件
-    if shell_thumbnail::is_cloud_placeholder(input_path) {
+    // 云端未水合占位音频（OneDrive / iCloud SF_DATALESS）：禁止直接打开文件提取内嵌封面，防止触发后台静默拉取大文件
+    if file_identity::is_cloud_placeholder_path(input_path) {
         return None;
     }
 
@@ -330,11 +332,11 @@ fn audio_cover_cached_path(cache_dir: &Path, key: &str, input_path: &str) -> Opt
     Some(output_path)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const VIDEO_THUMB_NONE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// `.none` 标记在 TTL 内视为有效（跳过重试）；读不到 mtime 时保守视为有效。
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn none_marker_is_fresh(path: &Path, ttl: std::time::Duration) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -375,6 +377,34 @@ fn video_thumbnail_cached_path(cache_dir: &Path, key: &str, input_path: &str) ->
     }
 }
 
+#[cfg(target_os = "macos")]
+fn video_thumbnail_cached_path(cache_dir: &Path, key: &str, input_path: &str) -> Option<PathBuf> {
+    let file_name = format!("{key}-vt.png");
+    let thumb_path = cache_dir.join(&file_name);
+    if thumb_path.exists() {
+        record_cached_file(&file_name);
+        return Some(thumb_path);
+    }
+    if file_identity::is_cloud_placeholder_path(input_path) {
+        return None;
+    }
+    let none_marker = cache_dir.join(format!("{key}-vt.none"));
+    if none_marker_is_fresh(&none_marker, VIDEO_THUMB_NONE_TTL) {
+        return None;
+    }
+    let _ = std::fs::remove_file(&none_marker);
+    match extract_macos_quicklook_png(input_path, &thumb_path) {
+        Ok(true) if thumb_path.exists() => {
+            record_cached_file(&file_name);
+            Some(thumb_path)
+        }
+        _ => {
+            let _ = std::fs::write(none_marker, []);
+            None
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn extract_associated_icon_to_png(input_path: &str, output_path: &Path) -> Result<bool, String> {
     if is_shortcut_path(input_path) {
@@ -388,6 +418,127 @@ fn extract_associated_icon_to_png(input_path: &str, output_path: &Path) -> Resul
 fn extract_shortcut_icon_to_png(input_path: &str, output_path: &Path) -> Result<bool, String> {
     shell_thumbnail::save_shortcut_icon_png(input_path, output_path)?;
     Ok(output_path.exists())
+}
+
+#[cfg(target_os = "macos")]
+fn find_app_bundle_icns(bundle_dir: &Path) -> Option<PathBuf> {
+    let resources = bundle_dir.join("Contents").join("Resources");
+    if !resources.is_dir() {
+        return None;
+    }
+    // 优先经 plutil 解析 Info.plist（兼容 XML 与二进制 bplist 格式）读取 CFBundleIconFile
+    let info_plist = bundle_dir.join("Contents").join("Info.plist");
+    if info_plist.is_file() {
+        if let Ok(out) = std::process::Command::new("/usr/bin/plutil")
+            .args(["-extract", "CFBundleIconFile", "raw", "-o", "-", "--"])
+            .arg(&info_plist)
+            .output()
+        {
+            if out.status.success() {
+                let raw_name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !raw_name.is_empty() {
+                    let candidate = if raw_name.to_ascii_lowercase().ends_with(".icns") {
+                        resources.join(&raw_name)
+                    } else {
+                        resources.join(format!("{raw_name}.icns"))
+                    };
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    // 兜底：取 Contents/Resources 下首个 .icns 图标
+    let entries = std::fs::read_dir(&resources).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("icns"))
+            && p.is_file()
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn extract_macos_quicklook_png(input_path: &str, output_path: &Path) -> Result<bool, String> {
+    let temp_dir = output_path
+        .parent()
+        .ok_or("缺少缓存目录")?
+        .join(format!(
+            ".ql_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+    std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
+    let status = std::process::Command::new("/usr/bin/qlmanage")
+        .args(["-t", "-s", "256", "-o"])
+        .arg(&temp_dir)
+        .arg(input_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let mut moved = false;
+    if status.is_ok_and(|s| s.success()) {
+        if let Ok(entries) = std::fs::read_dir(&temp_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                {
+                    if std::fs::rename(&p, output_path).is_ok() {
+                        moved = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(moved)
+}
+
+#[cfg(target_os = "macos")]
+fn extract_associated_icon_to_png(input_path: &str, output_path: &Path) -> Result<bool, String> {
+    if file_identity::is_cloud_placeholder_path(input_path) {
+        return Ok(false);
+    }
+    let p = Path::new(input_path);
+    if p.is_dir() && crate::services::item_service::is_app_bundle_name_or_path(p) {
+        if let Some(icns) = find_app_bundle_icns(p) {
+            let tmp = output_path.with_extension("sips.tmp.png");
+            let status = std::process::Command::new("/usr/bin/sips")
+                .args(["-s", "format", "png", "-Z", "256"])
+                .arg(&icns)
+                .arg("--out")
+                .arg(&tmp)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map_err(|e| e.to_string())?;
+            if status.success() && tmp.is_file() {
+                std::fs::rename(&tmp, output_path).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    e.to_string()
+                })?;
+                return Ok(true);
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    // 普通文件（PDF/文档等）尝试 QuickLook 缩略图，无缩略图时返回 false 使用内置矢量类型图标
+    if p.is_file() {
+        return extract_macos_quicklook_png(input_path, output_path);
+    }
+    Ok(false)
 }
 
 #[cfg(all(test, target_os = "windows"))]

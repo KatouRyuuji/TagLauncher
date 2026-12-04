@@ -29,11 +29,10 @@ fn builtin_groups() -> &'static [Vec<String>] {
 
 /// 解析同义词文件路径（首次落盘统一走断电安全原子写，避免启动瞬间崩溃留下半截 JSON）。
 fn resolve_synonyms_path(app: &AppHandle, default_content: &str) -> Result<PathBuf, String> {
-    let exe_path = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .parent()
-        .ok_or("Cannot get exe directory")?
-        .join("synonyms.json");
+    let root_dir = crate::services::path_service::resolve_writable_root_dir()
+        .ok_or("Cannot get writable app directory")?;
+    let _ = std::fs::create_dir_all(&root_dir);
+    let exe_path = root_dir.join("synonyms.json");
 
     if exe_path.exists() {
         return Ok(exe_path);
@@ -83,6 +82,9 @@ fn merge_groups(builtin: &[Vec<String>], file_groups: Vec<Vec<String>>) -> Vec<V
 /// 优先合并可执行文件旁或 `%APPDATA%` / `%LOCALAPPDATA%\com.taglauncher.app` 下的 `synonyms.json`，否则回退内置同义词。
 pub fn read_synonyms_standalone() -> Vec<Vec<String>> {
     let mut candidates = Vec::new();
+    if let Some(root) = crate::services::path_service::resolve_writable_root_dir() {
+        candidates.push(root.join("synonyms.json"));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("synonyms.json"));
@@ -92,6 +94,11 @@ pub fn read_synonyms_standalone() -> Vec<Vec<String>> {
         if let Some(base) = std::env::var_os(env_key) {
             candidates.push(PathBuf::from(base).join("com.taglauncher.app").join("synonyms.json"));
         }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let app_support = home.join("Library").join("Application Support");
+        candidates.push(app_support.join("TagLauncher").join("synonyms.json"));
+        candidates.push(app_support.join("com.taglauncher.app").join("synonyms.json"));
     }
     for candidate in candidates {
         if let Ok(content) = std::fs::read_to_string(&candidate) {

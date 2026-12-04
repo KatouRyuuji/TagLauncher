@@ -84,4 +84,16 @@ describe("右键菜单设置", () => {
     await waitFor(() => expect(db.getShellIntegration).toHaveBeenCalled());
     await waitFor(() => expect(container.querySelector("[data-testid=shell-integration]")).toBeNull());
   });
+
+  it("macOS 环境展示访达（Finder）快速操作说明与对应提示", async () => {
+    shell.state = base({
+      currentExe: "/Applications/TagLauncher.app/Contents/MacOS/tag-launcher",
+      enabled: true,
+      registeredExe: "/Applications/TagLauncher.app/Contents/MacOS/tag-launcher",
+    });
+    render(<ShellIntegrationSection disabled={false} />);
+    expect(await screen.findByText("访达（Finder）")).toBeInTheDocument();
+    expect(screen.getByText("访达快速操作「用 TagLauncher 收纳…」")).toBeInTheDocument();
+    expect(screen.getByTestId("shell-integration-limit")).toHaveTextContent("⌘+Shift+V");
+  });
 });

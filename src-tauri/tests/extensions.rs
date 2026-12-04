@@ -240,7 +240,11 @@ fn resolve_mod_file_path_rejects_symlink_escape_for_new_file() {
 
     // mod 目录内放一个指向外部目录的符号链接
     let link = mods_dir.join("goodmod").join("link");
-    if std::os::windows::fs::symlink_dir(&outside, &link).is_err() {
+    #[cfg(windows)]
+    let symlink_ok = std::os::windows::fs::symlink_dir(&outside, &link).is_ok();
+    #[cfg(unix)]
+    let symlink_ok = std::os::unix::fs::symlink(&outside, &link).is_ok();
+    if !symlink_ok {
         eprintln!("skip: 当前环境不允许创建目录符号链接（需开发者模式/管理员）");
         return;
     }

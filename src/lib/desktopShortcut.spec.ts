@@ -24,11 +24,18 @@ describe("全局快捷键录制", () => {
   it("单键与只加 Shift 不接受", () => {
     expect(captureShortcut(key("KeyK", {}, "k")).kind).toBe("invalid");
     expect(captureShortcut(key("KeyK", { shift: true }, "K")).kind).toBe("invalid");
+    const macInvalid = captureShortcut(key("KeyK", {}, "k"), true);
+    expect(macInvalid.kind).toBe("invalid");
+    if (macInvalid.kind === "invalid") {
+      expect(macInvalid.message).toContain("⌘ Cmd");
+    }
   });
 
-  it("友好显示", () => {
+  it("友好显示（Windows 与 macOS 各自修饰符）", () => {
     expect(formatShortcut("Ctrl+Alt+KeyK")).toBe("Ctrl + Alt + K");
     expect(formatShortcut("Super+Space")).toBe("Win + 空格");
     expect(formatShortcut("Ctrl+Digit1")).toBe("Ctrl + 1");
+    expect(formatShortcut("Super+Space", true)).toBe("⌘ Cmd + 空格");
+    expect(formatShortcut("Ctrl+Alt+Shift+KeyK", true)).toBe("⌃ Ctrl + ⌥ Option + ⇧ Shift + K");
   });
 });
