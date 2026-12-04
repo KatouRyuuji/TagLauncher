@@ -1,3 +1,4 @@
+import { isMacPlatform } from "../lib/platform";
 import { useEffect, useState, type CSSProperties } from "react";
 import { ask } from "@tauri-apps/plugin-dialog";
 import * as db from "../lib/db";
@@ -327,7 +328,7 @@ function CliIntegrationBlock() {
       </p>
       {info.cli_available ? (
         <div className="mt-3 space-y-2">
-          <SettingsField label="tl.exe 路径（与主程序同级，可复制到终端使用）">
+          <SettingsField label={`${info.cli_path.startsWith("/") || isMacPlatform() ? "tl" : "tl.exe"} 路径（与主程序同级，可复制到终端使用）`}>
             <input
               readOnly
               value={info.cli_path}
@@ -346,7 +347,7 @@ function CliIntegrationBlock() {
         </div>
       ) : (
         <p className="mt-3 text-sm text-[var(--color-warning-ink)]">
-          未检测到 tl.exe——开发模式下请运行 <code>cargo build --bin tl</code>；安装版/便携版会自带于主程序同级目录。
+          未检测到 {info.cli_path.startsWith("/") || isMacPlatform() ? "tl" : "tl.exe"}——开发模式下请运行 <code>cargo build --bin tl</code>；安装版/便携版会自带于主程序同级目录。
         </p>
       )}
     </div>

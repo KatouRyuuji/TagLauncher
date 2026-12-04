@@ -131,6 +131,10 @@ pub fn shutdown_gracefully(app: &AppHandle, reason: ShutdownReason) {
         db.shutdown();
     }
 
+    // 显式释放单实例锁与 macOS Unix 套接字（/tmp/com_taglauncher_app_si.sock），
+    // 确保不经过 RunEvent::Exit 的路径（托盘退出 app.exit / 系统关机 / 重启）也不残留陈旧套接字。
+    tauri_plugin_single_instance::destroy(app);
+
     #[cfg(windows)]
     win::destroy_guard_window();
 }

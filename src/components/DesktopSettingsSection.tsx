@@ -1,3 +1,4 @@
+import { isMacPlatform } from "../lib/platform";
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import * as db from "../lib/db";
@@ -30,7 +31,7 @@ const QUICK_MONITOR_OPTIONS: Array<{ value: QuickMonitor; label: string; hint: s
 
 /** 各动作的补充说明（按动作，不按顺序） */
 const HOTKEY_HINTS: Partial<Record<HotkeyAction, string>> = {
-  collect_selection: "在资源管理器或桌面选中文件后按下，弹出收纳窗；前台没有选中项时，改为收纳剪贴板里复制的文件。",
+  collect_selection: isMacPlatform() ? "在访达中选中文件后按下，弹出收纳窗；前台没有选中项时，改为收纳剪贴板里复制的文件。" : "在资源管理器或桌面选中文件后按下，弹出收纳窗；前台没有选中项时，改为收纳剪贴板里复制的文件。",
 };
 
 function errorText(e: unknown): string {

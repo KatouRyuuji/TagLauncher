@@ -19,13 +19,22 @@ pub fn get_app_version() -> String {
 
 /// CLI 集成信息：tl 二进制的安装位置。
 /// tl.exe 由安装包/便携版放在主程序同级目录（externalBin sidecar）。
+fn cli_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "tl.exe"
+    } else {
+        "tl"
+    }
+}
+
 #[tauri::command]
 pub fn get_cli_integration_info() -> CliIntegrationInfo {
+    let bin_name = cli_binary_name();
     let cli_path = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("tl.exe")))
+        .and_then(|p| p.parent().map(|d| d.join(bin_name)))
         .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "tl.exe".to_string());
+        .unwrap_or_else(|| bin_name.to_string());
     CliIntegrationInfo {
         // 0 字节是 prepare-cli-bin --placeholder 的占位文件，不能当可用 CLI
         cli_available: is_usable_cli_binary(std::path::Path::new(&cli_path)),

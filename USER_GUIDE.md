@@ -1,8 +1,8 @@
 # TagLauncher 使用手册
 
-> 适用版本：v2.0.0（正式版） · 面向最终用户 · 开发者请见 [PROJECT_MANUAL.md](./PROJECT_MANUAL.md)
+> 适用版本：v2.0.1-beta · 面向最终用户 · 开发者请见 [PROJECT_MANUAL.md](./PROJECT_MANUAL.md)
 >
-> GitHub 上的 [2.0.0](https://github.com/KatouRyuuji/TagLauncher/releases/tag/2.0.0) 为正式稳定版（Stable Release），同时提供 Windows（x64 / ARM64 安装包与便携版）和 macOS（Apple Silicon `aarch64` / Intel `x64` `.dmg` 安装镜像）。
+> GitHub 上的 [2.0.1-beta](https://github.com/KatouRyuuji/TagLauncher/releases/tag/2.0.1-beta) 为当前双平台预发布版本（最新正式版为 `2.0.0`），同时提供 Windows（x64 / ARM64 安装包与便携版）和 macOS（Apple Silicon `aarch64` / Intel `x64` `.dmg` 安装镜像）。
 
 TagLauncher 用「标签 + 文件柜 + 收藏 + 搜索」管理你的本地文件、文件夹、程序、脚本、图片、音视频和文档。默认只做轻量索引与启动，不移动、不复制文件；只有你明确选择「删除本地文件」时，才会把源文件送进回收站。
 
@@ -205,7 +205,7 @@ TagLauncher 用「标签 + 文件柜 + 收藏 + 搜索」管理你的本地文�
 
 「设置 → 软件更新」显示当前版本，点「检查更新」从 GitHub Releases 获取最新版本与更新说明，「下载更新」直达当前架构的安装包；下载后直接运行安装包覆盖安装即可，数据不受影响。
 
-应用启动时也会后台自动检查（每 24 小时至多一次，同一个新版本只提醒一次），发现新版会弹出提示。检查使用 GitHub 的「最新正式 Release」（不含草稿和 Pre-release）。当前 2.0.0 为正式稳定版 Release，会被这项检查识别。
+应用启动时也会后台自动检查（每 24 小时至多一次，同一个新版本只提醒一次），发现新版会弹出提示。检查使用 GitHub 的「最新正式 Release」（不含草稿和 Pre-release；使用 `2.0.1-beta` 的用户在 `2.0.1` 正式版发布后会自动收到正式版更新提示）。
 
 安装包未附数字签名，Windows 可能提示未知发布者，属已知限制，不是下载损坏。
 

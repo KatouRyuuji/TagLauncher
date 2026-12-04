@@ -303,7 +303,7 @@ mod platform {
     }
 
     pub fn workflow_document_wflow(exe: &str) -> String {
-        let cmd = xml_escape(&command_line(exe, "$@"));
+        let cmd = xml_escape(&format!("{} >/dev/null 2>&1 &", command_line(exe, "$@")));
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -502,7 +502,7 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
     match args.get(pos + 1).map(String::as_str) {
         Some("add") => match enable() {
             Ok(_) => {
-                println!("已添加资源管理器右键菜单与「发送到」");
+                println!("{}", if cfg!(target_os = "macos") { "已添加访达快速操作「用 TagLauncher 收纳…」" } else { "已添加资源管理器右键菜单与「发送到」" });
                 Some(0)
             }
             Err(e) => {
@@ -512,7 +512,7 @@ pub fn handle_cli(args: &[String]) -> Option<i32> {
         },
         Some("remove") => match platform::remove_all().and_then(|_| crate::win11_menu::platform::unregister()) {
             Ok(()) => {
-                println!("已清理资源管理器右键菜单（含 Win11 一级菜单）与「发送到」");
+                println!("{}", if cfg!(target_os = "macos") { "已清理访达快速操作" } else { "已清理资源管理器右键菜单（含 Win11 一级菜单）与「发送到」" });
                 Some(0)
             }
             Err(e) => {

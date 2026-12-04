@@ -65,7 +65,7 @@ impl HotkeyAction {
         match self {
             HotkeyAction::ToggleMain => "显示 / 隐藏主窗口",
             HotkeyAction::OpenQuick => "打开快速搜索窗",
-            HotkeyAction::CollectSelection => "收纳资源管理器选中项",
+            HotkeyAction::CollectSelection => if cfg!(target_os = "macos") { "收纳访达选中项" } else { "收纳资源管理器选中项" },
         }
     }
 
@@ -170,7 +170,7 @@ pub fn display_accelerator(accelerator: &str) -> String {
         .split('+')
         .map(|part| {
             if part == "Super" {
-                "Win".to_string()
+                if cfg!(target_os = "macos") { "⌘".to_string() } else { "Win".to_string() }
             } else if let Some(k) = part.strip_prefix("Key").filter(|k| k.len() == 1) {
                 k.to_string()
             } else if let Some(d) = part.strip_prefix("Digit").filter(|d| d.len() == 1) {

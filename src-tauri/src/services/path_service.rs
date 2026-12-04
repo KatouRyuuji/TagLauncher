@@ -64,9 +64,22 @@ pub fn resolve_writable_root_dir() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))?;
     #[cfg(target_os = "macos")]
     {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
         if let Some(support) = macos_bundle_support_dir(&exe_dir, home.as_deref()) {
             return Some(support);
+        }
+        // 在未显式注入 LOCALAPPDATA 沙箱重定向时，macOS 开发模式（tauri dev）与独立 tl CLI
+        // 统一汇聚至 ~/Library/Application Support/TagLauncher，保证与 .app 正式包共享同一实库。
+        if std::env::var_os("LOCALAPPDATA").is_none() {
+            if let Some(h) = home {
+                return Some(
+                    h.join("Library")
+                        .join("Application Support")
+                        .join("TagLauncher"),
+                );
+            }
         }
     }
     Some(exe_dir)

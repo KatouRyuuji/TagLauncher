@@ -491,17 +491,26 @@ pub fn expand_event_paths(
         }
         let mut current = root.to_path_buf();
         let mut skipped = false;
+        let mut enclosing_app_bundle: Option<std::path::PathBuf> = None;
         for component in relative.components() {
             current.push(component);
             if crate::services::import_paths::is_skipped_entry(&current) {
                 skipped = true;
                 break;
             }
+            if crate::services::item_service::is_app_bundle_name_or_path(&current)
+                && current.is_dir()
+            {
+                enclosing_app_bundle = Some(current.clone());
+                break;
+            }
         }
         if skipped {
             continue;
         }
-        let candidates = if path.is_dir() {
+        let candidates = if let Some(app_dir) = enclosing_app_bundle {
+            vec![app_dir.to_string_lossy().to_string()]
+        } else if path.is_dir() {
             let (mut entries, _) = crate::services::import_paths::walk_folder_entries(
                 path,
                 WATCH_SCAN_CAP,
@@ -608,5 +617,29 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM watch_roots", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn macos_app_bundle_events_collapse_to_single_app_entry() {
+        let dir = std::env::temp_dir().join(format!("tl_watch_app_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = dir.join("Figma.app");
+        let inner_bin = app.join("Contents").join("MacOS").join("Figma");
+        let inner_plist = app.join("Contents").join("Info.plist");
+        std::fs::create_dir_all(inner_bin.parent().unwrap()).unwrap();
+        std::fs::write(&inner_bin, b"macho").unwrap();
+        std::fs::write(&inner_plist, b"<plist/>").unwrap();
+
+        let expanded = expand_event_paths(
+            &dir,
+            &[app.clone(), inner_bin, inner_plist],
+            false,
+        );
+        assert_eq!(
+            expanded,
+            vec![app.to_string_lossy().to_string()],
+            ".app 包及其内部 FSEvents 通知应折叠为单一 .app 应用条目"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

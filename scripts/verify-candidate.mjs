@@ -140,7 +140,7 @@ const manifest = {
   dirty: Boolean(dirty),
   dirtyFiles: dirty ? dirty.split(/\r?\n/).filter(Boolean) : [],
   appVersion: pkg.version,
-  schemaLatest: 14,
+  schemaLatest: 25,
   platform: process.platform,
   arch: process.arch,
   tools: {

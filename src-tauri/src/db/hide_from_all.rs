@@ -7,10 +7,16 @@ pub const UNDER_FOLDER: &str = "replace(path, '/', '\\') LIKE ?1 ESCAPE '^'";
 /// 路径匹配与关联柜成员同一口径：`/` 与 `\` 等价，LIKE 对 ASCII 不区分大小写，
 /// 前缀带末尾 `\`，因此 `D:\foo` 不会误中 `D:\foobar`。
 pub fn like_pattern(folder: &str) -> String {
-    let unified = folder.trim().replace('/', "\\");
+    let raw = folder.trim();
+    if raw.is_empty() {
+        return "%".to_string();
+    }
+    let unified = raw.replace('/', "\\");
     let trimmed = unified.trim_end_matches('\\');
     let prefix = if trimmed.len() == 2 && trimmed.ends_with(':') {
         format!("{trimmed}\\")
+    } else if trimmed.is_empty() && raw.starts_with('/') && !raw.starts_with("//") {
+        "\\".to_string()
     } else if trimmed.is_empty() {
         String::new()
     } else {
@@ -35,7 +41,7 @@ pub fn backfill_under_folder(conn: &Connection, root: &str) -> Result<usize, rus
         return Ok(0);
     }
     conn.execute(
-        &format!("UPDATE items SET hide_from_all = 1 WHERE hide_from_all = 0 AND {UNDER_FOLDER}"),
+        &format!("UPDATE items SET hide_from_all = 1 WHERE hide_from_all = 0 AND replace(path, '/', '\\') != '\\' AND {UNDER_FOLDER}"),
         [pattern],
     )
 }
@@ -64,6 +70,8 @@ mod tests {
         assert_eq!(like_pattern("D:/foo"), r"D:\foo\%");
         assert_eq!(like_pattern("D:"), r"D:\%");
         assert_eq!(like_pattern(""), "%");
+        assert_eq!(like_pattern("/"), r"\%");
+        assert_eq!(like_pattern("/Users/alice"), r"\Users\alice\%");
         assert_eq!(like_pattern(r"D:\a_b%c^"), r"D:\a^_b^%c^^\%");
     }
 

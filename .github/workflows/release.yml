@@ -1,5 +1,7 @@
 # Release 流水线
-# - 推送版本 tag（如 2.0.0 / v2.0.0）：并行构建
+# - 推送版本 tag（如 2.0.1-beta / v2.0.1-beta / 2.0.1）：
+#   先由 prepare-release 幂等创建唯一草稿 Release（带 `-` 后缀如 `-beta` 自动标记为 Pre-release），
+#   再并行构建：
 #   1) Windows x64 + ARM64 双架构 NSIS 安装包与便携版 zip（含 GUI、tl CLI 与 Win11 菜单组件）；
 #   2) macOS Apple Silicon (aarch64) + Intel (x86_64) 双架构 .dmg 安装镜像与 .app 应用包（内嵌 tl sidecar）；
 #   所有产物汇总上传至同一草稿 Release，人工检查后发布。
@@ -11,14 +13,40 @@ name: Release
 on:
   push:
     tags:
-      - '*.*.*' # 匹配 2.0.0 与 v2.0.0 两种风格
+      - '*.*.*' # 匹配 2.0.1-beta、v2.0.1-beta、2.0.1 等风格
   workflow_dispatch:
 
 permissions:
   contents: write # 创建 Release / 上传资产所需
 
 jobs:
+  prepare-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure single draft release exists before parallel matrix uploads
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          EXISTING_ID=$(gh api "repos/${{ github.repository }}/releases" --jq ".[] | select(.tag_name == env.TAG_NAME) | .id" | head -n1)
+          if [ -n "$EXISTING_ID" ]; then
+            echo "Release for $TAG_NAME already exists (id=$EXISTING_ID)"
+            exit 0
+          fi
+          PRE_FLAG=""
+          if [[ "$TAG_NAME" == *-* ]]; then
+            PRE_FLAG="--prerelease"
+          fi
+          gh release create "$TAG_NAME" \
+            --draft \
+            $PRE_FLAG \
+            --title "TagLauncher $TAG_NAME" \
+            --notes "Windows (x64 / ARM64 NSIS installers & portable zips) and macOS (Apple Silicon arm64 & Intel x64 .dmg installers)."
+
   build-windows:
+    needs: [prepare-release]
+    if: always() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:
@@ -71,7 +99,7 @@ jobs:
           releaseName: 'TagLauncher ${{ github.ref_name }}'
           releaseBody: 'Windows (x64 / ARM64 NSIS installers & portable zips) and macOS (Apple Silicon arm64 & Intel x64 .dmg installers).'
           releaseDraft: true
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
           args: ${{ matrix.args }}
 
       - name: Build and upload as workflow artifact
@@ -102,6 +130,8 @@ jobs:
           retention-days: 3
 
   build-macos:
+    needs: [prepare-release]
+    if: always() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:
@@ -147,7 +177,7 @@ jobs:
           releaseName: 'TagLauncher ${{ github.ref_name }}'
           releaseBody: 'Windows (x64 / ARM64 NSIS installers & portable zips) and macOS (Apple Silicon arm64 & Intel x64 .dmg installers).'
           releaseDraft: true
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
           args: ${{ matrix.args }}
 
       - name: Build and upload macOS bundle as workflow artifact

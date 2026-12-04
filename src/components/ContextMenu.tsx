@@ -37,6 +37,7 @@ import {
   revealMenuLabel,
 } from "../lib/itemActionCopy";
 import * as db from "../lib/db";
+import { isMacPlatform } from "../lib/platform";
 import { showToast } from "../lib/toast";
 import { copyText } from "../lib/clipboard";
 import { useOverlayGate } from "../lib/overlayGate";
@@ -418,7 +419,7 @@ export function ContextMenu({
     onClose();
     void db.copyItemsAsFiles(ids).then(
       ({ copied, missing }) => {
-        const head = ids.length === 1 ? "已复制文件，可粘贴到资源管理器或聊天窗口" : `已复制 ${copied} 个文件`;
+        const head = ids.length === 1 ? (isMacPlatform() ? "已复制文件，可粘贴到访达或聊天窗口" : "已复制文件，可粘贴到资源管理器或聊天窗口") : `已复制 ${copied} 个文件`;
         showToast(missing > 0 ? `${head}（${missing} 个已丢失，未复制）` : head, missing > 0 ? "warning" : "success");
       },
       (error) => showToast(`复制文件失败：${error instanceof Error ? error.message : String(error)}`, "error"),
@@ -519,7 +520,7 @@ export function ContextMenu({
         {entersLinkedFolder && (
           <MenuItem
             icon={FolderOpen}
-            label="在资源管理器中打开"
+            label={isMacPlatform() ? "在访达中打开" : "在资源管理器中打开"}
             onClick={() => {
               onClose();
               void db.openInExplorer(item.path).catch((error) => {
