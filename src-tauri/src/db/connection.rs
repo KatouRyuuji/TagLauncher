@@ -58,11 +58,12 @@ impl Database {
         conn.set_prepared_statement_cache_capacity(64);
         schema::create_tables(&conn)?;
         migrations::run_pending(&conn)?;
-        // 会话运行期间置为未干净退出：若进程异常终止，下次冷启动必走同步 quick_check 自愈检查
-        let _ = conn.execute(
+        // 会话运行期间置为未干净退出：若进程异常终止，下次冷启动必走同步 quick_check 自愈检查。
+        // 标记失败（如另一进程持写锁）必须中止启动，不能沿用上一会话的 clean=1 继续运行。
+        conn.execute(
             "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, '0')",
             [CLEAN_SHUTDOWN_META_KEY],
-        );
+        )?;
         Ok(())
     }
 
@@ -128,6 +129,8 @@ impl Database {
             [CLEAN_SHUTDOWN_META_KEY],
         );
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        // 收尾后拒绝迟到的后台写入，避免其在 clean=1 与 WAL 截断后再次改写实库。
+        let _ = conn.execute_batch("PRAGMA query_only = ON;");
     }
 
     /// 兼容原调用名：委托给完整幂等收尾 [`Database::shutdown`]。
@@ -549,6 +552,12 @@ mod tests {
             db.query_conn().is_err(),
             "已关库实例不得再次打开新的只读连接"
         );
+        assert!(
+            db.get_conn()
+                .execute("INSERT INTO tags (name) VALUES ('shutdown-write')", [])
+                .is_err(),
+            "干净退出收尾后必须拒绝迟到的后台写入"
+        );
         drop(db);
 
         let db2 = Database::new(&path).expect("reopen clean db");
@@ -697,13 +706,12 @@ mod tests {
         }
     }
 
-    fn hold_exclusive_lock(path: &Path, hold: Duration) -> std::thread::JoinHandle<()> {
+    fn hold_write_lock(path: &Path, hold: Duration) -> std::thread::JoinHandle<()> {
         let path = path.to_path_buf();
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
-                .unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
             locked_tx.send(()).unwrap();
             std::thread::sleep(hold);
             conn.execute_batch("COMMIT").unwrap();
@@ -725,7 +733,7 @@ mod tests {
     #[test]
     fn database_new_waits_for_short_lock() {
         let (base, live) = seeded_db("tl_busy_wait");
-        let holder = hold_exclusive_lock(&live, Duration::from_millis(500));
+        let holder = hold_write_lock(&live, Duration::from_millis(500));
 
         let db = Database::new(&live).expect("锁释放后应正常打开");
         db.get_conn()
@@ -749,7 +757,7 @@ mod tests {
             backups.join("taglauncher_pre_import_20260101_000000_000.db"),
         )
         .unwrap();
-        let holder = hold_exclusive_lock(&live, BUSY_TIMEOUT + Duration::from_secs(2));
+        let holder = hold_write_lock(&live, BUSY_TIMEOUT + Duration::from_secs(2));
 
         let err = match Database::new(&live) {
             Ok(_) => panic!("持锁超过等待上限时应报错"),

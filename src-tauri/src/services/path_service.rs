@@ -245,23 +245,31 @@ mod tests {
 
     #[test]
     fn macos_app_bundle_redirects_writable_root_to_application_support() {
-        let home = std::path::Path::new("/Users/alice");
+        // 使用宿主机认可的绝对路径；被测的包路径识别按字符串跨平台工作。
+        let home = if cfg!(windows) {
+            std::path::Path::new(r"D:\Users\alice")
+        } else {
+            std::path::Path::new("/Users/alice")
+        };
+        let bundle_macos_dir = if cfg!(windows) {
+            std::path::Path::new(r"D:\Applications\TagLauncher.app\Contents\MacOS")
+        } else {
+            std::path::Path::new("/Applications/TagLauncher.app/Contents/MacOS")
+        };
+        let dev_dir = if cfg!(windows) {
+            std::path::Path::new(r"D:\Users\alice\dev\TagLauncher\src-tauri\target\release")
+        } else {
+            std::path::Path::new("/Users/alice/dev/TagLauncher/src-tauri/target/release")
+        };
         assert_eq!(
-            macos_bundle_support_dir(
-                std::path::Path::new("/Applications/TagLauncher.app/Contents/MacOS"),
-                Some(home)
-            ),
-            Some(PathBuf::from(
-                "/Users/alice/Library/Application Support/TagLauncher"
-            ))
+            macos_bundle_support_dir(bundle_macos_dir, Some(home)),
+            Some(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("TagLauncher")
+            )
         );
         // 非 .app 包目录（如开发构建 target/release 或 Windows 便携目录）保持原位
-        assert_eq!(
-            macos_bundle_support_dir(
-                std::path::Path::new("/Users/alice/dev/TagLauncher/src-tauri/target/release"),
-                Some(home)
-            ),
-            None
-        );
+        assert_eq!(macos_bundle_support_dir(dev_dir, Some(home)), None);
     }
 }

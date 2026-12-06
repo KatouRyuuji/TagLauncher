@@ -166,7 +166,13 @@ fn walk_files(root: &Path, out: &mut Vec<String>, budget: &mut usize, include_di
                 );
             if !hidden_or_sys && !is_link {
                 let child = root.join(&name);
-                if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+                    && crate::services::item_service::is_app_bundle_name_or_path(&child)
+                {
+                    // .app 应用包作为单个对象收集，不拆解 Contents/。
+                    out.push(child.to_string_lossy().into_owned());
+                    *budget = budget.saturating_sub(1);
+                } else if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
                     if include_dirs {
                         out.push(child.to_string_lossy().into_owned());
                         *budget = budget.saturating_sub(1);

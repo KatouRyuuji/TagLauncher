@@ -90,7 +90,7 @@ impl FolderWatchHub {
 
     /// 退出或重启前同步停止全部文件夹监视并释放底层系统目录句柄（带 800ms 有界超时防离线网络盘卡死关机）。
     pub fn shutdown(&self) {
-        let done_rx = {
+        let (worker, done_rx) = {
             let mut inner = match self.inner.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
@@ -99,11 +99,19 @@ impl FolderWatchHub {
             if let Some(tx) = inner.wake_tx.take() {
                 let _ = tx.send((usize::MAX, Ok(Vec::new())));
             }
-            inner.worker.take();
-            inner.done_rx.take()
+            (inner.worker.take(), inner.done_rx.take())
         };
-        if let Some(rx) = done_rx {
-            let _ = rx.recv_timeout(Duration::from_millis(800));
+        let completed = match done_rx {
+            Some(rx) => rx.recv_timeout(Duration::from_millis(800)).is_ok(),
+            None => true,
+        };
+        if completed {
+            if let Some(worker) = worker {
+                let _ = worker.join();
+            }
+        } else {
+            // 扫描可能受离线文件系统阻塞；数据库 shutdown 的 query_only 闸门拒绝迟到写入。
+            log::warn!("[folder-watch] 退出等待超过 800ms，迟到写入将由数据库 query_only 拒绝");
         }
     }
 }

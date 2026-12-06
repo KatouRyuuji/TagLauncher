@@ -619,6 +619,10 @@ pub fn is_cloud_placeholder_path(path: &str) -> bool {
 
 #[cfg(windows)]
 fn is_cloud_placeholder_attr(path: &str) -> bool {
+    // 同步盘或 SMB 上的 .icloud 占位文件同样不得读取内容计算签名。
+    if is_icloud_stub_filename(Path::new(path)) {
+        return true;
+    }
     let wide = to_wide(path);
     let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
     attrs != INVALID_FILE_ATTRIBUTES && (attrs & CLOUD_PLACEHOLDER_MASK) != 0

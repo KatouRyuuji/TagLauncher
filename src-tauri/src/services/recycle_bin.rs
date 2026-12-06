@@ -275,6 +275,59 @@ fn copy_dir_recursive_for_trash(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
+fn copy_entry_for_trash(
+    src: &Path,
+    dst: &Path,
+    meta: &std::fs::Metadata,
+) -> Result<(), String> {
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(src).map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(target, dst).map_err(|e| e.to_string())
+    } else if meta.is_dir() {
+        copy_dir_recursive_for_trash(src, dst)
+    } else {
+        std::fs::copy(src, dst)
+            .map(|_| ())
+            .map_err(|e| format!("无法复制待回收文件：{e}"))
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn xdg_path_field(path: &Path) -> String {
+    use std::fmt::Write as _;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut out = String::with_capacity(path.as_os_str().len() * 2);
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')')
+        {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn xdg_deletion_date(secs: libc::time_t) -> Result<String, String> {
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&secs, &mut local) }.is_null() {
+        return Err("无法生成本地回收站删除时间".to_string());
+    }
+    Ok(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        local.tm_year + 1900,
+        local.tm_mon + 1,
+        local.tm_mday,
+        local.tm_hour,
+        local.tm_min,
+        local.tm_sec
+    ))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn move_to_recycle_bin_xdg(path: &Path) -> Result<(), String> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -323,9 +376,11 @@ fn move_to_recycle_bin_xdg(path: &Path) -> Result<(), String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let deletion_date = xdg_deletion_date(secs as libc::time_t)?;
     let info_body = format!(
-        "[Trash Info]\nPath={}\nDeletionDate=1970-01-01T00:00:00\n#UnixTimestamp={secs}\n",
-        abs.to_string_lossy()
+        "[Trash Info]\nPath={}\nDeletionDate={}\n",
+        xdg_path_field(&abs),
+        deletion_date
     );
     crate::extensions::fs_util::atomic_write_str(&info_file, &info_body)
         .map_err(|e| format!("无法写入回收站还原信息：{e}"))?;
@@ -339,20 +394,14 @@ fn move_to_recycle_bin_xdg(path: &Path) -> Result<(), String> {
                     let _ = std::fs::remove_file(&info_file);
                     format!("无法读取待回收对象：{e}")
                 })?;
-            let copy_res = if meta.is_dir() {
-                copy_dir_recursive_for_trash(&abs, &dest_file)
-            } else {
-                std::fs::copy(&abs, &dest_file)
-                    .map(|_| ())
-                    .map_err(|e| format!("无法复制待回收文件：{e}"))
-            };
+            let copy_res = copy_entry_for_trash(&abs, &dest_file, &meta);
             if let Err(e) = copy_res {
                 let _ = std::fs::remove_file(&info_file);
                 let _ = std::fs::remove_file(&dest_file);
                 let _ = std::fs::remove_dir_all(&dest_file);
                 return Err(e);
             }
-            if !dest_file.exists() {
+            if std::fs::symlink_metadata(&dest_file).is_err() {
                 let _ = std::fs::remove_file(&info_file);
                 return Err("未能写入回收站目标文件，已取消删除".to_string());
             }
@@ -854,6 +903,57 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn xdg_path_field_percent_encodes_raw_path_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut bytes = "/tmp/a b%\n中文/".as_bytes().to_vec();
+        bytes.push(0xff);
+        let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+        assert_eq!(
+            xdg_path_field(&path),
+            "/tmp/a%20b%25%0A%E4%B8%AD%E6%96%87/%FF"
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn xdg_cross_volume_copy_preserves_dangling_symlink() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "taglauncher-trash-symlink-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("missing-target");
+        let src = root.join("source-link");
+        let dst = root.join("copied-link");
+        std::os::unix::fs::symlink(&target, &src).unwrap();
+        let meta = std::fs::symlink_metadata(&src).unwrap();
+
+        copy_entry_for_trash(&src, &dst, &meta).unwrap();
+
+        assert!(std::fs::symlink_metadata(&dst)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_link(&dst).unwrap(), target);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn xdg_deletion_date_uses_real_local_time() {
+        let value = xdg_deletion_date(1_700_000_000).unwrap();
+        assert_eq!(value.len(), 19);
+        assert_eq!(value.as_bytes()[10], b'T');
+        assert_ne!(value, "1970-01-01T00:00:00");
+    }
 
     #[test]
     fn eligibility_rejects_empty_and_network_and_recycle_bin() {

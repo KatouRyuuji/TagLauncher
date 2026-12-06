@@ -395,6 +395,9 @@ pub fn list_ignored_paths(conn: &Connection, under: Option<&str>) -> Result<Vec<
 /// 恢复追踪：从忽略名单删除这些路径（整批一个事务）。
 pub fn restore_ignored_paths(conn: &Connection, paths: &[String]) -> Result<(), String> {
     crate::db::ensure_writes_allowed()?;
+    if crate::lifecycle::is_shutting_down() {
+        return Ok(());
+    }
     let tx = crate::db::write_tx(&conn).map_err(|e| e.to_string())?;
     for path in paths {
         tx.execute("DELETE FROM ignored_paths WHERE path_key = ?1", [path_key(path)])
@@ -413,7 +416,7 @@ fn prune_ignored_under(db: &crate::db::Database, root: &str) -> Result<(), Strin
         .into_iter()
         .filter(|path| !Path::new(path).exists())
         .collect();
-    if gone.is_empty() {
+    if gone.is_empty() || crate::lifecycle::is_shutting_down() {
         return Ok(());
     }
     let conn = db.get_conn();
@@ -431,6 +434,9 @@ fn active_root_path(db: &crate::db::Database, key: RootKey) -> Option<String> {
 /// 根目录不存在（盘离线）时直接返回空结果，不报错。
 pub fn scan_root(db: &crate::db::Database, key: RootKey) -> Result<AddItemsResult, String> {
     crate::db::ensure_writes_allowed()?;
+    if crate::lifecycle::is_shutting_down() {
+        return Ok(empty_add_result());
+    }
     let Some(root) = active_root_path(db, key) else {
         return Ok(empty_add_result());
     };
@@ -445,6 +451,9 @@ pub fn scan_root(db: &crate::db::Database, key: RootKey) -> Result<AddItemsResul
     if truncated {
         log::warn!("[folder-watch] {key} 超过 {WATCH_SCAN_CAP} 项，超出部分未同步");
     }
+    if crate::lifecycle::is_shutting_down() {
+        return Ok(empty_add_result());
+    }
     prune_ignored_under(db, &root)?;
     let (known, ignored) = {
         let ro = db.query_conn()?;
@@ -454,9 +463,12 @@ pub fn scan_root(db: &crate::db::Database, key: RootKey) -> Result<AddItemsResul
         .into_iter()
         .filter(|path| !known.contains(&path_key(path)) && !is_ignored(path, &ignored))
         .collect();
-    // 分批入库：首次绑定大目录时避免单个事务长时间独占数据库锁
+    // 分批入库；每批前响应退出，中止时不写 last_scan_at，下一启动重新补扫。
     let mut result = empty_add_result();
     for chunk in fresh.chunks(SCAN_ADD_CHUNK) {
+        if crate::lifecycle::is_shutting_down() {
+            return Ok(result);
+        }
         let part = crate::services::item_service::add_items_with_context(
             db,
             chunk.to_vec(),
@@ -465,6 +477,9 @@ pub fn scan_root(db: &crate::db::Database, key: RootKey) -> Result<AddItemsResul
         result.created_count += part.created_count;
         result.items.extend(part.items);
         result.failed.extend(part.failed);
+    }
+    if crate::lifecycle::is_shutting_down() {
+        return Ok(result);
     }
     {
         let conn = db.get_conn();
@@ -541,6 +556,9 @@ pub fn import_event_paths(
     paths: &[std::path::PathBuf],
 ) -> Result<AddItemsResult, String> {
     crate::db::ensure_writes_allowed()?;
+    if crate::lifecycle::is_shutting_down() {
+        return Ok(empty_add_result());
+    }
     let Some(root) = active_root_path(db, key) else {
         return Ok(empty_add_result());
     };

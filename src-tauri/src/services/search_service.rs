@@ -71,6 +71,8 @@ fn query_items_by_text_limited(
         "SELECT {ITEM_COLS_I}
          FROM items i
          WHERE (i.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?1)
+                OR i.name LIKE ?2 ESCAPE '\\'
+                OR i.path LIKE ?2 ESCAPE '\\'
                 OR i.alias LIKE ?2 ESCAPE '\\')"
     );
     let mut boxed: Vec<Box<dyn rusqlite::ToSql>> =
@@ -91,10 +93,9 @@ fn query_items_by_text_limited(
         Err(_) => return query_items_by_text_like_limited(conn, query, type_filter, limit),
     };
     match rows {
-        // FTS5 unicode61 仅支持词前缀匹配（如 GammaTool.exe 搜 Tool、中文「测试工具」搜「工具」均无前缀命中），
-        // 前缀无结果时自动回退 LIKE 子串检索，兼顾索引极速路径与子串完备性。
-        Ok(items) if !items.is_empty() => Ok(items),
-        Ok(_) | Err(_) => query_items_by_text_like_limited(conn, query, type_filter, limit),
+        // FTS 与 LIKE 已在 SQL 中取并集；仅在 MATCH 失败时整体回退 LIKE。
+        Ok(items) => Ok(items),
+        Err(_) => query_items_by_text_like_limited(conn, query, type_filter, limit),
     }
 }
 
@@ -170,6 +171,8 @@ fn query_items_by_text(conn: &Connection, query: &str) -> Result<Vec<Item>, Stri
         "SELECT {ITEM_COLS_I}
          FROM items i
          WHERE (i.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?1)
+                OR i.name LIKE ?2 ESCAPE '\\'
+                OR i.path LIKE ?2 ESCAPE '\\'
                 OR i.alias LIKE ?2 ESCAPE '\\')
          ORDER BY i.is_favorite DESC, i.last_used_at DESC NULLS LAST, i.name"
     );
@@ -183,8 +186,8 @@ fn query_items_by_text(conn: &Connection, query: &str) -> Result<Vec<Item>, Stri
         Err(_) => return query_items_by_text_like(conn, query),
     };
     match rows {
-        Ok(items) if !items.is_empty() => Ok(items),
-        Ok(_) | Err(_) => query_items_by_text_like(conn, query),
+        Ok(items) => Ok(items),
+        Err(_) => query_items_by_text_like(conn, query),
     }
 }
 
@@ -288,6 +291,8 @@ fn query_items_by_text_and_tags(
         "SELECT {ITEM_COLS_I}
          FROM items i
          WHERE (i.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?1)
+                OR i.name LIKE ?2 ESCAPE '\\'
+                OR i.path LIKE ?2 ESCAPE '\\'
                 OR i.alias LIKE ?2 ESCAPE '\\')
          AND {clause}
          ORDER BY i.is_favorite DESC, i.last_used_at DESC NULLS LAST, i.name"
@@ -308,8 +313,8 @@ fn query_items_by_text_and_tags(
             Err(_) => return query_items_by_text_and_tags_like(conn, query, tag_ids, include_descendants),
         };
     match rows {
-        Ok(items) if !items.is_empty() => Ok(items),
-        Ok(_) | Err(_) => query_items_by_text_and_tags_like(conn, query, tag_ids, include_descendants),
+        Ok(items) => Ok(items),
+        Err(_) => query_items_by_text_and_tags_like(conn, query, tag_ids, include_descendants),
     }
 }
 
@@ -549,6 +554,36 @@ mod tests {
 
         let direct = query_items_by_tags(&conn, &[ent], false).expect("direct only");
         assert!(direct.is_empty(), "仅直接标签不应命中只打了子标签的对象");
+    }
+
+    #[test]
+    fn mixed_prefix_and_substring_hits_are_unioned_in_all_search_paths() {
+        let conn = setup_conn();
+        let prefix = insert_item(&conn, "Tool.exe", r"D:\Apps\Tool.exe");
+        let suffix = insert_item(&conn, "GammaTool.exe", r"D:\Apps\GammaTool.exe");
+        let other = insert_item(&conn, "AlphaTool.exe", r"D:\Apps\AlphaTool.exe");
+        conn.execute("INSERT INTO tags (id, name) VALUES (1, '工具')", [])
+            .unwrap();
+        for id in [prefix, suffix, other] {
+            conn.execute("INSERT INTO item_tags (item_id, tag_id) VALUES (?1, 1)", [id])
+                .unwrap();
+        }
+
+        let limited = search_items_limited(&conn, "Tool", Some("exe"), Some(10)).unwrap();
+        let mut limited_ids: Vec<i64> = limited.iter().map(|it| it.item.id).collect();
+        limited_ids.sort_unstable();
+        let expected = vec![prefix, suffix, other];
+        assert_eq!(limited_ids, expected);
+
+        let plain = query_items_by_text(&conn, "Tool").unwrap();
+        let mut plain_ids: Vec<i64> = plain.iter().map(|it| it.id).collect();
+        plain_ids.sort_unstable();
+        assert_eq!(plain_ids, expected);
+
+        let tagged = query_items_by_text_and_tags(&conn, "Tool", &[1], false).unwrap();
+        let mut tagged_ids: Vec<i64> = tagged.iter().map(|it| it.id).collect();
+        tagged_ids.sort_unstable();
+        assert_eq!(tagged_ids, expected);
     }
 
     #[test]
