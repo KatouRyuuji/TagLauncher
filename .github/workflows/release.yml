@@ -27,6 +27,7 @@ jobs:
       - name: Ensure single draft release exists before parallel matrix uploads
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
           EXISTING_ID=$(gh api "repos/${{ github.repository }}/releases" --jq ".[] | select(.tag_name == env.TAG_NAME) | .id" | head -n1)
