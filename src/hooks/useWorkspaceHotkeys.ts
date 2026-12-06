@@ -457,7 +457,11 @@ export function useWorkspaceHotkeys({
         return;
       }
 
-      if (event.key === "Delete" && ctx.selectedItemIds.length > 0) {
+      if (
+        (event.key === "Delete" ||
+          (event.metaKey && !event.ctrlKey && !event.shiftKey && event.key === "Backspace")) &&
+        ctx.selectedItemIds.length > 0
+      ) {
         event.preventDefault();
         ctx.onRemoveSelected();
       }

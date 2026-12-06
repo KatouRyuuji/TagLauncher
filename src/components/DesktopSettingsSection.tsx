@@ -204,7 +204,9 @@ export function DesktopSettingsSection() {
           <HotkeyRow key={info.action} info={info} disabled={busy} onApply={applyHotkey} />
         ))}
         <p className="text-[length:calc(13px*var(--ui-font-scale,1))] text-[var(--text-faint)]">
-          需包含 Ctrl、Alt 或 Win；在任意程序里按下即可执行对应动作。
+          {isMacPlatform()
+            ? "需包含 ⌘ Cmd、⌥ Option 或 ⌃ Ctrl；在任意程序里按下即可执行对应动作。"
+            : "需包含 Ctrl、Alt 或 Win；在任意程序里按下即可执行对应动作。"}
         </p>
         {settings && (
           <SettingsToggle

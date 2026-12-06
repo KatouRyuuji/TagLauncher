@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { isMacPlatform } from "../lib/platform";
 import { createPortal } from "react-dom";
 import type { ItemWithTags } from "../types";
 import { useEscapeKey } from "../hooks/useEscapeKey";
@@ -93,7 +94,7 @@ export function NoteEditorDialog({ item, onSave, onClose }: NoteEditorDialogProp
             type="button"
             onClick={() => void handleSave()}
             disabled={saving || tooLong}
-            title="保存（Ctrl+Enter）"
+            title={isMacPlatform() ? "保存（⌘+Enter）" : "保存（Ctrl+Enter）"}
             className="action-button action-button-primary disabled:opacity-40"
           >
             {saving ? "保存中…" : "保存"}

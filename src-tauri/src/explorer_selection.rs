@@ -102,11 +102,8 @@ pub fn selection_of(foreground: isize) -> Result<Vec<String>, String> {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub fn selection_of(_foreground: isize) -> Result<Vec<String>, String> {
-    // 若当前最前应用是 Finder（com.apple.finder），读取当前访达选中项的 POSIX 路径；
-    // 未授予自动化权限或前台非访达时平缓返回空列表，由上层自动降级为读取剪贴板文件。
-    const JXA_FINDER_SEL: &str = r#"ObjC.import('AppKit');
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const JXA_FINDER_SEL: &str = r#"ObjC.import('AppKit');
 function run() {
   var front = $.NSWorkspace.sharedWorkspace.frontmostApplication;
   if (!front) return '[]';
@@ -118,11 +115,20 @@ function run() {
   for (var i = 0; i < sel.length; i++) {
     try {
       var u = $.NSURL.URLWithString($(sel[i].url()));
-      if (u && u.path) out.push(ObjC.unwrap(u.path));
+      if (u) {
+        var fp = u.filePathURL;
+        var p = (fp && fp.path) ? fp.path : u.path;
+        if (p) out.push(ObjC.unwrap(p));
+      }
     } catch (e) {}
   }
   return JSON.stringify(out);
 }"#;
+
+#[cfg(target_os = "macos")]
+pub fn selection_of(_foreground: isize) -> Result<Vec<String>, String> {
+    // 若当前最前应用是 Finder（com.apple.finder），读取当前访达选中项的 POSIX 路径；
+    // 未授予自动化权限或前台非访达时平缓返回空列表，由上层自动降级为读取剪贴板文件。
     let out = std::process::Command::new("/usr/bin/osascript")
         .args(["-l", "JavaScript", "-e", JXA_FINDER_SEL])
         .output()
@@ -149,4 +155,16 @@ pub fn foreground_window() -> isize {
 #[cfg(not(windows))]
 pub fn foreground_window() -> isize {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::JXA_FINDER_SEL;
+
+    #[test]
+    fn finder_selection_jxa_resolves_file_path_url_without_class_bridge() {
+        assert!(!JXA_FINDER_SEL.contains(".class"));
+        assert!(JXA_FINDER_SEL.contains("com.apple.finder"));
+        assert!(JXA_FINDER_SEL.contains("filePathURL"));
+    }
 }

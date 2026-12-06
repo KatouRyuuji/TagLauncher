@@ -449,10 +449,9 @@ impl Drop for StagedFile {
 #[tauri::command]
 pub fn restart_app(app: tauri::AppHandle) {
     // 主线程上的 restart 不经过 RunEvent::Exit：
-    // 先执行统一优雅收尾（停止目录监视释放句柄、卸载钩子、保存窗口状态、排空只读池并归并 WAL），
-    // 再释放单实例锁拉起新实例，杜绝旧进程句柄与新进程争用。
+    // shutdown_gracefully(Restart) 已按平台约定完成目录监视释放、窗口状态落盘、只读池排空、
+    // WAL 归并与单实例锁单次释放，随后直接拉起新实例。
     crate::lifecycle::shutdown_gracefully(&app, crate::lifecycle::ShutdownReason::Restart);
-    tauri_plugin_single_instance::destroy(&app);
     app.restart();
 }
 

@@ -131,12 +131,31 @@ pub fn shutdown_gracefully(app: &AppHandle, reason: ShutdownReason) {
         db.shutdown();
     }
 
-    // 显式释放单实例锁与 macOS Unix 套接字（/tmp/com_taglauncher_app_si.sock），
-    // 确保不经过 RunEvent::Exit 的路径（托盘退出 app.exit / 系统关机 / 重启）也不残留陈旧套接字。
-    tauri_plugin_single_instance::destroy(app);
+    // 释放单实例锁：
+    // - Windows 下 destroy() 会对 state 中的 MutexHandle 执行 CloseHandle（且不移出 state），
+    //   常规退出（RunEvent::Exit）会由插件自身 on_event 释放一次，故此处仅在 Restart
+    //   （主线程 app.restart() 直接拉起新进程并 std::process::exit，不经 RunEvent::Exit）时显式释放，
+    //   杜绝同一内核 HANDLE 被二次 CloseHandle（STATUS_INVALID_HANDLE）；
+    // - 非 Windows（macOS Unix 域套接字 / Linux DBus）destroy() 幂等，所有退出原因统一清理，
+    //   防止残留陈旧套接字文件。
+    if should_destroy_single_instance_in_lifecycle(cfg!(windows), reason) {
+        tauri_plugin_single_instance::destroy(app);
+    }
 
     #[cfg(windows)]
     win::destroy_guard_window();
+}
+
+/// 判定生命周期收尾中是否应主动调用 `tauri_plugin_single_instance::destroy`。
+pub(crate) const fn should_destroy_single_instance_in_lifecycle(
+    is_windows: bool,
+    reason: ShutdownReason,
+) -> bool {
+    if is_windows {
+        matches!(reason, ShutdownReason::Restart)
+    } else {
+        true
+    }
 }
 
 /// 在主线程安装 Windows 系统关机/注销会话监听守卫。
@@ -312,5 +331,34 @@ mod tests {
             started.elapsed()
         );
         reset_for_test();
+    }
+
+    #[test]
+    fn single_instance_destroy_policy_prevents_windows_double_close() {
+        assert!(!should_destroy_single_instance_in_lifecycle(
+            true,
+            ShutdownReason::NormalExit
+        ));
+        assert!(!should_destroy_single_instance_in_lifecycle(
+            true,
+            ShutdownReason::OsSessionEnd
+        ));
+        assert!(should_destroy_single_instance_in_lifecycle(
+            true,
+            ShutdownReason::Restart
+        ));
+
+        assert!(should_destroy_single_instance_in_lifecycle(
+            false,
+            ShutdownReason::NormalExit
+        ));
+        assert!(should_destroy_single_instance_in_lifecycle(
+            false,
+            ShutdownReason::OsSessionEnd
+        ));
+        assert!(should_destroy_single_instance_in_lifecycle(
+            false,
+            ShutdownReason::Restart
+        ));
     }
 }

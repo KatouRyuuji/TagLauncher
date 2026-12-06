@@ -1055,7 +1055,17 @@ fn left_button_down() -> bool {
         // SAFETY：只读查询
         unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
+        }
+        // SAFETY：CoreGraphics 纯只读查询（kCGEventSourceStateCombinedSessionState = 1,
+        // kCGMouseButtonLeft = 0），无需辅助功能权限即可判断左键/触控板按压是否尚未松手。
+        unsafe { CGEventSourceButtonState(1, 0) }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     false
 }
 

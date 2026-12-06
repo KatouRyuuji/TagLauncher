@@ -43,4 +43,20 @@ describe("快捷键速查表", () => {
     await userEvent.keyboard("{Escape}");
     expect(useAppStore.getState().shortcutsHelpOpen).toBe(false);
   });
+
+  it("macOS 平台展示 ⌘ 与 ⌘+Backspace 键位，并兼容 cmd/ctrl 搜索", async () => {
+    const orig = Object.getOwnPropertyDescriptor(window.navigator, "platform");
+    Object.defineProperty(window.navigator, "platform", { value: "MacIntel", configurable: true });
+    try {
+      render(<ShortcutsHelp />);
+      expect(screen.getByText("⌘+K")).toBeInTheDocument();
+      expect(screen.getByText("⌘+Backspace")).toBeInTheDocument();
+      const input = screen.getByRole("searchbox", { name: "搜索快捷键" });
+      await userEvent.type(input, "cmd+k");
+      expect(screen.getByText("命令面板")).toBeInTheDocument();
+    } finally {
+      if (orig) Object.defineProperty(window.navigator, "platform", orig);
+      else Object.defineProperty(window.navigator, "platform", { value: "", configurable: true });
+    }
+  });
 });

@@ -276,30 +276,11 @@ function run(argv) {
         Ok(())
     }
 
-    /// 读取 macOS 剪贴板中的文件 URL（优先）或纯文本路径行。
+    /// 读取 macOS 剪贴板中的文件 URL（优先，自动将访达 `file:///.file/id=...` 引用 URL 转为真实路径）、
+    /// `NSFilenamesPboardType` 文件列表或纯文本路径行。
     pub fn read_paths() -> Result<Vec<String>, String> {
-        const JXA_READ: &str = r#"ObjC.import('AppKit');
-function run() {
-  var pb = $.NSPasteboard.generalPasteboard;
-  var classes = $.NSArray.arrayWithObject($.NSURL.class);
-  var opts = $.NSDictionary.dictionaryWithObjectForKey($(true), $.NSPasteboardURLReadingFileURLsOnlyKey);
-  var urls = pb.readObjectsForClassesOptions(classes, opts);
-  var out = [];
-  if (urls && urls.count > 0) {
-    for (var i = 0; i < urls.count; i++) {
-      var p = urls.objectAtIndex(i).path;
-      if (p) out.push(ObjC.unwrap(p));
-    }
-    return JSON.stringify(out);
-  }
-  var s = pb.stringForType($.NSPasteboardTypeString);
-  if (s) {
-    return JSON.stringify(ObjC.unwrap(s).split(/\r?\n/));
-  }
-  return '[]';
-}"#;
         let out = std::process::Command::new("/usr/bin/osascript")
-            .args(["-l", "JavaScript", "-e", JXA_READ])
+            .args(["-l", "JavaScript", "-e", super::JXA_READ_PATHS])
             .output()
             .map_err(|e| format!("读取剪贴板失败：{e}"))?;
         if !out.status.success() {
@@ -400,6 +381,46 @@ pub fn open_with_dialog(db: State<Database>, id: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// macOS `osascript -l JavaScript` 剪贴板路径读取脚本：
+/// - 严禁使用 JXA 中返回 `undefined` 的 `$.NSURL.class`；
+/// - 优先遍历 `pasteboardItems` 读取 `public.file-url` 并通过 `u.filePathURL` 将 APFS
+///   文件引用 URL（`file:///.file/id=...`）还原为真实 POSIX 路径；
+/// - 依次回退 `NSFilenamesPboardType` 与 `public.utf8-plain-text`。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const JXA_READ_PATHS: &str = r#"ObjC.import('AppKit');
+function run() {
+  var pb = $.NSPasteboard.generalPasteboard;
+  var out = [];
+  var items = pb.pasteboardItems;
+  if (items && items.count > 0) {
+    for (var i = 0; i < items.count; i++) {
+      var raw = items.objectAtIndex(i).stringForType($('public.file-url'));
+      if (raw) {
+        var u = $.NSURL.URLWithString(raw);
+        if (u) {
+          var fp = u.filePathURL;
+          var p = (fp && fp.path) ? fp.path : u.path;
+          if (p) out.push(ObjC.unwrap(p));
+        }
+      }
+    }
+    if (out.length > 0) return JSON.stringify(out);
+  }
+  var legacy = pb.propertyListForType($('NSFilenamesPboardType'));
+  if (legacy && legacy.count > 0) {
+    for (var j = 0; j < legacy.count; j++) {
+      var lp = legacy.objectAtIndex(j);
+      if (lp) out.push(ObjC.unwrap(lp));
+    }
+    if (out.length > 0) return JSON.stringify(out);
+  }
+  var s = pb.stringForType($('public.utf8-plain-text'));
+  if (s) {
+    return JSON.stringify(ObjC.unwrap(s).split(/\r?\n/));
+  }
+  return '[]';
+}"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +479,17 @@ mod tests {
         ]);
         assert_eq!(dup.len(), 1, "大小写不同的同一路径只留一条");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn macos_jxa_clipboard_script_avoids_invalid_class_bridge_and_resolves_apfs_file_ref() {
+        assert!(
+            !JXA_READ_PATHS.contains(".class"),
+            "JXA 中 $.NSURL.class 为 undefined，不得使用 .class 桥接"
+        );
+        assert!(JXA_READ_PATHS.contains("public.file-url"));
+        assert!(JXA_READ_PATHS.contains("filePathURL"));
+        assert!(JXA_READ_PATHS.contains("NSFilenamesPboardType"));
+        assert!(JXA_READ_PATHS.contains("public.utf8-plain-text"));
     }
 }

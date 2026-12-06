@@ -84,7 +84,7 @@ export function collectListDiagnostics() {
 }
 
 export function isListDiagHotkey(e: KeyboardEvent): boolean {
-  return e.ctrlKey && e.altKey && e.shiftKey && e.code === "KeyL";
+  return (e.ctrlKey || e.metaKey) && e.altKey && e.shiftKey && e.code === "KeyL";
 }
 
 /** 主窗挂一次：按下热键即复制诊断 JSON */

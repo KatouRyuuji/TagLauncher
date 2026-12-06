@@ -14,6 +14,7 @@ import {
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { useImeComposition } from "../hooks/useImeComposition";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { isMacPlatform } from "../lib/platform";
 import { useAppStore } from "../stores/appStore";
 
 interface ShortcutItem {
@@ -22,69 +23,89 @@ interface ShortcutItem {
   action: string;
 }
 
-const GROUPS: { title: string; icon: LucideIcon; note?: string; items: ShortcutItem[] }[] = [
-  {
-    title: "导航",
-    icon: Navigation,
-    items: [
-      { keys: ["F3", "/", "Ctrl+F"], action: "聚焦搜索" },
-      { keys: "Ctrl+K", action: "命令面板" },
-      { keys: "↑ ↓", action: "移动选中项（网格按列）" },
-      { keys: "Home / End", action: "跳到首项 / 末项" },
-      { keys: "PageUp / PageDown", action: "翻页选择" },
-      { keys: "Enter", action: "打开选中项（关联柜内的文件夹为进入）" },
-      { keys: "Backspace", action: "关联柜返回上一级目录" },
-      { keys: "Space", action: "快速预览" },
-      { keys: "Esc", action: "关闭浮层 / 清空搜索" },
-      { keys: "Ctrl+Alt+Shift+L", action: "复制列表显示诊断（列表空白/错位时取证，粘贴给开发者）" },
-    ],
-  },
-  {
-    title: "选择与整理",
-    icon: MousePointer2,
-    items: [
-      { keys: "Ctrl+A", action: "全选当前结果" },
-      { keys: "单击 / Ctrl / Shift+单击", action: "选择 / 加选 / 范围" },
-      { keys: "拖拽框选 / Alt+拖拽", action: "框选 / 减选框内项" },
-      { keys: ["右键已选标签", "侧栏 Alt+单击"], action: "排除 / 取消排除标签" },
-      { keys: "Shift + 方向键", action: "范围选择" },
-      { keys: "Shift+F10 / 菜单键", action: "打开选中项菜单" },
-      { keys: "F2", action: "重命名选中项（磁盘与库内同步）" },
-      { keys: "Ctrl+T", action: "单选管理标签；多选加入标签（不覆盖原标签）" },
-      { keys: "Delete", action: "从库中移除（可改删本地文件）" },
-      { keys: "Ctrl+C", action: "复制选中路径（多项换行）" },
-      { keys: "Ctrl+D", action: "收藏 / 取消收藏" },
-      { keys: "Ctrl+G / I / L", action: "网格 / 大图标 / 列表" },
-      { keys: "裸打字母", action: "跳到名称匹配项（typeahead）" },
-    ],
-  },
-  {
-    title: "快速预览（预览打开时）",
-    icon: Eye,
-    note: "预览打开时 Ctrl+A 不生效，避免误全选背景列表。",
-    items: [
-      { keys: "Space", action: "关闭预览" },
-      { keys: "↑ ↓ ← → / Home / End", action: "切换预览项目" },
-      { keys: "Enter", action: "打开预览项目" },
-      { keys: "Ctrl+C", action: "复制预览项目路径" },
-      { keys: "Ctrl+D", action: "收藏 / 取消收藏预览项目" },
-    ],
-  },
-  {
-    title: "其它",
-    icon: Settings2,
-    items: [
-      { keys: "Ctrl+,", action: "打开设置" },
-      { keys: "?", action: "本快捷键一览" },
-    ],
-  },
-];
+function getShortcutGroups(mac: boolean): { title: string; icon: LucideIcon; note?: string; items: ShortcutItem[] }[] {
+  const mod = mac ? "⌘" : "Ctrl";
+  const alt = mac ? "⌥" : "Alt";
+  return [
+    {
+      title: "导航",
+      icon: Navigation,
+      items: [
+        { keys: ["F3", "/", `${mod}+F`], action: "聚焦搜索" },
+        { keys: `${mod}+K`, action: "命令面板" },
+        { keys: "↑ ↓", action: "移动选中项（网格按列）" },
+        { keys: "Home / End", action: "跳到首项 / 末项" },
+        { keys: "PageUp / PageDown", action: "翻页选择" },
+        { keys: "Enter", action: "打开选中项（关联柜内的文件夹为进入）" },
+        { keys: "Backspace", action: "关联柜返回上一级目录" },
+        { keys: "Space", action: "快速预览" },
+        { keys: "Esc", action: "关闭浮层 / 清空搜索" },
+        { keys: `${mod}+${alt}+Shift+L`, action: "复制列表显示诊断（列表空白/错位时取证，粘贴给开发者）" },
+      ],
+    },
+    {
+      title: "选择与整理",
+      icon: MousePointer2,
+      items: [
+        { keys: `${mod}+A`, action: "全选当前结果" },
+        { keys: `单击 / ${mod} / Shift+单击`, action: "选择 / 加选 / 范围" },
+        { keys: `拖拽框选 / ${alt}+拖拽`, action: "框选 / 减选框内项" },
+        { keys: ["右键已选标签", `侧栏 ${alt}+单击`], action: "排除 / 取消排除标签" },
+        { keys: "Shift + 方向键", action: "范围选择" },
+        { keys: "Shift+F10 / 菜单键", action: "打开选中项菜单" },
+        { keys: "F2", action: "重命名选中项（磁盘与库内同步）" },
+        { keys: `${mod}+T`, action: "单选管理标签；多选加入标签（不覆盖原标签）" },
+        { keys: mac ? ["⌘+Backspace", "Delete"] : "Delete", action: "从库中移除（可改删本地文件）" },
+        { keys: `${mod}+C`, action: "复制选中路径（多项换行）" },
+        { keys: `${mod}+D`, action: "收藏 / 取消收藏" },
+        { keys: `${mod}+G / I / L`, action: "网格 / 大图标 / 列表" },
+        { keys: "裸打字母", action: "跳到名称匹配项（typeahead）" },
+      ],
+    },
+    {
+      title: "快速预览（预览打开时）",
+      icon: Eye,
+      note: `预览打开时 ${mod}+A 不生效，避免误全选背景列表。`,
+      items: [
+        { keys: "Space", action: "关闭预览" },
+        { keys: "↑ ↓ ← → / Home / End", action: "切换预览项目" },
+        { keys: "Enter", action: "打开预览项目" },
+        { keys: `${mod}+C`, action: "复制预览项目路径" },
+        { keys: `${mod}+D`, action: "收藏 / 取消收藏预览项目" },
+      ],
+    },
+    {
+      title: "其它",
+      icon: Settings2,
+      items: [
+        { keys: `${mod}+,`, action: "打开设置" },
+        { keys: "?", action: "本快捷键一览" },
+      ],
+    },
+  ];
+}
+
+function normalizeShortcutQuery(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/command|cmd/g, "⌘")
+    .replace(/option|opt/g, "⌥");
+}
 
 function itemMatches(item: ShortcutItem, query: string): boolean {
-  const needle = query.trim().toLowerCase();
+  const needle = normalizeShortcutQuery(query);
   if (!needle) return true;
+  const altNeedle = needle.replace(/ctrl/g, "⌘").replace(/alt/g, "⌥");
   const keys = Array.isArray(item.keys) ? item.keys : [item.keys];
-  return item.action.toLowerCase().includes(needle) || keys.some((key) => key.toLowerCase().includes(needle));
+  const actionLower = item.action.toLowerCase();
+  return (
+    actionLower.includes(needle) ||
+    keys.some((key) => {
+      const k = key.toLowerCase();
+      return k.includes(needle) || k.includes(altNeedle);
+    })
+  );
 }
 
 export function ShortcutsHelp() {
@@ -112,7 +133,8 @@ export function ShortcutsHelp() {
 
   if (!open) return null;
 
-  const visibleGroups = GROUPS
+  const groups = getShortcutGroups(isMacPlatform());
+  const visibleGroups = groups
     .map((group) => ({ ...group, items: group.items.filter((item) => itemMatches(item, appliedQuery)) }))
     .filter((group) => group.items.length > 0);
 

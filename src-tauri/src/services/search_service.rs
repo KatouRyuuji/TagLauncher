@@ -71,7 +71,7 @@ fn query_items_by_text_limited(
         "SELECT {ITEM_COLS_I}
          FROM items i
          WHERE (i.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?1)
-                OR i.alias LIKE ?2 ESCAPE '\')"
+                OR i.alias LIKE ?2 ESCAPE '\\')"
     );
     let mut boxed: Vec<Box<dyn rusqlite::ToSql>> =
         vec![Box::new(search_query), Box::new(like_contains_pattern(query))];
@@ -91,8 +91,10 @@ fn query_items_by_text_limited(
         Err(_) => return query_items_by_text_like_limited(conn, query, type_filter, limit),
     };
     match rows {
-        Ok(items) => Ok(items),
-        Err(_) => query_items_by_text_like_limited(conn, query, type_filter, limit),
+        // FTS5 unicode61 仅支持词前缀匹配（如 GammaTool.exe 搜 Tool、中文「测试工具」搜「工具」均无前缀命中），
+        // 前缀无结果时自动回退 LIKE 子串检索，兼顾索引极速路径与子串完备性。
+        Ok(items) if !items.is_empty() => Ok(items),
+        Ok(_) | Err(_) => query_items_by_text_like_limited(conn, query, type_filter, limit),
     }
 }
 
@@ -104,7 +106,7 @@ fn query_items_by_text_like_limited(
 ) -> Result<Vec<Item>, String> {
     let search_query = like_contains_pattern(query);
     let mut sql = format!(
-        "SELECT {} FROM items WHERE (name LIKE ?1 ESCAPE '\' OR path LIKE ?1 ESCAPE '\' OR alias LIKE ?1 ESCAPE '\')",
+        "SELECT {} FROM items WHERE (name LIKE ?1 ESCAPE '\\' OR path LIKE ?1 ESCAPE '\\' OR alias LIKE ?1 ESCAPE '\\')",
         ITEM_COLS
     );
     let mut boxed: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(search_query)];
@@ -181,8 +183,8 @@ fn query_items_by_text(conn: &Connection, query: &str) -> Result<Vec<Item>, Stri
         Err(_) => return query_items_by_text_like(conn, query),
     };
     match rows {
-        Ok(items) => Ok(items),
-        Err(_) => query_items_by_text_like(conn, query),
+        Ok(items) if !items.is_empty() => Ok(items),
+        Ok(_) | Err(_) => query_items_by_text_like(conn, query),
     }
 }
 
@@ -306,8 +308,8 @@ fn query_items_by_text_and_tags(
             Err(_) => return query_items_by_text_and_tags_like(conn, query, tag_ids, include_descendants),
         };
     match rows {
-        Ok(items) => Ok(items),
-        Err(_) => query_items_by_text_and_tags_like(conn, query, tag_ids, include_descendants),
+        Ok(items) if !items.is_empty() => Ok(items),
+        Ok(_) | Err(_) => query_items_by_text_and_tags_like(conn, query, tag_ids, include_descendants),
     }
 }
 
@@ -547,5 +549,31 @@ mod tests {
 
         let direct = query_items_by_tags(&conn, &[ent], false).expect("direct only");
         assert!(direct.is_empty(), "仅直接标签不应命中只打了子标签的对象");
+    }
+
+    #[test]
+    fn cli_limited_search_handles_substrings_chinese_suffix_and_wildcards() {
+        let conn = setup_conn();
+        insert_item(&conn, "AlphaTool.exe", r"/Users/alice/Apps/AlphaTool.exe");
+        let fav = insert_item(&conn, "GammaTool.exe", r"/Users/alice/Apps/GammaTool.exe");
+        insert_item(&conn, "年度财务报表.xlsx", r"/Users/alice/Docs/年度财务报表.xlsx");
+        insert_item(&conn, "100% 完成.exe", r"/Users/alice/Apps/100% 完成.exe");
+        conn.execute("UPDATE items SET is_favorite = 1 WHERE id = ?1", [fav])
+            .unwrap();
+
+        // CamelCase 词尾子串 + type_filter + limit 下推（收藏优先）
+        let hits = search_items_limited(&conn, "Tool", Some("exe"), Some(1)).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].item.id, fav);
+
+        // 中文词中/词尾子串（FTS5 unicode61 单整词无前缀命中，回退 LIKE 命中）
+        let cn_hits = search_items_limited(&conn, "财务报表", None, Some(5)).unwrap();
+        assert_eq!(cn_hits.len(), 1);
+        assert_eq!(cn_hits[0].item.name, "年度财务报表.xlsx");
+
+        // 通配符 % 字面转义校验（验证 ESCAPE '\\' 在 SQL 层为合法单字符反斜杠）
+        let pct_hits = search_items_limited(&conn, "100%", Some("exe"), Some(5)).unwrap();
+        assert_eq!(pct_hits.len(), 1);
+        assert_eq!(pct_hits[0].item.name, "100% 完成.exe");
     }
 }

@@ -19,7 +19,7 @@ import { staticView } from "../lib/itemView";
 
 vi.mock("../lib/toast", () => ({ showToast: vi.fn() }));
 
-function setup(options: { items?: ItemWithTags[]; selectedItemIds?: number[]; onLaunch?: (id: number) => void; onNavigateUp?: () => boolean } = {}) {
+function setup(options: { items?: ItemWithTags[]; selectedItemIds?: number[]; onLaunch?: (id: number) => void; onRemoveSelected?: () => void; onNavigateUp?: () => boolean } = {}) {
   const input = document.createElement("input");
   input.id = WORKSPACE_SEARCH_ID;
   document.body.appendChild(input);
@@ -34,7 +34,7 @@ function setup(options: { items?: ItemWithTags[]; selectedItemIds?: number[]; on
       selectedItemIds: options.selectedItemIds ?? [],
       setSelectedItemIds: () => {},
       onLaunch: options.onLaunch ?? (() => {}),
-      onRemoveSelected: () => {},
+      onRemoveSelected: options.onRemoveSelected ?? (() => {}),
       onToggleSelectedFavorite: () => {},
       onToggleItemFavorite: () => {},
       onOpenSettings: () => {},
@@ -206,6 +206,28 @@ describe("useWorkspaceHotkeys · Backspace 返回上一级", () => {
     const input = setup({ onNavigateUp });
     input.focus();
     fireEvent.keyDown(input, { key: "Backspace" });
+    expect(onNavigateUp).not.toHaveBeenCalled();
+  });
+
+  it("Delete 与 macOS Command+Backspace 触发移除选中项且不触发返回上一级", () => {
+    const onRemoveSelected = vi.fn();
+    const onNavigateUp = vi.fn(() => true);
+    setup({
+      items: [previewItem(1)],
+      selectedItemIds: [1],
+      onRemoveSelected,
+      onNavigateUp,
+    });
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(onRemoveSelected).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(window, { key: "Backspace", metaKey: true });
+    expect(onRemoveSelected).toHaveBeenCalledTimes(2);
+    expect(onNavigateUp).not.toHaveBeenCalled();
+
+    // Ctrl+Backspace 不误触删除也不返回上一级
+    fireEvent.keyDown(window, { key: "Backspace", ctrlKey: true });
+    expect(onRemoveSelected).toHaveBeenCalledTimes(2);
     expect(onNavigateUp).not.toHaveBeenCalled();
   });
 });

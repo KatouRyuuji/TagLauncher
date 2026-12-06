@@ -35,6 +35,14 @@ describe("列表诊断（F19 取证）", () => {
     expect(copied.message).toContain("列表诊断");
   });
 
+  it("macOS Command+Option+Shift+L 同样可触发复制诊断", () => {
+    copied.text = "";
+    const off = installListDiagHotkey();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "L", code: "KeyL", metaKey: true, altKey: true, shiftKey: true }));
+    off();
+    expect(copied.message).toContain("列表诊断");
+  });
+
   it("其他组合键不触发", () => {
     copied.text = "";
     const off = installListDiagHotkey();

@@ -756,7 +756,12 @@ pub fn run() {
                 has_visible_windows,
                 ..
             } => {
-                if !has_visible_windows {
+                // 钉住面板或 macOS 68×148 边缘抽屉触发条常驻可见时 has_visible_windows 为 true，
+                // 但主窗可能已隐藏至菜单栏或最小化至程序坞——此时点击 Dock 图标仍须唤出主窗口。
+                let main_visible = app
+                    .get_webview_window("main")
+                    .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
+                if should_reopen_main_on_dock_click(has_visible_windows, main_visible) {
                     desktop::show_main_window(app);
                 }
             }
@@ -765,6 +770,15 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+/// macOS 点击程序坞图标时是否应唤出主窗口：无任何可见窗口，或主窗口当前隐藏/最小化时均唤出。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const fn should_reopen_main_on_dock_click(
+    has_visible_windows: bool,
+    main_visible_unminimized: bool,
+) -> bool {
+    !has_visible_windows || !main_visible_unminimized
 }
 
 /// 设置「退出时清除最近使用」开启时，在正常退出或系统关机时清除。
@@ -1179,5 +1193,16 @@ mod min_size_tests {
             min_size_for_content((10, 10), (20, 20), f64::NAN),
             (800, 600)
         );
+    }
+
+    #[test]
+    fn dock_reopen_restores_main_even_when_pin_or_drawer_window_is_visible() {
+        use super::should_reopen_main_on_dock_click;
+        // 没有任何可见窗口 → 唤出主窗
+        assert!(should_reopen_main_on_dock_click(false, false));
+        // quick（钉住面板/边缘抽屉）可见但 main 隐藏或最小化 → 仍须唤出主窗
+        assert!(should_reopen_main_on_dock_click(true, false));
+        // main 已正常显示在前台 → 不重复抢焦点重置
+        assert!(!should_reopen_main_on_dock_click(true, true));
     }
 }

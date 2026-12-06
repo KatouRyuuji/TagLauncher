@@ -1,4 +1,5 @@
 // ============================================================================
+import { isMacPlatform } from "../lib/platform";
 // quick/QuickCollect.tsx — 快速窗的收纳模式（右键菜单 / 发送到，阶段③）
 // ============================================================================
 // 后端合并好的一批路径（CollectSession）→ 选动作：打标签… / 放入文件柜… / 仅导入；
@@ -206,7 +207,7 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
         <div className="quick-empty">没有可收纳的有效路径。</div>
       ) : step === "tag" ? (
         <div className="quick-picker" data-testid="collect-tag-picker">
-          <div className="quick-picker-title">选标签（Enter 勾选，Ctrl+Enter 收纳，Esc 返回）</div>
+          <div className="quick-picker-title">选标签（Enter 勾选，{isMacPlatform() ? "⌘" : "Ctrl"}+Enter 收纳，Esc 返回）</div>
           <input
             ref={filterRef}
             className="quick-input quick-input-small"

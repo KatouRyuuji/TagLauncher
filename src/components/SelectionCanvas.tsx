@@ -7,6 +7,7 @@ import { shouldSuppressInternalDragClick } from "../stores/internalDragStore";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { pickFilesToAdd, pickFoldersToAdd } from "../lib/importDialogs";
 import { useOverlayGate } from "../lib/overlayGate";
+import { isMacPlatform } from "../lib/platform";
 import { MenuItem } from "./ContextMenu";
 
 interface SelectionCanvasProps {
@@ -310,9 +311,12 @@ export function SelectionCanvas({
   }, [autoScrollStep]);
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
+    const mac = isMacPlatform();
+    // macOS 下 Control+Click 为系统级辅助点按（右键菜单）手势，button 仍为 0，不得启动框选或清选
+    if (event.button !== 0 || (mac && event.ctrlKey)) return;
     if (!shouldStartSelection(event.target, event.currentTarget)) return;
 
+    const toggleMod = mac ? event.metaKey : event.ctrlKey || event.metaKey;
     dragRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -320,7 +324,7 @@ export function SelectionCanvas({
       lastX: event.clientX,
       lastY: event.clientY,
       active: false,
-      mode: event.altKey ? "subtract" : event.ctrlKey || event.metaKey ? "toggle" : "add",
+      mode: event.altKey ? "subtract" : toggleMod ? "toggle" : "add",
       selected: new Set<number>(),
       prevSelected: selectedItemIdsRef.current,
     };
@@ -398,7 +402,9 @@ export function SelectionCanvas({
       return;
     }
     if (shouldSuppressInternalDragClick()) return;
-    if (event.button !== 0) return;
+    const mac = isMacPlatform();
+    // macOS 下 Control+Click 交由 onContextMenu 处理选中集，click 阶段不得当成加选反选掉目标项
+    if (event.button !== 0 || (mac && event.ctrlKey)) return;
     const target = event.target;
     if (!(target instanceof HTMLElement)) return;
     if (target.closest("button,a,input,select,textarea,[role='button'],[data-item-drag]")) return;
@@ -413,7 +419,7 @@ export function SelectionCanvas({
       clickedId,
       {
         shift: event.shiftKey,
-        additive: event.ctrlKey || event.metaKey,
+        additive: mac ? event.metaKey : event.ctrlKey || event.metaKey,
         anchorId: getWorkspaceSelectionAnchor(),
       },
     );

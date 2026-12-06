@@ -4,6 +4,7 @@ import {
   type InternalDragPayload,
   useInternalDragStore,
 } from "../stores/internalDragStore";
+import { isMacPlatform } from "./platform";
 
 const DRAG_THRESHOLD = 6;
 /** 距滚动容器上/下边缘多少 px 内触发拖拽自动滚动（与 SelectionCanvas 框选同口径） */
@@ -39,7 +40,8 @@ export function beginInternalPointerDrag({
   findHoverTarget,
   onDrop,
 }: BeginInternalPointerDragOptions): void {
-  if (event.button !== 0) {
+  // macOS Control+Click 是右键菜单手势（button === 0 && ctrlKey），不能劫持指针捕获或启动内部拖拽
+  if (event.button !== 0 || (isMacPlatform() && event.ctrlKey)) {
     return;
   }
 

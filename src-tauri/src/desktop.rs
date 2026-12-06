@@ -157,8 +157,13 @@ pub fn parse_user_shortcut(raw: &str) -> Result<(String, Shortcut), String> {
         .mods
         .intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER)
     {
+        let mods_hint = if cfg!(target_os = "macos") {
+            "⌘ Cmd、⌥ Option 或 ⌃ Ctrl"
+        } else {
+            "Ctrl、Alt 或 Win"
+        };
         return Err(format!(
-            "全局快捷键「{text}」至少要包含 Ctrl、Alt 或 Win 之一，避免拦截日常输入"
+            "全局快捷键「{text}」至少要包含 {mods_hint} 之一，避免拦截日常输入"
         ));
     }
     Ok((text.to_string(), shortcut))
