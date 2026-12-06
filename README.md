@@ -50,7 +50,7 @@
 
 ### 我是用户
 
-当前最新预发布版本是 [2.0.1-beta](https://github.com/KatouRyuuji/TagLauncher/releases/tag/2.0.1-beta)（正式稳定版为 [2.0.0](https://github.com/KatouRyuuji/TagLauncher/releases/tag/2.0.0)）。请从 [Releases](https://github.com/KatouRyuuji/TagLauncher/releases) 按系统与架构下载：
+当前最新正式版本是 [2.0.1-beta](https://github.com/KatouRyuuji/TagLauncher/releases/tag/2.0.1-beta)。请从 [Releases](https://github.com/KatouRyuuji/TagLauncher/releases) 按系统与架构下载：
 
 - **Windows 安装包**（NSIS）：`TagLauncher_2.0.1-beta_x64-setup.exe` / `…_arm64-setup.exe`
 - **Windows 便携版**（zip，解压即用）：`TagLauncher_2.0.1-beta_x64-portable.zip` / `…_arm64-portable.zip`
@@ -167,7 +167,7 @@ npm run pack:mac       # macOS 一键打包（tl sidecar + .app / .dmg）
 <details>
 <summary><b>更新与平台</b></summary>
 
-- 启动自动检查 GitHub Releases（24h 节流、同版本只提醒一次）；设置页可手动检查，按当前架构直达安装包下载。`/releases/latest` 不含草稿和 Pre-release（如 `2.0.1-beta` 不会推送给正式版用户，待 `2.0.1` 正式版发布后 `2.0.0` 与 `2.0.1-beta` 用户均会收到升级提示）。
+- 启动自动检查 GitHub Releases（24h 节流、同版本只提醒一次）；设置页可手动检查，按当前架构直达安装包下载。`/releases/latest` 不含草稿和 Pre-release，只有作为正式 Release 发布的版本才会推送给用户。
 - 支持 **Windows 10 / 11**（x64 / ARM64 NSIS 安装包与便携版 zip）与 **macOS 11+**（Apple Silicon `aarch64` / Intel `x86_64` `.dmg` 安装镜像）。
 - 流水线：push / PR 在 `windows-latest` 与 `macos-latest` 双端并行运行全量 CI；推送版本 tag 自动构建 Windows + macOS 四目标安装包并汇总生成草稿 Release。
 

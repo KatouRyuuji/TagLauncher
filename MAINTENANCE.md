@@ -66,7 +66,7 @@ git push origin main --tags
 
 - 客户端命令 `update_check`（`src-tauri/src/commands/update_commands.rs`）请求
   `https://api.github.com/repos/KatouRyuuji/TagLauncher/releases/latest`：
-  - `/releases/latest` 语义上**不含**草稿与 GitHub Pre-release；草稿或勾选了 Pre-release 的版本用户不会收到提示。带 `-beta` 后缀的版本由 `release.yml` 自动标记为 Pre-release（如 `2.0.1-beta`），仅正式版（如 `2.0.1`）会被 `/releases/latest` 返回；
+  - `/releases/latest` 语义上**不含**草稿与 GitHub Pre-release；带 `-` 后缀的 tag 由 `release.yml` 默认创建为 Pre-release 草稿，正式发布时需在 Publish 前取消 Pre-release；
   - 按编译期架构（x64/aarch64）匹配 `_x64-setup.exe` / `_arm64-setup.exe` 资产；
   - 未匹配到资产时回退到 Release 页面链接。
 - **仓库迁移时**须同步修改 `update_commands.rs` 里的 `GITHUB_REPO` 常量。
