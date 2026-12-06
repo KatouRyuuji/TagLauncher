@@ -333,16 +333,21 @@ impl FileResolver {
 
 #[cfg(target_os = "macos")]
 fn macos_fsgetpath(identity: FileIdentity) -> Option<String> {
+    // libc::fsid_t 不公开字段；按 Darwin ABI 使用两个 int32 的等价布局。
+    #[repr(C)]
+    struct Fsid {
+        val: [libc::c_int; 2],
+    }
     extern "C" {
         fn fsgetpath(
             buf: *mut libc::c_char,
             buflen: libc::size_t,
-            fsid: *mut libc::fsid_t,
+            fsid: *mut Fsid,
             obj_id: u64,
         ) -> libc::ssize_t;
     }
-    let mut fsid = libc::fsid_t {
-        val: [identity.volume_serial as i32, 0],
+    let mut fsid = Fsid {
+        val: [identity.volume_serial as libc::c_int, 0],
     };
     let mut buf = vec![0u8; 4096];
     let n = unsafe {
