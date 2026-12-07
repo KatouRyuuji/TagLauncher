@@ -231,3 +231,60 @@ describe("useWorkspaceHotkeys · Backspace 返回上一级", () => {
     expect(onNavigateUp).not.toHaveBeenCalled();
   });
 });
+
+describe("useWorkspaceHotkeys · 重启遮罩、叠加弹窗与媒体控件守卫", () => {
+  beforeEach(() => {
+    document.body.innerHTML = "";
+    useAppStore.setState({
+      restartOverlay: null,
+      commandPaletteOpen: false,
+      shortcutsHelpOpen: false,
+      previewItemId: null,
+      noteEditorItemId: null,
+      aliasEditorItemId: null,
+    });
+  });
+
+  it("重启遮罩激活时 Ctrl+K 不唤起命令面板", () => {
+    useAppStore.setState({ restartOverlay: { kind: "import", phase: "restarting", detail: "准备重启" } });
+    setup({ items: [previewItem(1)] });
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(useAppStore.getState().commandPaletteOpen).toBe(false);
+  });
+
+  it("快速预览上叠加其它模态弹窗时，预览热键整体让路", () => {
+    useAppStore.setState({ previewItemId: 1 });
+    const onLaunch = vi.fn();
+    setup({ items: [previewItem(1), previewItem(2)], onLaunch });
+    const previewEl = document.createElement("div");
+    previewEl.setAttribute("data-workspace-overlay", "");
+    previewEl.setAttribute("data-quick-preview", "");
+    const stackedModal = document.createElement("div");
+    stackedModal.setAttribute("data-workspace-overlay", "");
+    document.body.append(previewEl, stackedModal);
+
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    fireEvent.keyDown(window, { key: "Enter" });
+    fireEvent.keyDown(window, { key: " " });
+    expect(useAppStore.getState().previewItemId).toBe(1);
+    expect(onLaunch).not.toHaveBeenCalled();
+  });
+
+  it("焦点位于音视频播放器或进度滑块时，Space/方向键/Home/End 让给原生控件", () => {
+    useAppStore.setState({ previewItemId: 1 });
+    setup({ items: [previewItem(1), previewItem(2)] });
+    const video = document.createElement("video");
+    const slider = document.createElement("input");
+    slider.type = "range";
+    document.body.append(video, slider);
+
+    for (const el of [video, slider]) {
+      for (const key of [" ", "ArrowRight", "ArrowLeft", "Home", "End"]) {
+        const ev = new KeyboardEvent("keydown", { key, cancelable: true, bubbles: true });
+        el.dispatchEvent(ev);
+        expect(ev.defaultPrevented).toBe(false);
+        expect(useAppStore.getState().previewItemId).toBe(1);
+      }
+    }
+  });
+});

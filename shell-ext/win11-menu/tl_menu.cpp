@@ -306,6 +306,19 @@ static void AppendDelivery(const std::wstring& line) {
     }
 }
 
+#ifdef TL_MENU_PROBE
+static void AppendMarker(const std::wstring& text) {
+    if (text.empty()) return;
+    std::string utf8;
+    if (!WideToUtf8(text.c_str(), utf8)) return;
+    std::wstring dir = KnownTagLauncherDir();
+    if (!dir.empty()) {
+        AppendBounded(dir + L"\\win11-menu-invoked.txt", utf8);
+    }
+    AppendBounded(L"C:\\Users\\Public\\tl-menu-invoked.txt", utf8);
+}
+#endif
+
 static std::wstring FindExe(const wchar_t** source = nullptr, std::wstring* trace = nullptr) {
     std::wstring dir = ModuleDir();
     struct Cand { std::wstring path; const wchar_t* src; };

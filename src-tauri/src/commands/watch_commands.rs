@@ -25,7 +25,7 @@ pub fn set_folder_watch_master(
     watch_service::status(ro.conn())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_folder_watch(
     app: AppHandle,
     db: State<Database>,
@@ -37,9 +37,7 @@ pub fn set_folder_watch(
         let conn = db.get_conn();
         watch_service::set_item_watch(&conn, item_id, enabled)?;
     }
-    if enabled {
-        let _ = watch_service::scan_root(&db, watch_service::RootKey::Item(item_id));
-    }
+    // 交由后台 FolderWatchHub 重载挂载并执行单次异步补扫，避免同步扫描卡死 UI 主线程或重复扫两遍。
     app.state::<FolderWatchHub>().reload(&app);
     let ro = db.query_conn()?;
     watch_service::status(ro.conn())

@@ -60,7 +60,7 @@ export function RemoveFromAppConfirmDialog({
         data-workspace-overlay=""
         className="fixed inset-0"
         style={{ backgroundColor: "var(--overlay-bg)", zIndex: "var(--z-editor-overlay)" }}
-        onClick={onCancel}
+        onClick={() => { if (!busyLabel) onCancel(); }}
       />
       <div
         className="fixed inset-0 flex items-center justify-center p-4 pointer-events-none"

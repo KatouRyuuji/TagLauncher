@@ -408,6 +408,11 @@ export function ContextMenu({
   const multi = contextSelection ?? null;
 
   const handleCopyPaths = () => {
+    if (multi?.onCopyPaths) {
+      multi.onCopyPaths();
+      onClose();
+      return;
+    }
     const payload = formatPathCopy(multi ? multi.paths : [item.path]);
     if (payload) void copyText(payload.text, payload.message);
     onClose();
@@ -434,7 +439,9 @@ export function ContextMenu({
   };
 
   const handleToggleFavoriteClick = () => {
-    if (multi) {
+    if (multi?.onToggleFavorite) {
+      multi.onToggleFavorite();
+    } else if (multi) {
       // 多选统一置为目标态（有未收藏项则全部收藏，否则全部取消）：由 useItems 监听执行
       window.dispatchEvent(
         new CustomEvent(SET_FAVORITES_EVENT, {
@@ -578,7 +585,7 @@ export function ContextMenu({
         />
         <MenuItem
           icon={Copy}
-          label={multi ? `复制 ${multi.paths.length} 条路径` : "复制路径"}
+          label={multi ? `复制 ${multi.ids.length} 条路径` : "复制路径"}
           onClick={handleCopyPaths}
         />
         <MenuDivider />

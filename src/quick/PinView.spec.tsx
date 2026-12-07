@@ -152,4 +152,46 @@ describe("PinView", () => {
       platformSpy.mockRestore();
     }
   });
+
+  it("抽屉收起时收到主题应用完成事件会立即同步原生把手配色，不依赖 rAF", () => {
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame");
+    try {
+      document.documentElement.style.setProperty("--accent-primary", "#112233");
+      document.documentElement.style.setProperty("--bg-surface", "#ffffff");
+      document.documentElement.style.setProperty("--text-primary", "#101010");
+      render(<PinView view={view({ mode: "drawer" }, "collapsed")} />);
+      vi.mocked(db.pinHandleColor).mockClear();
+      vi.mocked(db.pinHandleChrome).mockClear();
+      rafSpy.mockClear();
+
+      document.documentElement.style.setProperty("--accent-primary", "#445566");
+      document.documentElement.setAttribute("data-scheme", "dark");
+      act(() => {
+        window.dispatchEvent(new Event("taglauncher:theme-snapshot-applied"));
+      });
+
+      expect(db.pinHandleColor).toHaveBeenCalledWith("rgb(68, 85, 102)");
+      expect(db.pinHandleChrome).toHaveBeenCalledWith("rgb(255, 255, 255)", "rgb(16, 16, 16)", expect.any(String), true);
+      expect(rafSpy).not.toHaveBeenCalled();
+    } finally {
+      document.documentElement.removeAttribute("data-scheme");
+      rafSpy.mockRestore();
+    }
+  });
+
+  it("鼠标悬停仅切换选中态不触发 scrollIntoView，键盘导航才会滚动跟焦", async () => {
+    render(<PinView view={view()} />);
+    const rows = await screen.findAllByTestId("pin-item");
+    const scroll0 = vi.fn();
+    const scroll1 = vi.fn();
+    rows[0].scrollIntoView = scroll0;
+    rows[1].scrollIntoView = scroll1;
+
+    fireEvent.mouseEnter(rows[1]);
+    expect(scroll1).not.toHaveBeenCalled();
+
+    const input = screen.getByTestId("pin-filter");
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    await waitFor(() => expect(scroll0).toHaveBeenCalledWith({ block: "nearest" }));
+  });
 });

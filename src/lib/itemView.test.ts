@@ -311,4 +311,22 @@ test("颜色 patch 不得把过期槽抬成新鲜，load 仍会重取", async ()
   assert.ok(round >= 2, `应重取，实际 round=${round}`);
 });
 
+test("getFresh 区分新鲜与过期槽；load 发现对象已删除时会清理过期旧槽", async () => {
+  const b = backend(2);
+  const store = new ItemStore(b.fetch);
+  store.setIds([1, 2]);
+  store.ensureRange(0, 2);
+  await tick();
+  assert.equal(store.getSnapshot().getFresh?.(1)?.name, "o1");
+  store.invalidateAll();
+  assert.equal(store.getSnapshot().get(1)?.name, "o1", "get 仍返回过期缓存避免列表闪空");
+  assert.equal(store.getSnapshot().getFresh?.(1), undefined, "getFresh 拒绝过期槽，迫使写前/详情补取");
+
+  b.db.delete(2);
+  const loaded = await store.load([1, 2]);
+  assert.deepEqual(loaded.map((item) => item.id), [1]);
+  assert.equal(store.getSnapshot().getFresh?.(1)?.name, "o1");
+  assert.equal(store.getSnapshot().get(2), undefined, "已删除项在 load 补取后必须从槽位移除");
+});
+
 await run("itemView");

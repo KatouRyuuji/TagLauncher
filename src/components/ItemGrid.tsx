@@ -376,14 +376,14 @@ export function ItemGrid({
     scrollRef.current?.focus({ preventScroll: true });
   }, [activeMounted]);
   useLayoutEffect(() => {
+    rowMetricsRef.current.clear();
+  }, [lanes, ids, iconLayout]);
+
+  useLayoutEffect(() => {
     for (const vRow of virtualItems) {
       rowMetricsRef.current.set(vRow.index, { start: vRow.start, size: vRow.size });
     }
   }, [virtualItems]);
-
-  useLayoutEffect(() => {
-    rowMetricsRef.current.clear();
-  }, [lanes, ids, iconLayout]);
 
   const lastSelectedId = selectedItemIds[selectedItemIds.length - 1];
   const skipScrollRef = useRef(true);

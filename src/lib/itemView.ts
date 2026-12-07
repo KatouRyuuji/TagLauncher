@@ -43,6 +43,8 @@ export interface ItemView {
   readonly version: number;
   indexOf(id: number): number;
   get(id: number): ItemWithTags | undefined;
+  /** 仅返回当前数据代仍新鲜的缓存项（全量刷新后过期槽返回 undefined，供编辑目标与批量操作校验新鲜度） */
+  getFresh?(id: number): ItemWithTags | undefined;
   at(index: number): ItemWithTags | undefined;
   /** 请求 [start, end) 区间的对象（按页补取缺失或过期的） */
   ensureRange(start: number, end: number): void;
@@ -150,6 +152,10 @@ export class ItemStore {
       version: this.version,
       indexOf: (id) => index.get(id) ?? -1,
       get: (id) => this.slots.get(id)?.item,
+      getFresh: (id) => {
+        const slot = this.slots.get(id);
+        return slot && slot.epoch >= this.epoch ? slot.item : undefined;
+      },
       at: (i) => {
         const id = ids[i];
         return id === undefined ? undefined : this.slots.get(id)?.item;
@@ -387,6 +393,12 @@ export class ItemStore {
           this.slots.set(item.id, { item, epoch, rev: this.revs.get(item.id) ?? 0 });
           accepted.set(item.id, item);
         }
+        // 已从后端确认不存在的对象清掉过期缓存槽，避免外部删除后长期残留幽灵项
+        for (const id of ids) {
+          if (!got.has(id) && accept(id)) {
+            this.slots.delete(id);
+          }
+        }
         this.trim();
       } else {
         // 不进缓存，但已缓存且未被本地更新的同一对象换成新数据
@@ -464,6 +476,7 @@ export function staticView(items: readonly ItemWithTags[]): ItemView {
     version: 0,
     indexOf: (id) => index.get(id) ?? -1,
     get: (id) => byId.get(id),
+    getFresh: (id) => byId.get(id),
     at: (i) => items[i],
     ensureRange: () => {},
     load: async (want) => want.flatMap((id) => byId.get(id) ?? []),

@@ -30,9 +30,14 @@ const QUICK_MONITOR_OPTIONS: Array<{ value: QuickMonitor; label: string; hint: s
 ];
 
 /** 各动作的补充说明（按动作，不按顺序） */
-const HOTKEY_HINTS: Partial<Record<HotkeyAction, string>> = {
-  collect_selection: isMacPlatform() ? "在访达中选中文件后按下，弹出收纳窗；前台没有选中项时，改为收纳剪贴板里复制的文件。" : "在资源管理器或桌面选中文件后按下，弹出收纳窗；前台没有选中项时，改为收纳剪贴板里复制的文件。",
-};
+function getHotkeyHint(action: HotkeyAction): string | undefined {
+  if (action === "collect_selection") {
+    return isMacPlatform()
+      ? "在访达中选中文件后按下，弹出收纳窗；前台没有选中项时，改为收纳剪贴板里复制的文件。"
+      : "在资源管理器或桌面选中文件后按下，弹出收纳窗；前台没有选中项时，改为收纳剪贴板里复制的文件。";
+  }
+  return undefined;
+}
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -49,12 +54,14 @@ function HotkeyRow({ info, disabled, onApply }: {
   const current = info.accelerator;
   const apply = async (next: string | null) => setError(await onApply(info.action, next));
 
+  const hint = getHotkeyHint(info.action);
+
   return (
     <div data-hotkey-action={info.action}>
       <span className="mb-1.5 block text-sm font-medium text-[var(--text-primary)]">{info.label}</span>
-      {HOTKEY_HINTS[info.action] && (
+      {hint && (
         <span data-testid={`hotkey-hint-${info.action}`} className="mb-1.5 block text-xs leading-5 text-[var(--text-secondary)]">
-          {HOTKEY_HINTS[info.action]}
+          {hint}
         </span>
       )}
       <div className="flex flex-wrap items-center gap-2">
@@ -69,9 +76,11 @@ function HotkeyRow({ info, disabled, onApply }: {
           className="action-button"
           disabled={disabled}
           aria-pressed={recording}
+          data-esc-local={recording ? "" : undefined}
           aria-label={`${recording ? "取消录制" : current ? "重新录制" : "录制快捷键"}：${info.label}`}
-          onClick={() => {
+          onClick={(event) => {
             setError(null);
+            if (!recording) event.currentTarget.focus();
             setRecording((value) => !value);
           }}
           onBlur={() => setRecording(false)}
@@ -301,7 +310,7 @@ export function DesktopSettingsSection() {
         )}
       </div>
       <ShellIntegrationSection disabled={busy} />
-      <Win11MenuSection disabled={busy} />
+      {!isMacPlatform() && <Win11MenuSection disabled={busy} />}
     </section>
   );
 }

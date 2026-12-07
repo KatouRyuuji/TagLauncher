@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useOverlayOpen } from "../lib/overlayGate";
 import { createPortal } from "react-dom";
 import {
@@ -62,7 +62,7 @@ export function BatchSelectionToolbar({
   removableTags: Array<{ id: number; name: string; color: string }>;
   /** 当前选中对象（含各自 tags），由 useBatchSelection 导出后经 App 传入。 */
   selectedItems: TaggableItem[];
-  cabinets: Array<{ id: number; name: string; color: string }>;
+  cabinets: Array<{ id: number; name: string; color: string; folder_path?: string | null; parent_id?: number | null }>;
   canRemoveFromCabinet: boolean;
   onAddTag: (tagId: number) => Promise<void>;
   onRemoveTag: (tagId: number) => Promise<void>;
@@ -84,6 +84,7 @@ export function BatchSelectionToolbar({
   // 批量操作进行中：禁用全部操作入口防止重复提交（大批量写库有可感知耗时），
   // 并以 aria-busy + spinner 让用户知道操作正在执行而非无响应。
   const [busy, setBusy] = useState(false);
+  const manualCabinets = useMemo(() => cabinets.filter((cabinet) => !cabinet.folder_path), [cabinets]);
 
   useEffect(() => {
     if (!batchAddTagOpen) return;
@@ -215,10 +216,10 @@ export function BatchSelectionToolbar({
           open={openMenu === "cabinet"}
           onClick={() => setOpenMenu(openMenu === "cabinet" ? null : "cabinet")}
         >
-          {cabinets.length === 0 ? (
-            <MenuEmptyText>暂无文件柜</MenuEmptyText>
+          {manualCabinets.length === 0 ? (
+            <MenuEmptyText>{cabinets.length === 0 ? "暂无文件柜" : "暂无可手动加入的文件柜"}</MenuEmptyText>
           ) : (
-            cabinets.map((cabinet) => (
+            manualCabinets.map((cabinet) => (
               <MenuOption key={cabinet.id} color={cabinet.color} label={`加入 ${cabinetPathLabel(cabinets, cabinet.id)}`} onClick={() => runAction(() => onAddToCabinet(cabinet.id))} />
             ))
           )}

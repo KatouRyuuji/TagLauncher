@@ -168,24 +168,26 @@ fn has_children(conn: &Connection, id: i64) -> Result<bool, String> {
 /// 设置父柜（None = 移到顶层）。拒绝：自身为父、父为自己的子孙（成环）、父是关联文件夹柜（只能是叶子）。
 pub fn set_cabinet_parent(conn: &Connection, id: i64, parent: Option<i64>) -> Result<(), String> {
     crate::db::ensure_writes_allowed()?;
-    tag_service::ensure_exists(conn, "cabinets", id, "文件柜")?;
+    let tx = crate::db::write_tx(conn).map_err(|e| e.to_string())?;
+    tag_service::ensure_exists(&tx, "cabinets", id, "文件柜")?;
     if let Some(parent) = parent {
-        tag_service::ensure_exists(conn, "cabinets", parent, "父文件柜")?;
+        tag_service::ensure_exists(&tx, "cabinets", parent, "父文件柜")?;
         if parent == id {
             return Err("不能把文件柜放进它自己".to_string());
         }
-        if linked_folder(conn, parent)?.is_some() {
+        if linked_folder(&tx, parent)?.is_some() {
             return Err("关联文件夹的文件柜只能在最底层，不能再放入子柜".to_string());
         }
-        if subtree_ids(conn, id)?.contains(&parent) {
+        if subtree_ids(&tx, id)?.contains(&parent) {
             return Err("不能把文件柜放进它自己的子柜".to_string());
         }
     }
-    conn.execute(
+    tx.execute(
         "UPDATE cabinets SET parent_id = ?2 WHERE id = ?1",
         params![id, parent],
     )
     .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -854,14 +856,35 @@ pub fn folder_state(folder: &str) -> &'static str {
     #[cfg(not(windows))]
     {
         let posix = folder.replace('\\', "/");
-        if std::path::Path::new(&posix).is_dir() {
+        let posix_path = std::path::Path::new(&posix);
+        if posix_path.is_dir() {
             return "ok";
         }
+        // macOS 外置卷/SMB 挂载于 /Volumes/<VolName>/...：拔盘后根目录 `/` 仍存在，
+        // 必须大小写不敏感地检查挂载点 `/Volumes/<VolName>` 是否存在才能识别为 offline，避免误标全柜失效。
+        #[cfg(target_os = "macos")]
+        if posix.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("/Volumes/")) {
+            let rest = &posix[9..];
+            if let Some(vol) = rest.split('/').next().filter(|v| !v.is_empty()) {
+                let mount_root = format!("/Volumes/{vol}");
+                if !std::path::Path::new(&mount_root).is_dir() {
+                    return "offline";
+                }
+            }
+        }
+        return if posix_path.ancestors().last().is_some_and(|root| root.exists()) {
+            "missing"
+        } else {
+            "offline"
+        };
     }
-    if path.ancestors().last().is_some_and(|root| root.exists()) {
-        "missing"
-    } else {
-        "offline"
+    #[cfg(windows)]
+    {
+        if path.ancestors().last().is_some_and(|root| root.exists()) {
+            "missing"
+        } else {
+            "offline"
+        }
     }
 }
 
@@ -883,15 +906,36 @@ pub fn set_cabinet_folder(
     folder: Option<&str>,
 ) -> Result<(), String> {
     crate::db::ensure_writes_allowed()?;
-    tag_service::ensure_exists(conn, "cabinets", cabinet_id, "文件柜")?;
-    let current = linked_folder(conn, cabinet_id)?;
-    let tx = crate::db::write_tx(&conn).map_err(|e| e.to_string())?;
-    match folder {
-        Some(folder) => {
-            if has_children(conn, cabinet_id)? {
+    // 目录存在性检查在开启写事务之前完成，避免慢盘/网络盘阻塞 SQLite 写锁。
+    let normalized_target = match folder {
+        Some(raw) => {
+            let normalized = normalize_folder(raw);
+            let exists_dir = {
+                #[cfg(windows)]
+                {
+                    std::path::Path::new(&normalized).is_dir()
+                }
+                #[cfg(not(windows))]
+                {
+                    std::path::Path::new(&normalized).is_dir()
+                        || std::path::Path::new(raw.trim()).is_dir()
+                }
+            };
+            if normalized.is_empty() || !exists_dir {
+                return Err(format!("文件夹不存在或不可访问：{}", raw.trim()));
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
+    let tx = crate::db::write_tx(conn).map_err(|e| e.to_string())?;
+    tag_service::ensure_exists(&tx, "cabinets", cabinet_id, "文件柜")?;
+    let current = linked_folder(&tx, cabinet_id)?;
+    match normalized_target {
+        Some(normalized) => {
+            if has_children(&tx, cabinet_id)? {
                 return Err("该文件柜包含子柜；关联文件夹的文件柜只能在最底层，请先移走子柜".to_string());
             }
-            let normalized = normalize_folder(folder);
             if !normalized.is_empty() {
                 let conflict: bool = tx
                     .query_row(
@@ -903,20 +947,6 @@ pub fn set_cabinet_folder(
                 if conflict {
                     return Err("该文件夹已关联到其他文件柜".to_string());
                 }
-            }
-            let exists_dir = {
-                #[cfg(windows)]
-                {
-                    std::path::Path::new(&normalized).is_dir()
-                }
-                #[cfg(not(windows))]
-                {
-                    std::path::Path::new(&normalized).is_dir()
-                        || std::path::Path::new(folder.trim()).is_dir()
-                }
-            };
-            if normalized.is_empty() || !exists_dir {
-                return Err(format!("文件夹不存在或不可访问：{}", folder.trim()));
             }
             tx.execute(
                 "DELETE FROM cabinet_items WHERE cabinet_id = ?1",

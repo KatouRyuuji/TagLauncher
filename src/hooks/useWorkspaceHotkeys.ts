@@ -43,6 +43,7 @@ interface WorkspaceHotkeysOptions {
   onRemoveSelected: () => void;
   onToggleSelectedFavorite: () => void;
   onToggleItemFavorite: (id: number) => void;
+  onCopySelectedPaths?: () => void;
   onOpenSettings: () => void;
   /** Backspace 返回上一级目录（关联文件夹的文件柜）；已在顶层或不适用时返回 false */
   onNavigateUp?: () => boolean;
@@ -60,6 +61,7 @@ export function useWorkspaceHotkeys({
   onRemoveSelected,
   onToggleItemFavorite,
   onToggleSelectedFavorite,
+  onCopySelectedPaths,
   onOpenSettings,
   onNavigateUp,
 }: WorkspaceHotkeysOptions): void {
@@ -89,6 +91,7 @@ export function useWorkspaceHotkeys({
     onRemoveSelected,
     onToggleItemFavorite,
     onToggleSelectedFavorite,
+    onCopySelectedPaths,
     previewItemId,
     searchQuery,
     selectedItemIds,
@@ -117,6 +120,7 @@ export function useWorkspaceHotkeys({
       onRemoveSelected,
       onToggleItemFavorite,
       onToggleSelectedFavorite,
+      onCopySelectedPaths,
       previewItemId,
       searchQuery,
       selectedItemIds,
@@ -135,13 +139,14 @@ export function useWorkspaceHotkeys({
     const handleKeyDown = (event: KeyboardEvent) => {
       const ctx = refs.current;
       const typing = isTypingTarget(event.target);
-      const onButton = event.target instanceof HTMLElement && event.target.closest("button, a, [role='menuitem']") !== null;
+      const onButton = event.target instanceof Element && event.target.closest("button, a, [role='menuitem']") !== null;
       const ctrl = event.ctrlKey || event.metaKey;
       const composing = event.isComposing || event.key === "Process";
 
-      // Ctrl+K 有意保持在所有守卫之前（含内部拖拽与遮罩守卫）：
-      // 命令面板/帮助打开时也需 Ctrl+K 关闭，全局可用是设计而非疏漏。
+      // Ctrl+K 有意保持在普通遮罩之前（命令面板/帮助打开时也需 Ctrl+K 关闭），
+      // 但阻断式重启遮罩激活时数据写入已冻结，绝不再唤起命令面板。
       if (ctrl && event.key.toLowerCase() === "k") {
+        if (useAppStore.getState().restartOverlay !== null) return;
         event.preventDefault();
         ctx.setCommandPaletteOpen(!ctx.commandPaletteOpen);
         return;
@@ -167,9 +172,27 @@ export function useWorkspaceHotkeys({
       // data-workspace-overlay（会被守卫拦截），且预览打开时 Ctrl+A/C/D 应
       // 作用于预览对象而非背景选中集。
       if (ctx.previewItemId !== null) {
+        // 若有其它模态弹窗叠在快速预览之上（如备注/重命名/标签编辑），预览热键整体让路
+        if (document.querySelector("[data-workspace-overlay]:not([data-quick-preview])")) return;
         // 焦点在预览内按钮上时 Enter/Space 让按钮原生激活（与主分支 onButton 守卫同口径）：
         // 否则想点「复制路径」会变成关预览+启动对象
         if (onButton && (event.key === "Enter" || event.key === " ")) return;
+        // 焦点在音视频播放器或进度条滑块上时，把 Space / 方向键 / Home / End 让给原生播放控制
+        const onMediaControl =
+          event.target instanceof HTMLMediaElement ||
+          (event.target instanceof HTMLInputElement && event.target.type === "range");
+        if (
+          onMediaControl &&
+          (event.key === " " ||
+            event.key === "Home" ||
+            event.key === "End" ||
+            event.key === "ArrowLeft" ||
+            event.key === "ArrowRight" ||
+            event.key === "ArrowUp" ||
+            event.key === "ArrowDown")
+        ) {
+          return;
+        }
         if (ctrl && !typing) {
           const previewItem = ctx.previewItem?.id === ctx.previewItemId ? ctx.previewItem : ctx.view.get(ctx.previewItemId);
           if (event.key.toLowerCase() === "a") {
@@ -255,6 +278,12 @@ export function useWorkspaceHotkeys({
       }
 
       if (ctrl && event.key.toLowerCase() === "c" && !typing) {
+        if (ctx.selectedItemIds.length === 0) return;
+        if (ctx.onCopySelectedPaths) {
+          event.preventDefault();
+          ctx.onCopySelectedPaths();
+          return;
+        }
         const idSet = new Set(ctx.selectedItemIds);
         const payload = formatPathCopy(
           ctx.selectedItems.filter((item) => idSet.has(item.id)).map((item) => item.path),

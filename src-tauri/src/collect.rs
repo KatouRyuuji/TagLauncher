@@ -398,6 +398,11 @@ pub fn collect_session(state: State<CollectState>) -> Option<CollectSession> {
     state.snapshot()
 }
 
+/// 判定收纳结束后的延迟销毁是否继续执行：仅当等待完整到期且未进入退出态时返回 true。
+fn wait_before_collect_cleanup(delay: Duration) -> bool {
+    crate::lifecycle::sleep_or_shutdown(delay)
+}
+
 /// 快速窗处理完（或取消）会话：清掉前 handled 条；处理期间新到的路径作为下一个会话再弹出。
 /// 快速搜索功能没开时，收纳完销毁窗口，不常驻。
 #[tauri::command]
@@ -413,7 +418,7 @@ pub fn collect_finish(app: AppHandle, state: State<CollectState>, id: u64, handl
         let app = app.clone();
         std::thread::spawn(move || {
             // 等本次 invoke 回包送达后再销毁；若应用进入退出态则立即中止
-            if crate::lifecycle::sleep_or_shutdown(Duration::from_millis(300)) {
+            if !wait_before_collect_cleanup(Duration::from_millis(300)) {
                 return;
             }
             crate::quick::cleanup_collect_window(&app);
@@ -659,5 +664,23 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].0.as_deref(), Some("keep"));
         assert_eq!(q[0].1.len(), 10);
+    }
+
+    #[test]
+    fn collect_cleanup_wait_proceeds_when_running_and_aborts_on_shutdown() {
+        let _g = crate::lifecycle::test_serial()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::lifecycle::reset_for_test();
+        assert!(
+            wait_before_collect_cleanup(Duration::from_millis(2)),
+            "正常运行期等待到期必须返回 true 以销毁收纳临时快速窗"
+        );
+        crate::lifecycle::begin_shutdown();
+        assert!(
+            !wait_before_collect_cleanup(Duration::from_secs(5)),
+            "应用进入退出态必须立即返回 false 中止延迟销毁"
+        );
+        crate::lifecycle::reset_for_test();
     }
 }

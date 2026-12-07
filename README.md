@@ -50,11 +50,11 @@
 
 ### 我是用户
 
-当前最新正式版本是 [2.0.1-beta](https://github.com/KatouRyuuji/TagLauncher/releases/tag/2.0.1-beta)。请从 [Releases](https://github.com/KatouRyuuji/TagLauncher/releases) 按系统与架构下载：
+当前最新预发布版本是 [2.0.2-beta](https://github.com/KatouRyuuji/TagLauncher/releases/tag/2.0.2-beta)（最新正式版为 `2.0.0`）。请从 [Releases](https://github.com/KatouRyuuji/TagLauncher/releases) 按系统与架构下载：
 
-- **Windows 安装包**（NSIS）：`TagLauncher_2.0.1-beta_x64-setup.exe` / `…_arm64-setup.exe`
-- **Windows 便携版**（zip，解压即用）：`TagLauncher_2.0.1-beta_x64-portable.zip` / `…_arm64-portable.zip`
-- **macOS 安装镜像**（DMG）：`TagLauncher_2.0.1-beta_aarch64.dmg`（Apple Silicon M 系列）/ `TagLauncher_2.0.1-beta_x64.dmg`（Intel）
+- **Windows 安装包**（NSIS）：`TagLauncher_2.0.2-beta_x64-setup.exe` / `…_arm64-setup.exe`
+- **Windows 便携版**（zip，解压即用）：`TagLauncher_2.0.2-beta_x64-portable.zip` / `…_arm64-portable.zip`
+- **macOS 安装镜像**（DMG）：`TagLauncher_2.0.2-beta_aarch64.dmg`（Apple Silicon M 系列）/ `TagLauncher_2.0.2-beta_x64.dmg`（Intel）
 
 Windows 安装包可选中文或 English；便携版请保留完整目录（含 `tag-launcher.exe`、`tl.exe` 和 `win11-menu/`）。macOS 打开 `.dmg` 将 `TagLauncher.app` 拖入 `/Applications` 即可（若遇未公证拦截可执行 `xattr -cr /Applications/TagLauncher.app`）。数据默认存储在用户应用数据目录（Windows：`%LOCALAPPDATA%\TagLauncher\Save\`；macOS：`~/Library/Application Support/TagLauncher/Save/`），与安装位置解耦。
 
@@ -190,7 +190,7 @@ npm run pack:mac       # macOS 一键打包（tl sidecar + .app / .dmg）
 | [Mod 开发指南](./MOD_GUIDE.md) | Mod 清单、权限与 JS API 完整参考 |
 | [主题开发指南](./THEME_GUIDE.md) | 主题 JSON 字段与变量契约 |
 | [维护手册](./MAINTENANCE.md) | 测试、发版与维护流程 |
-| [版本对比](./版本对比.md) | 2.0.1-beta / 2.0.0 变化与历史版本对照 |
+| [版本对比](./版本对比.md) | 2.0.2-beta / 2.0.1-beta / 2.0.0 变化与历史版本对照 |
 
 ## Star History
 

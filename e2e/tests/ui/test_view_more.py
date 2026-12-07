@@ -171,8 +171,8 @@ def test_row_density_tooltip_matches(app, sandbox):
     btn.click()
     import re
     px = int(re.search(r"(\d+)px", btn.get_attribute("title")).group(1))
-    h = app.card("行1.txt").bounding_box()["height"]
-    assert abs(h - px) <= 1.5, (px, h)
+    wait_until(lambda: abs(app.card("行1.txt").bounding_box()["height"] - px) <= 1.5, 3,
+               lambda: (px, app.card("行1.txt").bounding_box()["height"]))
 
 
 def _zoom_case(app, sandbox, view, label, n):

@@ -269,11 +269,12 @@ pub fn run() {
                 if window.label() == "main" || window.label() == quick::QUICK_LABEL {
                     data_sync::poke();
                 }
-                // 主窗经任何路径重新显示并获焦（含前端 show）：确保 WebView2 恢复可见（幂等）
+                // 主窗经任何路径重新显示并获焦（含前端 show）：确保 WebView2 恢复可见（幂等），并补跑隐藏期间跳过的周期对账
                 if window.label() == "main" {
                     if let Some(w) = window.app_handle().get_webview_window("main") {
                         quick::set_controller_visible(&w, true);
                     }
+                    services::reconcile_runtime::catch_up_if_due(window.app_handle());
                 }
             }
             // 快速搜索窗在日常使用中不真正关闭（Alt+F4 也只是收起），但进入应用退出或系统关机时必须直接放行销毁
@@ -512,6 +513,7 @@ pub fn run() {
                     let db = verify_handle.state::<Database>();
                     if let Err(e) = db.verify_quick_check_readonly() {
                         log::error!("[db] 冷启动后置完整性复核未通过: {e}");
+                        db.mark_corrupted();
                     }
                 });
             }

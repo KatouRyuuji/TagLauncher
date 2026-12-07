@@ -13,7 +13,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import * as db from "../lib/db";
 import { latestOnly, SKIPPED } from "../lib/latestOnly";
 import { announceWindowWrite, onAnyDataChanged } from "../lib/dataSync";
-import { formatPathCopy } from "../lib/itemQuery";
+import { formatPathCopy, isImeKeyboardEvent } from "../lib/itemQuery";
 import { itemDisplayName } from "../lib/itemDisplay";
 import { getTypeLabel, truncatePathMiddle } from "../lib/itemUtils";
 import { loadWorkspacePrefs, PREFS_KEY, type SearchMode } from "../stores/appStore";
@@ -35,6 +35,7 @@ export const QUICK_ICON_LIMIT = 20;
 export const FIRST_FRAME_ROWS = 12;
 /** 后端切换 WebView2 内存目标后发来（只做记录，供 E2E 断言） */
 export const QUICK_MEMORY_EVENT = "quick-memory-level";
+export const THEME_SNAPSHOT_APPLIED_EVENT = "taglauncher:theme-snapshot-applied";
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -53,6 +54,7 @@ function useThemeFollower() {
         applyThemeSnapshot(snapshot);
         const dark = document.documentElement.getAttribute("data-scheme") === "dark";
         void db.setGlassDark(dark).catch(() => {});
+        window.dispatchEvent(new Event(THEME_SNAPSHOT_APPLIED_EVENT));
         return;
       }
       void import("../themes/tokens").then(({ DEFAULT_THEME_VARIABLES }) => {
@@ -61,6 +63,7 @@ function useThemeFollower() {
         applyThemeSnapshot({ vars, attrs: {} });
         const dark = document.documentElement.getAttribute("data-scheme") === "dark";
         void db.setGlassDark(dark).catch(() => {});
+        window.dispatchEvent(new Event(THEME_SNAPSHOT_APPLIED_EVENT));
       });
     };
     apply(localStorage.getItem(THEME_SNAPSHOT_KEY));
@@ -317,6 +320,9 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
   const [clipboardPaths, clearClipboardPaths] = useClipboardCandidates();
   const inputRef = useRef<HTMLInputElement>(null);
   const tagInputRef = useRef<HTMLInputElement>(null);
+  const resultsListRef = useRef<HTMLUListElement>(null);
+  const tagListRef = useRef<HTMLUListElement>(null);
+  const selectionSourceRef = useRef<"keyboard" | "mouse">("keyboard");
   const [prefs, setPrefs] = useState(readPrefs);
   const [res, setRes] = useState<{
     query: string;
@@ -414,6 +420,7 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
       setStatus(null);
       setPrefs(readPrefs());
       if (event.payload?.keepInput === false) {
+        selectionSourceRef.current = "keyboard";
         setQuery("");
         setSelected(0);
       }
@@ -469,6 +476,7 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
   }, []);
 
   const onHoverIndex = useCallback((idx: number) => {
+    selectionSourceRef.current = "mouse";
     setSelected((prev) => (prev === idx ? prev : idx));
   }, []);
 
@@ -501,6 +509,7 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
   const altLabel = isMac ? "⌥" : "Alt";
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isImeKeyboardEvent(event)) return;
     if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === "v" && clipboardPaths.length > 0) {
       event.preventDefault();
       collectClipboard();
@@ -510,12 +519,18 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
     if (!action) return;
     if (action === "escape") {
       event.preventDefault();
-      if (query) setQuery("");
-      else hide();
+      if (query) {
+        selectionSourceRef.current = "keyboard";
+        setQuery("");
+        setSelected(0);
+      } else {
+        hide();
+      }
       return;
     }
     if (action === "up" || action === "down") {
       event.preventDefault();
+      selectionSourceRef.current = "keyboard";
       setSelected((i) => stepIndex(results.length, Math.min(i, results.length - 1), action === "down" ? 1 : -1));
       return;
     }
@@ -558,6 +573,17 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
     () => (picker ? filterTagChoices(picker.tags, picker.filter, picker.activeIds) : []),
     [picker],
   );
+  const visibleChoices = useMemo(() => choices.slice(0, 50), [choices]);
+
+  useEffect(() => {
+    if (picker || selectionSourceRef.current !== "keyboard") return;
+    resultsListRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" });
+  }, [selected, picker, res]);
+
+  useEffect(() => {
+    if (!picker) return;
+    tagListRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" });
+  }, [picker]);
 
   const togglePickerTag = useCallback((tag: Tag, nextIndex?: number) => {
     if (!picker) return;
@@ -568,13 +594,13 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
       await db.setItemTags(itemId, nextIds);
       announceWindowWrite({ source: "quick", itemIds: [itemId], tagsChanged: false });
       const added = nextIds.includes(tag.id);
-      setPicker((p) => (p ? { ...p, index: nextIndex ?? p.index, activeIds: new Set(nextIds) } : p));
+      setPicker((p) => (p && p.item.id === itemId ? { ...p, index: nextIndex ?? p.index, activeIds: new Set(nextIds) } : p));
       setStatus({ text: `${added ? "已添加" : "已移除"}标签「${tag.name}」`, tone: "info" });
     });
   }, [picker, run]);
 
   const onTagKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (!picker) return;
+    if (!picker || isImeKeyboardEvent(event)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       setPicker(null);
@@ -582,12 +608,12 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
     }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      setPicker({ ...picker, index: stepIndex(choices.length, picker.index, event.key === "ArrowDown" ? 1 : -1) });
+      setPicker({ ...picker, index: stepIndex(visibleChoices.length, Math.min(picker.index, visibleChoices.length - 1), event.key === "ArrowDown" ? 1 : -1) });
       return;
     }
     if (event.key !== "Enter") return;
     event.preventDefault();
-    const tag = choices[Math.min(picker.index, choices.length - 1)];
+    const tag = visibleChoices[Math.min(picker.index, visibleChoices.length - 1)];
     if (!tag) return;
     togglePickerTag(tag);
   };
@@ -610,6 +636,7 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
           autoComplete="off"
           onChange={(event) => {
             pendingQueryStart.current = { q: event.target.value, start: event.timeStamp };
+            selectionSourceRef.current = "keyboard";
             setQuery(event.target.value);
             setSelected(0);
             setStatus(null);
@@ -635,9 +662,9 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
             onChange={(e) => setPicker({ ...picker, filter: e.target.value, index: 0 })}
             onKeyDown={onTagKeyDown}
           />
-          <ul role="listbox" aria-label="标签" className="quick-list">
-            {choices.length === 0 && <li className="quick-empty">没有匹配的标签（新建标签请在主窗口操作）</li>}
-            {choices.slice(0, 50).map((tag, i) => (
+          <ul ref={tagListRef} role="listbox" aria-label="标签" className="quick-list">
+            {visibleChoices.length === 0 && <li className="quick-empty">没有匹配的标签（新建标签请在主窗口操作）</li>}
+            {visibleChoices.map((tag, i) => (
               <li
                 key={tag.id}
                 role="option"
@@ -656,7 +683,7 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
           </ul>
         </div>
       ) : (
-        <ul role="listbox" aria-label="搜索结果" className="quick-list" data-testid="quick-results" data-query={res?.query ?? ""}>
+        <ul ref={resultsListRef} role="listbox" aria-label="搜索结果" className="quick-list" data-testid="quick-results" data-query={res?.query ?? ""}>
           {res && results.length === 0 && <li className="quick-empty">没有匹配的对象</li>}
           {painted.map((item, i) => {
             const label = getTypeLabel(item.type);

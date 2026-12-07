@@ -97,4 +97,40 @@ describe("分类编辑器状态", () => {
     await act(async () => finish([1]));
     expect(screen.getByRole("button", { name: "保存", exact: true })).toBeEnabled();
   });
+
+  it("取消编辑时仅回收本次编辑器内新建的标签，不误删外部并发新增的标签", async () => {
+    const recycle = vi.fn().mockResolvedValue(undefined);
+    const close = vi.fn();
+    const item: ItemWithTags = { id: 1, name: "文件", path: "D:/file.txt", type: "exe", created_at: "2026-01-01", is_favorite: false, tags: [] };
+    const create = vi.fn(async () => ({ tagIds: [20], createdTagId: 20 }));
+    const { rerender } = render(
+      <ItemTagsEditor
+        item={item}
+        tags={[{ id: 1, name: "已有", color: "#5064d8" }]}
+        onSave={vi.fn()}
+        onAddNewTag={create}
+        onRecycleNewTags={recycle}
+        onClose={close}
+      />,
+    );
+    // 外部（如 CLI / 快速窗）在弹窗打开期间新增了标签 #99
+    rerender(
+      <ItemTagsEditor
+        item={item}
+        tags={[
+          { id: 1, name: "已有", color: "#5064d8" },
+          { id: 99, name: "外部新建", color: "#10b981" },
+        ]}
+        onSave={vi.fn()}
+        onAddNewTag={create}
+        onRecycleNewTags={recycle}
+        onClose={close}
+      />,
+    );
+    await userEvent.type(screen.getByRole("textbox", { name: "新标签名称" }), "会话新建");
+    await userEvent.click(screen.getByRole("button", { name: "创建", exact: true }));
+    await userEvent.click(screen.getByRole("button", { name: "取消", exact: true }));
+    expect(recycle).toHaveBeenCalledWith([20]);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
 });

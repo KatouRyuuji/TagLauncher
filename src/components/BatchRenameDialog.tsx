@@ -9,6 +9,7 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { DialogHeader } from "./DialogHeader";
 import { SelectMenu } from "./SelectMenu";
 import { useAppStore } from "../stores/appStore";
+import { showToast } from "../lib/toast";
 
 const CHECK_DELAY_MS = 200;
 const MAX_PAD = 10;
@@ -17,6 +18,11 @@ type RuleKind = "replace" | "template";
 
 interface BatchRenameDialogProps {
   items: ItemWithTags[];
+  /** 传入的 items 是否已与当前数据代同步取齐（默认 true，兼容直接传全量 items 的调用） */
+  itemsSettled?: boolean;
+  /** 分页视图下选中的完整 ID 顺序：初始 items 尚未取齐时按此异步补齐再固定快照 */
+  itemIds?: readonly number[];
+  loadItems?: (ids: readonly number[]) => Promise<ItemWithTags[]>;
   onExecute: (renames: Array<{ id: number; newName: string }>) => Promise<RenameReport>;
   onUndo: () => Promise<void>;
   onClose: () => void;
@@ -37,9 +43,46 @@ function statusTone(status: BatchRenameStatus, backendError?: string): string {
 }
 
 /** 批量重命名：规则预览、后端 dry_run 校验、执行后结果摘要与撤销。 */
-export function BatchRenameDialog({ items: initialItems, onExecute, onUndo, onClose }: BatchRenameDialogProps) {
-  // 打开时固定目标与顺序：执行后列表重载、名称与排序变化都不影响预览和结果
-  const [items] = useState(initialItems);
+export function BatchRenameDialog({ items: initialItems, itemsSettled = true, itemIds, loadItems, onExecute, onUndo, onClose }: BatchRenameDialogProps) {
+  const [snapshotIds] = useState<readonly number[] | null>(() => (itemIds && itemIds.length > 0 ? [...itemIds] : null));
+  const [needsAsyncLoad] = useState(() =>
+    Boolean(snapshotIds && loadItems && (!itemsSettled || initialItems.length < snapshotIds.length)),
+  );
+  // 打开时固定目标与顺序：执行后列表重载、名称与排序变化都不影响预览和结果；
+  // 分页视图未取齐或已过期（如 Ctrl+A 后立刻按 F2）时先按 snapshotIds 异步取齐再固定。
+  const [items, setItems] = useState<ItemWithTags[]>(() => (needsAsyncLoad ? [] : initialItems));
+  const [loadingTargets, setLoadingTargets] = useState(needsAsyncLoad);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!needsAsyncLoad || !snapshotIds || !loadItems) return;
+    let cancelled = false;
+    void loadItems(snapshotIds)
+      .then((loaded) => {
+        if (cancelled) return;
+        const byId = new Map(loaded.map((item) => [item.id, item]));
+        const ordered: ItemWithTags[] = [];
+        for (const id of snapshotIds) {
+          const item = byId.get(id);
+          if (item) ordered.push(item);
+        }
+        setItems(ordered);
+        setLoadingTargets(false);
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        const message = `加载选中项目失败：${error instanceof Error ? error.message : String(error)}`;
+        setLoadError(message);
+        showToast(message, "error");
+        setItems(initialItems);
+        setLoadingTargets(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // 仅在弹窗打开且未取齐时补拉一次，执行后绝不覆盖快照
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [kind, setKind] = useState<RuleKind>("replace");
   const [find, setFind] = useState("");
   const [replace, setReplace] = useState("");
@@ -139,7 +182,7 @@ export function BatchRenameDialog({ items: initialItems, onExecute, onUndo, onCl
         onClick={(event) => event.stopPropagation()}
       >
         <DialogHeader
-          title={result ? "批量重命名结果" : `批量重命名（${items.length} 项）`}
+          title={result ? "批量重命名结果" : loadingTargets ? `批量重命名（加载 ${snapshotIds?.length ?? 0} 项…）` : `批量重命名（${items.length} 项）`}
           onClose={handleClose}
           disabled={busy}
         />
@@ -267,9 +310,12 @@ export function BatchRenameDialog({ items: initialItems, onExecute, onUndo, onCl
                 </div>
               )}
 
-              {plan.error ? (
+              {loadError && (
+                <p role="alert" className="text-xs text-[var(--color-danger-ink)]">{loadError}</p>
+              )}
+              {plan.error && (
                 <p role="alert" className="text-xs text-[var(--color-danger-ink)]">{plan.error}</p>
-              ) : null}
+              )}
 
               <div className="min-h-0 flex-1 overflow-auto rounded-[var(--radius-md)] border border-[var(--border-subtle)]">
                 <table className="w-full border-collapse text-left text-xs">
@@ -302,11 +348,11 @@ export function BatchRenameDialog({ items: initialItems, onExecute, onUndo, onCl
               </button>
               <button
                 type="button"
-                disabled={busy || !!plan.error || runnable.length === 0}
+                disabled={busy || loadingTargets || !!plan.error || runnable.length === 0}
                 onClick={() => void handleExecute()}
                 className="action-button action-button-primary disabled:opacity-40"
               >
-                {busy ? "执行中…" : `执行（${runnable.length}）`}
+                {busy ? "执行中…" : loadingTargets ? "加载中…" : `执行（${runnable.length}）`}
               </button>
             </div>
           </>

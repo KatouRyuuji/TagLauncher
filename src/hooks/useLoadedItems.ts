@@ -27,7 +27,8 @@ export function useLoadedItemsState(
     if (ids.length === 0) return EMPTY;
     const out: ItemWithTags[] = [];
     for (let i = 0; i < ids.length; i += 1) {
-      const item = view.get(ids[i]);
+      const id = ids[i];
+      const item = view.getFresh ? view.getFresh(id) : view.get(id);
       if (!item) return null;
       out.push(item);
     }
@@ -50,7 +51,18 @@ export function useLoadedItemsState(
           }
           setLoaded({ ids, epoch: dataEpoch, byId });
         })
-        .catch((error: unknown) => console.error("取对象失败:", error));
+        .catch((error: unknown) => {
+          console.error("取对象失败:", error);
+          if (cancelled) return;
+          // 补取失败也须落定 settled（同时保留当前视图中已有缓存项，避免已开弹窗因后台刷新瞬时失败丢失草稿），
+          // 防止编辑/预览目标 ID 永久停在未落定态而锁死工作台热键。
+          const byId = new Map<number, ItemWithTags>();
+          for (let i = 0; i < ids.length; i += 1) {
+            const existing = view.get(ids[i]);
+            if (existing) byId.set(existing.id, existing);
+          }
+          setLoaded({ ids, epoch: dataEpoch, byId });
+        });
     };
     if (ids.length > LARGE_BATCH_COALESCE_THRESHOLD) {
       const timer = setTimeout(run, LARGE_BATCH_COALESCE_MS);
@@ -63,20 +75,29 @@ export function useLoadedItemsState(
     return () => {
       cancelled = true;
     };
-    // view 每次缓存变化都换引用：只在 ID 集合或数据代变化时重取
+    // view 每次缓存变化都换引用：只在 ID 集合、数据代或新鲜度变化时重取
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [needLoad, ids, dataEpoch]);
 
   return useMemo(() => {
     if (sync) return { items: sync, settled: true };
-    if (!loaded) return { items: EMPTY, settled: false };
+    if (loaded && loaded.ids === ids && loaded.epoch === dataEpoch) {
+      const out: ItemWithTags[] = [];
+      for (let i = 0; i < ids.length; i += 1) {
+        const id = ids[i];
+        const fresh = view.getFresh ? view.getFresh(id) : undefined;
+        const item = fresh ?? loaded.byId.get(id);
+        if (item) out.push(item);
+      }
+      return { items: out, settled: true };
+    }
     const out: ItemWithTags[] = [];
     for (let i = 0; i < ids.length; i += 1) {
       const id = ids[i];
-      const item = view.get(id) ?? loaded.byId.get(id);
+      const item = view.get(id) ?? loaded?.byId.get(id);
       if (item) out.push(item);
     }
-    return { items: out, settled: loaded.ids === ids && loaded.epoch === dataEpoch };
+    return { items: out, settled: false };
   }, [sync, loaded, ids, view, dataEpoch]);
 }
 

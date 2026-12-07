@@ -18,7 +18,7 @@ from harness.report import Reporter
 from harness.sandbox import Sandbox
 from harness import hangdiag
 
-LAYER_ORDER = {"cli": 0, "ui": 1, "visual": 2, "window": 3}
+LAYER_ORDER = {"cli": 0, "ui": 1, "visual": 2, "window": 3, "desktop": 4}
 _JS_ERRORS: list[tuple[str, list[str]]] = []
 
 
@@ -183,7 +183,8 @@ def _safe(name: str) -> str:
 
 
 @pytest.fixture
-def sandbox(request, run_dir, exe_path):
+def sandbox(request, run_dir, exe_path, real_dir_guard):
+    real_dir_guard.reset_window_state()
     root = run_dir / "sb" / _safe(request.node.name)
     if root.exists():
         shutil.rmtree(root, ignore_errors=True)
@@ -246,6 +247,8 @@ class AppFactory:
         self.sessions: list[AppSession] = []
 
     def __call__(self, start: bool = True, **kw) -> AppSession:
+        if self.request.node.get_closest_marker("visible_window") is not None:
+            kw.setdefault("stealth_off", True)
         s = AppSession(self.pw, self.sb, **kw)
         self.sessions.append(s)
         return s.start() if start else s

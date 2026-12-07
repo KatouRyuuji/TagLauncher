@@ -41,8 +41,8 @@ export function RenameDialog({ item, onSave, onClose }: RenameDialogProps) {
 
   // 由后端按真实规则预检（非法字符、保留名、目标已存在等），结果只用于提示
   useEffect(() => {
+    setError(null);
     if (draft === item.name) {
-      setError(null);
       return;
     }
     let cancelled = false;

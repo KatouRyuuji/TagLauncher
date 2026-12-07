@@ -39,6 +39,7 @@ import { onCabinetItemsChanged } from "../lib/modApi";
 import { focusWorkspaceSearch, resetWorkspaceSearchInput } from "../lib/workspaceChrome";
 import { useAppStore } from "../stores/appStore";
 import { getTypeLabel, getTypeDetail, truncatePathMiddle } from "../lib/itemUtils";
+import { isMacPlatform } from "../lib/platform";
 import type { ItemWithTags } from "../types";
 
 const PALETTE_PRIMARY = new Set([
@@ -115,6 +116,7 @@ function CommandPaletteDialog({
   const selectedTagIds = useAppStore((state) => state.selectedTagIds);
   const excludedTagIds = useAppStore((state) => state.excludedTagIds);
   const selectedCabinetId = useAppStore((state) => state.selectedCabinetId);
+  const cabinetOnlySelf = useAppStore((state) => state.cabinetOnlySelf);
   const tagRelations = useAppStore((state) => state.tagRelations);
   const tagFilterMode = useAppStore((state) => state.tagFilterMode);
 
@@ -157,6 +159,7 @@ function CommandPaletteDialog({
     return {
       scope,
       cabinetId: scope === "cabinet" ? selectedCabinetId : null,
+      cabinetOnlySelf: scope === "cabinet" && cabinetOnlySelf,
       selectedGroups: selectedTagIds.map(group),
       excludedGroups: excludedTagIds.map(group),
       typeFilter,
@@ -170,17 +173,18 @@ function CommandPaletteDialog({
       mode: "all",
       refreeze: false,
     };
-  }, [showFavorites, showRecent, selectedCabinetId, selectedTagIds, excludedTagIds, descendantsMap, tagFilterMode, typeFilter]);
+  }, [showFavorites, showRecent, selectedCabinetId, cabinetOnlySelf, selectedTagIds, excludedTagIds, descendantsMap, tagFilterMode, typeFilter]);
 
   const multiSelected = selectedItemIds.length > 1;
   const selectedIdsRef = useRef(selectedItemIds);
   selectedIdsRef.current = selectedItemIds;
+  const isMac = isMacPlatform();
 
   const commands = useMemo<CommandDef[]>(() => [
     { id: "search", title: "聚焦搜索", hint: "/", keywords: "search 搜索 find", icon: Search, run: () => focusWorkspaceSearch() },
-    { id: "grid", title: "网格视图", hint: "G", keywords: "grid 网格", icon: Grid3X3, run: () => setViewMode("grid") },
-    { id: "icons", title: "大图标视图", hint: "I", keywords: "icons 大图标 封面", icon: Images, run: () => setViewMode("icons") },
-    { id: "list", title: "列表视图", hint: "L", keywords: "list 列表", icon: List, run: () => setViewMode("list") },
+    { id: "grid", title: "网格视图", hint: isMac ? "⌘+G" : "Ctrl+G", keywords: "grid 网格", icon: Grid3X3, run: () => setViewMode("grid") },
+    { id: "icons", title: "大图标视图", hint: isMac ? "⌘+I" : "Ctrl+I", keywords: "icons 大图标 封面", icon: Images, run: () => setViewMode("icons") },
+    { id: "list", title: "列表视图", hint: isMac ? "⌘+L" : "Ctrl+L", keywords: "list 列表", icon: List, run: () => setViewMode("list") },
     { id: "favorites", title: showFavorites ? "退出收藏夹" : "打开收藏夹", keywords: "favorite 收藏 星标", icon: Star, run: () => setShowFavorites(!showFavorites) },
     { id: "recent", title: showRecent ? "退出最近使用" : "最近使用", keywords: "recent 最近 历史", icon: Clock3, run: () => setShowRecent(!showRecent) },
     { id: "clear", title: "清空筛选", keywords: "clear 重置 筛选", icon: RotateCcw, run: () => { clearWorkspaceFilters(); resetWorkspaceSearchInput(); } },
@@ -205,15 +209,16 @@ function CommandPaletteDialog({
     { id: "add-files", title: "添加文件", keywords: "import 导入 添加 文件", icon: FilePlus2, run: () => { void pickFilesToAdd().then((paths) => { if (paths) void onAddItems(paths); }); } },
     { id: "add-folders", title: "添加文件夹", keywords: "import 导入 添加 文件夹", icon: FolderPlus, run: () => { void pickFoldersToAdd().then((paths) => { if (paths) void onAddItems(paths); }); } },
     { id: "refresh", title: "刷新", keywords: "refresh 刷新 reload", icon: RefreshCw, run: () => { void onRefresh(); } },
-    { id: "settings", title: "打开设置", hint: "Ctrl+,", keywords: "settings 设置 偏好", icon: Settings2, run: onOpenSettings },
+    { id: "settings", title: "打开设置", hint: isMac ? "⌘+," : "Ctrl+,", keywords: "settings 设置 偏好", icon: Settings2, run: onOpenSettings },
     { id: "graph", title: "打开标签图谱", keywords: "graph 图谱 关系", icon: Tags, run: () => setTagGraphOpen(true) },
-    { id: "edit-tags", title: multiSelected ? "为选中项加入标签" : "管理选中项标签", hint: "Ctrl+T", keywords: "tag 标签 打标 批量", icon: Tags, run: () => {
+    { id: "edit-tags", title: multiSelected ? "为选中项加入标签" : "管理选中项标签", hint: isMac ? "⌘+T" : "Ctrl+T", keywords: "tag 标签 打标 批量", icon: Tags, run: () => {
       if (!requestEditItemTags(selectedIdsRef.current)) showToast("先选中要打标的对象", "info");
     } },
     { id: "shortcuts", title: "快捷键一览", hint: "?", keywords: "shortcut 快捷键 help", icon: Keyboard, run: () => setShortcutsHelpOpen(true) },
     { id: "about", title: "关于 TagLauncher", keywords: "about 关于 欢迎", icon: Info, run: onOpenAbout },
   ], [
     clearWorkspaceFilters,
+    isMac,
     multiSelected,
     onAddItems,
     onOpenAbout,

@@ -138,6 +138,48 @@ fn has_case_colliding_sibling(parent: &str, current_name: &str, new_name: &str) 
     })
 }
 
+/// 判定 `src` 与 `dst` 是否为「大小写不敏感卷上的同一个目录项仅改大小写」。
+/// 在 Unix 大小写敏感卷上，两个指向同一目标的符号链接或同一 inode 的两个硬链接也会共享 stat 身份，
+/// 因此必须用 `symlink_metadata`（lstat，不跟随链接）比对 `(dev, ino)` 并确认目录中仅有单个大小写匹配项。
+fn is_case_only_same_entry(parent: &str, src: &str, dst: &str, dst_name: &str) -> bool {
+    if src.to_lowercase() != dst.to_lowercase() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let _ = (parent, dst_name);
+        match (file_identity::get_identity(src), file_identity::get_identity(dst)) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(src_meta), Ok(dst_meta)) = (std::fs::symlink_metadata(src), std::fs::symlink_metadata(dst)) else {
+            return false;
+        };
+        if src_meta.dev() != dst_meta.dev() || src_meta.ino() != dst_meta.ino() {
+            return false;
+        }
+        let target_lower = dst_name.to_lowercase();
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return false;
+        };
+        let matching = entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|s| s.to_lowercase() == target_lower)
+            })
+            .take(2)
+            .count();
+        matching <= 1
+    }
+}
+
 /// 对象路径去掉末尾分隔符后，拆成（父目录前缀含分隔符, 当前名称）。
 fn split_parent(path: &str) -> Option<(&str, &str)> {
     let trimmed = path.trim_end_matches(['\\', '/']);
@@ -172,11 +214,7 @@ fn plan_one(
     // 目标已存在（含大小写敏感卷上的同目录大小写冲突兄弟项）且不是「同一个对象只改大小写」时记为被占用，
     // 由批内依赖解析决定能否执行。
     let target_occupied = if std::fs::symlink_metadata(&new_path).is_ok() {
-        !(old_path.to_lowercase() == new_path.to_lowercase()
-            && match (file_identity::get_identity(&old_path), file_identity::get_identity(&new_path)) {
-                (Some(a), Some(b)) => a == b,
-                _ => true,
-            })
+        !is_case_only_same_entry(parent, &old_path, &new_path, new_name)
     } else {
         has_case_colliding_sibling(parent, current, new_name)
     };
@@ -222,19 +260,16 @@ fn move_no_replace(src: &str, dst: &str) -> Result<(), u32> {
 fn move_no_replace(src: &str, dst: &str) -> Result<(), u32> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
+    // 先判定大小写不敏感卷（APFS / HFS+）上「单个目录项仅改大小写」，
+    // 避免 has_case_colliding_sibling 在 DB 大小写或 NFD 与磁盘目录项不同时与自身误撞，
+    // 同时防止大小写敏感卷上同目标符号链接/硬链接绕过防覆盖保护。
     if let (Some((parent, src_name)), Some((_, dst_name))) = (split_parent(src), split_parent(dst)) {
+        if src != dst && is_case_only_same_entry(parent, src, dst, dst_name) {
+            return std::fs::rename(src, dst)
+                .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO) as u32);
+        }
         if has_case_colliding_sibling(parent, src_name, dst_name) {
             return Err(libc::EEXIST as u32);
-        }
-    }
-    // 大小写不敏感文件系统（如默认 APFS / HFS+）下同一 inode 仅改大小写：
-    // RENAME_EXCL 会因大小写折叠命中自身而报 EEXIST，先核验确为同一文件后走标准原子 rename。
-    if src != dst && src.to_lowercase() == dst.to_lowercase() {
-        if let (Some(a), Some(b)) = (file_identity::get_identity(src), file_identity::get_identity(dst)) {
-            if a == b {
-                return std::fs::rename(src, dst)
-                    .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO) as u32);
-            }
         }
     }
     let src_c = CString::new(Path::new(src).as_os_str().as_bytes()).map_err(|_| libc::EINVAL as u32)?;
@@ -321,12 +356,28 @@ fn write_rename(conn: &mut rusqlite::Connection, p: &Planned) -> Result<(), Stri
         return Err("对象记录已变化".to_string());
     }
     if p.is_folder {
-        // 前缀后必须紧跟分隔符，避免误改 D:\ab 这类同名前缀的兄弟目录
-        let old_len = p.old_path.chars().count() as i64;
+        // 前缀后必须紧跟分隔符，避免误改 D:\ab 这类同名前缀的兄弟目录；同时兼容混合斜杠（/ 与 \）。
+        let old_norm = p.old_path.replace('/', "\\");
+        let old_len = old_norm.chars().count() as i64;
         tx.execute(
             "UPDATE items SET path = ?1 || substr(path, ?2 + 1) \
-             WHERE id != ?3 AND lower(substr(path, 1, ?2)) = lower(?4) AND substr(path, ?2 + 1, 1) IN ('\\', '/')",
-            params![p.new_path, old_len, p.id, p.old_path],
+             WHERE id != ?3 AND lower(substr(replace(path, '/', '\\'), 1, ?2)) = lower(?4) \
+               AND substr(replace(path, '/', '\\'), ?2 + 1, 1) = '\\'",
+            params![p.new_path, old_len, p.id, old_norm],
+        )
+        .map_err(|e| e.to_string())?;
+        // 同步更新关联到该文件夹或其子目录的文件柜 folder_path，避免改名后整柜变 missing。
+        tx.execute(
+            "UPDATE cabinets SET folder_path = CASE \
+                WHEN lower(rtrim(replace(folder_path, '/', '\\'), '\\')) = lower(?4) THEN ?1 \
+                ELSE ?1 || substr(folder_path, ?2 + 1) \
+             END \
+             WHERE folder_path IS NOT NULL AND ( \
+                lower(rtrim(replace(folder_path, '/', '\\'), '\\')) = lower(?4) OR \
+                (lower(substr(replace(folder_path, '/', '\\'), 1, ?2)) = lower(?4) \
+                 AND substr(replace(folder_path, '/', '\\'), ?2 + 1, 1) = '\\') \
+             )",
+            params![p.new_path, old_len, p.id, old_norm],
         )
         .map_err(|e| e.to_string())?;
     }

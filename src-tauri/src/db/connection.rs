@@ -24,8 +24,23 @@ pub struct Database {
     next_query_slot: AtomicUsize,
     /// 冷启动是否因干净退出哨兵跳过了同步 `PRAGMA quick_check`（跳过时在启动稳定后后台补检一次）
     skipped_boot_quick_check: AtomicBool,
+    /// 后台完整性巡检发现损坏时置位：退出收尾不再写入 `db.clean_shutdown = '1'`，迫使下次冷启动走同步自愈
+    corrupted: AtomicBool,
+    /// 在线整库覆盖 / 冻结刷盘期间临时禁止新开只读连接的引用计数，支持嵌套与并发重入
+    readers_paused: AtomicUsize,
     /// 是否已执行关闭收尾（阻止关闭期间重新打开只读连接或重复 checkpoint）
     shutting_down: AtomicBool,
+}
+
+/// 在作用域内暂停新建只读连接并关闭已打开的只读连接池，离开作用域自动恢复。
+pub struct ReaderPauseGuard<'a> {
+    db: &'a Database,
+}
+
+impl Drop for ReaderPauseGuard<'_> {
+    fn drop(&mut self) {
+        self.db.readers_paused.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Database {
@@ -39,6 +54,8 @@ impl Database {
             query_pool: std::array::from_fn(|_| Mutex::new(None)),
             next_query_slot: AtomicUsize::new(0),
             skipped_boot_quick_check: AtomicBool::new(skipped_quick_check),
+            corrupted: AtomicBool::new(false),
+            readers_paused: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
         };
         db.init()?;
@@ -77,7 +94,10 @@ impl Database {
     /// `PRAGMA quick_check` 会报错 `"unable to validate the inverted index ... attempt to write a readonly database"`，
     /// 故此处打开短生命周期的独立普通连接执行无写入校验（与 `validate_importable_db` 同口径），检毕即释放。
     pub fn verify_quick_check_readonly(&self) -> Result<(), String> {
-        if self.shutting_down.load(Ordering::Acquire) || super::writes_frozen() {
+        if self.shutting_down.load(Ordering::Acquire)
+            || super::writes_frozen()
+            || self.is_readers_paused()
+        {
             return Ok(());
         }
         let checker = Connection::open(&self.path)
@@ -89,6 +109,30 @@ impl Database {
             return Err(format!("后台数据库完整性校验异常: {:?}", res));
         }
         res.map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// 标记后台巡检检测到损坏：清除干净退出哨兵并阻止本次退出再写 `clean=1`，确保下次启动执行同步自愈。
+    pub fn mark_corrupted(&self) {
+        self.corrupted.store(true, Ordering::SeqCst);
+        if !super::writes_frozen() {
+            let conn = self.get_conn();
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, '0')",
+                [CLEAN_SHUTDOWN_META_KEY],
+            );
+        }
+    }
+
+    /// 临时禁止并排空全部只读连接（供在线整库覆盖与冻结刷盘独占使用，引用计数支持重入）。
+    pub fn pause_readers(&self) -> ReaderPauseGuard<'_> {
+        self.readers_paused.fetch_add(1, Ordering::SeqCst);
+        let guard = ReaderPauseGuard { db: self };
+        self.close_readers();
+        guard
+    }
+
+    fn is_readers_paused(&self) -> bool {
+        self.readers_paused.load(Ordering::Acquire) > 0
     }
 
     /// 显式关闭全部只读连接（`read` 版本探针 + 4 路 `query_pool`）：
@@ -124,10 +168,12 @@ impl Database {
             return;
         }
         let _ = conn.execute_batch("PRAGMA optimize; PRAGMA synchronous = FULL;");
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, '1')",
-            [CLEAN_SHUTDOWN_META_KEY],
-        );
+        if !self.corrupted.load(Ordering::Acquire) {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, '1')",
+                [CLEAN_SHUTDOWN_META_KEY],
+            );
+        }
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         // 收尾后拒绝迟到的后台写入，避免其在 clean=1 与 WAL 截断后再次改写实库。
         let _ = conn.execute_batch("PRAGMA query_only = ON;");
@@ -143,14 +189,16 @@ impl Database {
     /// 执行 `wal_checkpoint(TRUNCATE)` 刷入主文件，再置全局冻结标志与 `query_only = ON`——
     /// 即使在点击重启前遭遇断电或强杀，新导入/恢复的数据也已 100% 落入主库文件。
     pub fn freeze_writes(&self) {
-        self.close_readers();
+        let _pause = self.pause_readers();
         super::freeze_writes();
         let conn = self.get_conn();
         let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, '1')",
-            [CLEAN_SHUTDOWN_META_KEY],
-        );
+        if !self.corrupted.load(Ordering::Acquire) {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, '1')",
+                [CLEAN_SHUTDOWN_META_KEY],
+            );
+        }
         let _ = conn.execute_batch(
             "PRAGMA wal_checkpoint(TRUNCATE);
              PRAGMA query_only = ON;",
@@ -177,12 +225,12 @@ impl Database {
 
     /// 专用只读连接（保持单连接单调 `PRAGMA data_version` 语义）。
     pub fn read_conn(&self) -> Result<ReadConn<'_>, String> {
-        if self.shutting_down.load(Ordering::Acquire) {
-            return Err("数据库正在关闭".to_string());
+        if self.shutting_down.load(Ordering::Acquire) || self.is_readers_paused() {
+            return Err("数据库正在关闭或维护中".to_string());
         }
         let mut guard = self.read.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.shutting_down.load(Ordering::Acquire) {
-            return Err("数据库正在关闭".to_string());
+        if self.shutting_down.load(Ordering::Acquire) || self.is_readers_paused() {
+            return Err("数据库正在关闭或维护中".to_string());
         }
         if guard.is_none() {
             *guard = Some(open_read_only(&self.path).map_err(|e| format!("打开只读连接失败：{e}"))?);
@@ -192,15 +240,15 @@ impl Database {
 
     /// 4 路并发只读查询连接池：优先抢占空闲槽位，彻底避免读命令被后台写事务或慢查询串行阻塞。
     pub fn query_conn(&self) -> Result<ReadConn<'_>, String> {
-        if self.shutting_down.load(Ordering::Acquire) {
-            return Err("数据库正在关闭".to_string());
+        if self.shutting_down.load(Ordering::Acquire) || self.is_readers_paused() {
+            return Err("数据库正在关闭或维护中".to_string());
         }
         let start = self.next_query_slot.fetch_add(1, Ordering::Relaxed);
         for offset in 0..QUERY_POOL_SIZE {
             let idx = (start + offset) % QUERY_POOL_SIZE;
             if let Ok(mut guard) = self.query_pool[idx].try_lock() {
-                if self.shutting_down.load(Ordering::Acquire) {
-                    return Err("数据库正在关闭".to_string());
+                if self.shutting_down.load(Ordering::Acquire) || self.is_readers_paused() {
+                    return Err("数据库正在关闭或维护中".to_string());
                 }
                 if guard.is_none() {
                     *guard = Some(
@@ -214,8 +262,8 @@ impl Database {
         let mut guard = self.query_pool[idx]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.shutting_down.load(Ordering::Acquire) {
-            return Err("数据库正在关闭".to_string());
+        if self.shutting_down.load(Ordering::Acquire) || self.is_readers_paused() {
+            return Err("数据库正在关闭或维护中".to_string());
         }
         if guard.is_none() {
             *guard =
@@ -314,7 +362,17 @@ fn open_or_recover(path: &Path) -> Result<(Connection, bool), rusqlite::Error> {
     recover_from_safety_backup(path);
     let conn = Connection::open(path)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
-    Ok((conn, false))
+    let recheck = conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0));
+    if is_corruption(&recheck) {
+        return Err(match recheck {
+            Err(e) => e,
+            Ok(detail) => rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some(format!("数据库损坏且未能自愈：{detail}")),
+            ),
+        });
+    }
+    recheck.map(|_| (conn, false))
 }
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -706,6 +764,52 @@ mod tests {
         }
     }
 
+    struct WriteLockGuard {
+        release_tx: Option<std::sync::mpsc::Sender<()>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WriteLockGuard {
+        fn release(mut self) {
+            if let Some(tx) = self.release_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.handle.take() {
+                handle.join().unwrap();
+            }
+        }
+    }
+
+    impl Drop for WriteLockGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.release_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// 持有 WAL 写锁直到调用方显式释放（消除 SQLite 多次 usleep 定时器合并导致固定时长提前解锁的竞态）。
+    fn hold_write_lock_until_released(path: &Path) -> WriteLockGuard {
+        let path = path.to_path_buf();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            conn.execute_batch("COMMIT").unwrap();
+        });
+        locked_rx.recv().unwrap();
+        WriteLockGuard {
+            release_tx: Some(release_tx),
+            handle: Some(handle),
+        }
+    }
+
     fn hold_write_lock(path: &Path, hold: Duration) -> std::thread::JoinHandle<()> {
         let path = path.to_path_buf();
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
@@ -757,14 +861,14 @@ mod tests {
             backups.join("taglauncher_pre_import_20260101_000000_000.db"),
         )
         .unwrap();
-        let holder = hold_write_lock(&live, BUSY_TIMEOUT + Duration::from_secs(2));
+        let holder = hold_write_lock_until_released(&live);
 
         let err = match Database::new(&live) {
             Ok(_) => panic!("持锁超过等待上限时应报错"),
             Err(e) => e,
         };
         assert!(is_lock_error(&err), "应为锁错误: {err}");
-        holder.join().unwrap();
+        holder.release();
         let renamed = std::fs::read_dir(&base).unwrap().flatten().any(|e| {
             e.file_name()
                 .to_string_lossy()
@@ -801,5 +905,34 @@ mod tests {
         assert!(latest_healthy_recovery_backup(&dir).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_readers_refcounts_nested_guards() {
+        let (base, live) = seeded_db("tl_pause_refcount");
+        let db = Database::new(&live).expect("open db");
+        assert!(db.read_conn().is_ok());
+        assert!(db.query_conn().is_ok());
+
+        let g1 = db.pause_readers();
+        assert!(db.read_conn().is_err());
+        assert!(db.query_conn().is_err());
+
+        {
+            let _g2 = db.pause_readers();
+            assert!(db.read_conn().is_err());
+            assert!(db.query_conn().is_err());
+        }
+        // 内层守卫释放后，外层仍持有暂停计数，只读连接必须继续保持暂停
+        assert!(db.read_conn().is_err());
+        assert!(db.query_conn().is_err());
+
+        drop(g1);
+        // 全部守卫释放后恢复正常查询
+        assert!(db.read_conn().is_ok());
+        assert!(db.query_conn().is_ok());
+
+        db.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -712,18 +712,25 @@ fn apply(app: &AppHandle) {
     if crate::lifecycle::is_shutting_down() {
         return;
     }
-    let (hwnd, creating) = {
-        let s = lock();
-        (s.hwnd, s.creating)
-    };
-    if hwnd == 0 {
-        if creating || !lock().visible {
-            return;
+    let hwnd_to_sync = {
+        let mut s = lock();
+        if s.hwnd == 0 {
+            if s.creating || !s.visible {
+                return;
+            }
+            s.creating = true;
+            0
+        } else {
+            s.hwnd
         }
-        lock().creating = true;
+    };
+    if hwnd_to_sync == 0 {
         let _ = APP.set(app.clone());
-        let handle = app.clone();
-        let _ = app.run_on_main_thread(move || {
+        if app.run_on_main_thread(move || {
+            if crate::lifecycle::is_shutting_down() {
+                lock().creating = false;
+                return;
+            }
             let h = win::create();
             {
                 let mut s = lock();
@@ -731,12 +738,24 @@ fn apply(app: &AppHandle) {
                 s.creating = false;
             }
             if h != 0 {
-                apply(&handle);
+                win::sync(h);
             }
-        });
+        }).is_err() {
+            lock().creating = false;
+        }
         return;
     }
-    win::sync(hwnd);
+    // 统一在 UI 主线程执行 Win32 UpdateLayeredWindow / D2D 绘制，避免临时后台线程 COM/D2D 泄漏及并发竞态
+    if crate::quick::current_thread_is_ui() {
+        win::sync(hwnd_to_sync);
+    } else {
+        let _ = app.run_on_main_thread(move || {
+            let cur = lock().hwnd;
+            if cur != 0 && !crate::lifecycle::is_shutting_down() {
+                win::sync(cur);
+            }
+        });
+    }
 }
 
 #[cfg(not(windows))]

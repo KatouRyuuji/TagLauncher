@@ -15,7 +15,7 @@ import { useAppStore } from "../stores/appStore";
 import { useModItemSlots } from "../hooks/useModItemSlots";
 import { SearchHighlightText } from "./SearchHighlightText";
 import { ItemNoteIcon } from "./ItemNoteIcon";
-import type { Cabinet, ItemWithTags, Tag } from "../types";
+import type { AddNewTagResult, Cabinet, ItemWithTags, Tag } from "../types";
 import type { ItemSlotDescriptor } from "../lib/modItemSlotRegistry";
 import type { ListDensity } from "../lib/itemQuery";
 
@@ -28,6 +28,10 @@ export interface ContextSelectionInfo {
   paths: string[];
   /** 多选收藏目标态：有未收藏项则为 true（与 Ctrl+D 同口径） */
   favoriteTarget: boolean;
+  /** 分页视图下按完整选中 ID 异步补全并切换收藏（避免未取齐时误判为全部取消收藏） */
+  onToggleFavorite?: () => void;
+  /** 分页视图下按完整选中 ID 异步补全并复制路径（避免大批量未取齐时漏复制） */
+  onCopyPaths?: () => void;
 }
 
 /** 列表/网格容器层统一读取并下发的工作台 UI 快照，免除每张虚拟化卡片重复挂载 6 个外部 store 订阅 */
@@ -47,7 +51,7 @@ export interface ItemCardProps {
   currentCabinetId: number | null;
   onLaunch: () => void;
   onRemoveTagFromItem: (itemId: number, tagId: number) => Promise<void>;
-  onAddNewTagToItem: (itemId: number, tagName: string, baseTagIds?: number[]) => Promise<number[]>;
+  onAddNewTagToItem: (itemId: number, tagName: string, baseTagIds?: number[]) => Promise<AddNewTagResult>;
   onRecycleNewTags?: (tagIds: number[]) => Promise<void>;
   onSetTags: (itemId: number, tagIds: number[]) => Promise<void>;
   onToggleFavorite: () => void;
@@ -188,7 +192,7 @@ function ItemCardBody({
   });
   const handleCardBodyPointerDown = (event: React.PointerEvent<HTMLElement>) => {
     const target = event.target;
-    if (!(target instanceof HTMLElement)) return;
+    if (!(target instanceof Element)) return;
     if (target.closest("button,a,input,select,textarea,kbd,[role='button'],[data-tag-drag],[data-item-drag]")) return;
     handleItemHandlePointerDown(event);
   };

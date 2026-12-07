@@ -34,7 +34,7 @@ function hostTriple() {
   if (process.platform === 'linux') {
     return process.arch === 'arm64' ? 'aarch64-unknown-linux-gnu' : 'x86_64-unknown-linux-gnu';
   }
-  return 'x86_64-pc-windows-msvc';
+  return process.arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc';
 }
 
 const triple = target || hostTriple();

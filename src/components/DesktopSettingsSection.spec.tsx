@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DesktopSettings } from "../lib/desktopShortcut";
 
 const desktop = vi.hoisted(() => ({
@@ -70,12 +70,26 @@ import { DesktopSettingsSection } from "./DesktopSettingsSection";
 import { useAppStore } from "../stores/appStore";
 
 const value = () => screen.getByTestId("hotkey-value-toggle_main");
+const originalPlatform = Object.getOwnPropertyDescriptor(window.navigator, "platform");
+
+function setMockPlatform(platform: string) {
+  Object.defineProperty(window.navigator, "platform", { value: platform, configurable: true });
+}
 
 describe("桌面驻留设置", () => {
   beforeEach(() => {
+    setMockPlatform("Win32");
     desktop.state = fresh();
     desktop.failNext = null;
     vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    if (originalPlatform) {
+      Object.defineProperty(window.navigator, "platform", originalPlatform);
+    } else {
+      setMockPlatform("");
+    }
   });
 
   it("默认未启用快捷键、关闭即退出、全屏忽略默认开", async () => {
@@ -164,6 +178,16 @@ describe("桌面驻留设置", () => {
     act(() => desktop.emit?.(fresh({ closeAction: "tray" }, "Ctrl+Alt+KeyT")));
     await waitFor(() => expect(value()).toHaveTextContent("Ctrl + Alt + T"));
     expect(screen.getByRole("radio", { name: /最小化到托盘/ })).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("macOS 下展示 ⌃ Ctrl / ⌥ Option / ⌘ Cmd 修饰符与访达提示", async () => {
+    setMockPlatform("MacIntel");
+    desktop.state = fresh({}, "Ctrl+Alt+KeyK");
+    desktop.state.hotkeys.push({ action: "collect_selection", label: "收纳访达选中项", accelerator: null, error: null });
+    render(<DesktopSettingsSection />);
+    await waitFor(() => expect(value()).toHaveTextContent("⌃ Ctrl + ⌥ Option + K"));
+    expect(screen.getByTestId("hotkey-hint-collect_selection")).toHaveTextContent("在访达中选中文件后按下");
+    expect(screen.getByText(/需包含 ⌘ Cmd、⌥ Option 或 ⌃ Ctrl/)).toBeInTheDocument();
   });
 
   it("钉住视图：默认关、未选来源不能开；选柜后可开，切到边缘抽屉出现贴边选项", async () => {

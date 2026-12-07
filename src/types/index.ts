@@ -55,6 +55,8 @@ export interface TagRelation {
   childId: number;
 }
 
+export type AddNewTagResult = number[] | { tagIds: number[]; createdTagId?: number };
+
 export interface ItemWithTags extends Item {
   tags: Tag[];
 }
@@ -72,7 +74,7 @@ export interface ItemViewProps {
   onSetTags: (itemId: number, tagIds: number[]) => Promise<void>;
   onSetManyTags: (changes: Array<{ itemId: number; tagIds: number[] }>) => Promise<void>;
   onRemoveTagFromItem: (itemId: number, tagId: number) => Promise<void>;
-  onAddNewTagToItem: (itemId: number, tagName: string, baseTagIds?: number[]) => Promise<number[]>;
+  onAddNewTagToItem: (itemId: number, tagName: string, baseTagIds?: number[]) => Promise<AddNewTagResult>;
   /** 回收标签编辑器取消时未落库的新建空标签（避免点取消却已写入 DB 的残留） */
   onRecycleNewTags?: (tagIds: number[]) => Promise<void>;
   onToggleFavorite: (id: number) => Promise<void>;

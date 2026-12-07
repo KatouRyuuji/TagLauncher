@@ -72,7 +72,7 @@ def test_password_not_echoed_and_clear(app, dav):
 def test_auto_cloud_backup_on_startup(app, dav):
     set_cfg(app, dav, auto=True)
     app.reload_page()  # 重新挂载前端 → 启动期维护再跑一次（15s 后）
-    t0 = time.monotonic()
+    t0 = app.page_loaded_at
     app.wait_toast("已自动备份到云端", timeout=40)
     assert time.monotonic() - t0 >= 10, "自动云备份应延迟约 15s"
     assert any(r.method == "PUT" for r in dav.requests)

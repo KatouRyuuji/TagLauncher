@@ -881,12 +881,14 @@ fn after_hidden(app: &AppHandle) {
     let _ = std::thread::Builder::new()
         .name("tl-quick-lowmem".into())
         .spawn(move || {
-            std::thread::sleep(delay);
+            if !crate::lifecycle::sleep_or_shutdown(delay) {
+                return;
+            }
             if VISIBILITY_GEN.load(Ordering::SeqCst) != gen {
                 return; // 期间唤出或再次隐藏过，由新的计时负责
             }
-            if let Some(w) = quick_window(&app) {
-                if !w.is_visible().unwrap_or(true) {
+            if !INTENDED_VISIBLE.load(Ordering::SeqCst) {
+                if let Some(w) = quick_window(&app) {
                     set_memory_level(&w, true);
                 }
             }

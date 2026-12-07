@@ -167,6 +167,8 @@ const RESERVED_THEME_IDS: &[&str] = &[
     "6c309a70-ec6a-4429-8299-c4cde7c0ffcc",
     "5298ac16-455f-42f8-8bc8-e9b03ee0fdbf",
     "cfaadcb4-7e85-460c-a8fe-52e848959719",
+    "f04d4499-959f-4e56-859d-3e84764e325d",
+    "2db7495f-f5a6-43a8-b826-267170dc74f3",
     // 迁移仍会改写的停用字符串 id
     "sakura",
     "light",
@@ -470,19 +472,34 @@ fn validate_theme_contract(theme: &ThemeDefinition) -> Vec<ThemeValidationIssue>
 }
 
 fn sanitize_theme_file_stem(id: &str) -> String {
+    let mut stripped = false;
     let sanitized: String = id
         .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
                 ch
             } else {
+                stripped = true;
                 '-'
             }
         })
         .collect();
     let trimmed = sanitized.trim_matches('-');
     if trimmed.is_empty() {
-        "theme".to_string()
+        // 非 ASCII 主题 ID（如中文 ID）附加稳定短哈希，避免不同主题互相覆盖 theme.json
+        let mut h: u32 = 2166136261;
+        for b in id.as_bytes() {
+            h ^= *b as u32;
+            h = h.wrapping_mul(16777619);
+        }
+        format!("theme-{h:08x}")
+    } else if stripped {
+        let mut h: u32 = 2166136261;
+        for b in id.as_bytes() {
+            h ^= *b as u32;
+            h = h.wrapping_mul(16777619);
+        }
+        format!("{trimmed}-{h:08x}")
     } else {
         trimmed.to_string()
     }

@@ -88,7 +88,7 @@ function ItemRowBody({
   });
   const handleRowBodyPointerDown = (event: React.PointerEvent<HTMLElement>) => {
     const target = event.target;
-    if (!(target instanceof HTMLElement)) return;
+    if (!(target instanceof Element)) return;
     if (target.closest("button,a,input,select,textarea,kbd,[role='button'],[data-tag-drag],[data-item-drag]")) return;
     handleItemHandlePointerDown(event);
   };

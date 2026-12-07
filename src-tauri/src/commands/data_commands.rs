@@ -70,6 +70,38 @@ pub fn get_data_directory_info(app: tauri::AppHandle) -> Result<DataDirectoryInf
 /// 返回后需要重启应用才能生效。
 /// migrate=true 时会整库快照到新目录（阻塞），故用 (async) 放到工作线程；
 /// DB 锁只在同步的 snapshot_live_db 小段内持有并随即释放，无跨 await 持锁。
+/// 跨平台等价路径判定：兼容大小写、斜杠方向与 macOS `/var` ↔ `/private/var` 符号链接。
+fn paths_equivalent(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    let norm = |p: &Path| -> String {
+        let base = if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+            if let Ok(cp) = std::fs::canonicalize(parent) {
+                cp.join(name)
+            } else {
+                p.to_path_buf()
+            }
+        } else {
+            p.to_path_buf()
+        };
+        let s = base.to_string_lossy().replace('/', "\\");
+        let trimmed = s.trim_end_matches('\\');
+        if trimmed.ends_with(':') || trimmed.is_empty() {
+            s
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    if cfg!(any(windows, target_os = "macos")) {
+        na.eq_ignore_ascii_case(&nb)
+    } else {
+        na == nb
+    }
+}
+
 #[tauri::command(async)]
 pub fn set_data_directory(
     app: tauri::AppHandle,
@@ -90,7 +122,7 @@ pub fn set_data_directory(
     } else {
         paths.root_dir.join(raw_dir)
     };
-    if new_dir == paths.save_dir {
+    if paths_equivalent(&new_dir, &paths.save_dir) {
         return Err("目标目录与当前数据目录相同".to_string());
     }
 
@@ -137,7 +169,7 @@ pub fn set_data_directory(
 
     // 默认目录则清除重定向文件，否则写入
     let default_dir = path_service::default_save_dir(&paths.root_dir);
-    let redirect = if new_dir == default_dir { None } else { Some(new_dir.as_path()) };
+    let redirect = if paths_equivalent(&new_dir, &default_dir) { None } else { Some(new_dir.as_path()) };
     path_service::write_data_dir_redirect(&paths.root_dir, redirect)?;
     // 重定向已生效：重启前对当前（旧）库的写入都会随重启丢失，冻结写入
     db.freeze_writes();
@@ -243,9 +275,10 @@ pub fn export_data(
     if target.as_os_str().is_empty() {
         return Err("导出路径不能为空".to_string());
     }
-    // 防御：目标就是实库自身时，Backup 自拷贝会静默"成功"（no-op），误导用户以为导出了数据。
+    // 防御：目标就是实库自身时，Backup 自拷贝会静默"成功"（no-op），误导用户以为导出了数据；
+    // macOS 上原子 rename 覆盖实库更会丢失脱敏前的本机凭据与后续写入。
     let live_path = path_service::resolve_app_paths(&app)?.save_dir.join(DB_FILE_NAME);
-    if target == live_path {
+    if paths_equivalent(&target, &live_path) {
         return Err("导出目标不能是当前正在使用的数据库文件".to_string());
     }
     export_sanitized_db(&db, &target)
@@ -299,7 +332,7 @@ pub fn import_data(
     // 防御：来源就是实库自身时，"先快照安全备份 → 再覆盖实库"会变成自己灌自己（no-op），
     // 用户以为导入了数据其实什么都没发生（与 export 侧的自身防御同理）。
     let live_path = path_service::resolve_app_paths(&app)?.save_dir.join(DB_FILE_NAME);
-    if source == live_path {
+    if paths_equivalent(&source, &live_path) {
         return Err("导入来源不能是当前正在使用的数据库文件".to_string());
     }
 
@@ -525,9 +558,9 @@ pub fn strip_sensitive_keys(db_file: &Path) -> Result<(), String> {
 /// 只在内部短暂持有 db 锁，调用方保证前后不重叠持锁。
 /// pub 以便集成测试验证导入覆盖与"从安全备份回滚"这一原语。
 pub fn overwrite_live_from(db: &Database, source: &Path) -> Result<(), String> {
-    // 整库覆盖前先排空并关闭本实例全部只读连接（释放 256MB mmap 与 WAL 共享读游标），
-    // 避免覆盖页与只读池内存映射冲突。
-    db.close_readers();
+    // 整库覆盖期间暂停并排空本实例全部只读连接（释放 256MB mmap 与 WAL 共享读游标），
+    // 避免覆盖页与只读池内存映射冲突，且防止覆盖途中被后台轮询重新打开。
+    let _pause = db.pause_readers();
     let src_conn = Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("无法打开来源数据库: {}", e))?;
     let mut live = db.get_conn();

@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { open as dialogOpen, save } from "@tauri-apps/plugin-dialog";
-import { open as shellOpen } from "@tauri-apps/plugin-shell";
 import * as db from "../lib/db";
 import { IgnoredPathsButton } from "./IgnoredPathsButton";
 import type { DataDirectoryInfo } from "../lib/db";
@@ -122,7 +121,7 @@ export function DataSettingsSection() {
     });
 
   const openBackupsDir = () => {
-    if (info?.backupsDir) void shellOpen(info.backupsDir).catch(() => showToast("打开目录失败", "error"));
+    if (info?.backupsDir) void db.openInExplorer(info.backupsDir).catch(() => showToast("打开目录失败", "error"));
   };
 
   return (

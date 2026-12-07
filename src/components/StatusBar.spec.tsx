@@ -5,9 +5,10 @@
 // 状态栏应显示"搜索中…"指示，提示当前计数对应的还是上一次搜索词。
 // ============================================================================
 
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StatusBar } from "./StatusBar";
+import * as db from "../lib/db";
 import { useAppStore } from "../stores/appStore";
 import type { ItemWithTags } from "../types";
 
@@ -221,6 +222,51 @@ describe("StatusBar 失效对象找回", () => {
       });
     } finally {
       window.removeEventListener("taglauncher-toast", listener);
+    }
+  });
+});
+
+describe("StatusBar 监视状态轮询与隐藏态降频", () => {
+  it("页面隐藏时暂停 4s 轮询，恢复可见时立即刷新并恢复轮询", () => {
+    vi.useFakeTimers();
+    const origHidden = Object.getOwnPropertyDescriptor(document, "hidden");
+    const spy = vi.spyOn(db, "getFolderWatchStatus").mockResolvedValue({
+      masterEnabled: true,
+      activeCount: 0,
+      watchedItemIds: [],
+    });
+    const setHidden = (hidden: boolean) => {
+      Object.defineProperty(document, "hidden", { value: hidden, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    try {
+      Object.defineProperty(document, "hidden", { value: false, configurable: true });
+      const { unmount } = renderStatusBar();
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(4000);
+      expect(spy).toHaveBeenCalledTimes(2);
+
+      // 收到托盘 / 最小化隐藏：停止轮询，不再触发后台 IPC
+      setHidden(true);
+      vi.advanceTimersByTime(20000);
+      expect(spy).toHaveBeenCalledTimes(2);
+
+      // 恢复可见：立即刷新一次并恢复 4s 轮询
+      setHidden(false);
+      expect(spy).toHaveBeenCalledTimes(3);
+      vi.advanceTimersByTime(4000);
+      expect(spy).toHaveBeenCalledTimes(4);
+
+      unmount();
+    } finally {
+      spy.mockRestore();
+      if (origHidden) {
+        Object.defineProperty(document, "hidden", origHidden);
+      } else {
+        Object.defineProperty(document, "hidden", { value: false, configurable: true });
+      }
+      vi.useRealTimers();
     }
   });
 });

@@ -14,11 +14,11 @@ from harness import files
 from harness.app import wait_until
 
 
-def shell_paths(app):
+def explorer_paths(app):
     out = []
-    for c in app.calls("plugin:shell|open"):
+    for c in app.calls("open_in_explorer"):
         a = c.get("args") or {}
-        out.append(a.get("path") or a.get("url") or str(a))
+        out.append(a.get("path") or str(a))
     return out
 
 
@@ -26,9 +26,9 @@ def shell_paths(app):
 def test_open_backups_dir_ipc(app, sandbox):
     dlg = app.open_settings("数据管理")
     dlg.get_by_role("button", name="打开备份目录").click()
-    got = app.wait_ipc("plugin:shell|open")
+    got = app.wait_ipc("open_in_explorer")
     assert all(c.get("stubbed") for c in got), "不应真的拉起资源管理器"
-    p = Path(shell_paths(app)[-1])
+    p = Path(explorer_paths(app)[-1])
     assert p.resolve() == (sandbox.save_dir / "Backups").resolve(), p
 
 

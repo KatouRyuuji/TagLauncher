@@ -145,8 +145,8 @@ export function useTheme() {
   );
 
   const currentTheme = useMemo(
-    () => findTheme(currentThemeId) ?? getDefaultTheme(),
-    [currentThemeId, findTheme],
+    () => availableThemes.find((theme) => theme.id === currentThemeId) ?? findTheme(currentThemeId) ?? getDefaultTheme(),
+    [availableThemes, currentThemeId, findTheme],
   );
 
   const applyAndBroadcast = useCallback((theme: ThemeDefinition) => {
@@ -221,6 +221,7 @@ export function useTheme() {
         applyAndBroadcast(desiredTheme);
       } else if (currentThemeId === desired) {
         const fallback = getDefaultTheme();
+        desiredThemeIdRef.current = fallback.id;
         setCurrentThemeId(fallback.id);
         applyAndBroadcast(fallback);
         void db.setCurrentTheme(fallback.id).catch(() => {});

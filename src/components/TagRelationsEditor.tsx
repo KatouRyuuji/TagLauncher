@@ -11,7 +11,7 @@ import { DialogHeader } from "./DialogHeader";
 import { ancestorsOf } from "../lib/tagGraph";
 import { descendantIds } from "../lib/tagHierarchyDrag";
 import { flattenTagTree } from "../lib/tagTree";
-import { compareNames } from "../lib/itemQuery";
+import { compareNames, isImeKeyboardEvent } from "../lib/itemQuery";
 import { findTagByNameInsensitive } from "../lib/tagNames";
 import { pickRandomTagColor } from "../lib/tagColors";
 import { useTagItems } from "../hooks/useTagItems";
@@ -95,6 +95,7 @@ export function TagRelationsEditor({ tags, dataEpoch, onAddRelation, onRemoveRel
   useEscapeKey(onClose);
   const contentRef = useFocusTrap<HTMLDivElement>({ active: true, autoFocus: initialTarget == null });
   const childInputRef = useRef<HTMLInputElement>(null);
+  const childComposingRef = useRef(false);
   const focusedRowRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (initialTarget == null) return;
@@ -165,6 +166,7 @@ export function TagRelationsEditor({ tags, dataEpoch, onAddRelation, onRemoveRel
   const [childName, setChildName] = useState("");
 
   useEffect(() => {
+    childComposingRef.current = false;
     setChildName("");
     setChildFilter("");
     setAppliedChildFilter("");
@@ -409,6 +411,7 @@ export function TagRelationsEditor({ tags, dataEpoch, onAddRelation, onRemoveRel
                     className="mt-2 flex gap-2"
                     onSubmit={(event) => {
                       event.preventDefault();
+                      if (childComposingRef.current) return;
                       void submitNewChild();
                     }}
                   >
@@ -417,6 +420,14 @@ export function TagRelationsEditor({ tags, dataEpoch, onAddRelation, onRemoveRel
                       type="text"
                       value={childName}
                       onChange={(event) => setChildName(event.target.value)}
+                      onCompositionStart={() => { childComposingRef.current = true; }}
+                      onCompositionEnd={() => { childComposingRef.current = false; }}
+                      onBlur={() => { childComposingRef.current = false; }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && isImeKeyboardEvent(event)) {
+                          event.preventDefault();
+                        }
+                      }}
                       placeholder="新建或复用同名标签"
                       aria-label="新建子标签"
                       disabled={busy}

@@ -52,6 +52,7 @@ export function StatusBar({
 
   useEffect(() => {
     let alive = true;
+    let timer: number | null = null;
     const load = () => {
       void db.getFolderWatchStatus()
         .then((status) => {
@@ -59,11 +60,32 @@ export function StatusBar({
         })
         .catch(() => {});
     };
-    load();
-    const timer = window.setInterval(load, 4000);
+    const stopPolling = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startPolling = () => {
+      if (timer === null) {
+        timer = window.setInterval(load, 4000);
+      }
+    };
+    const syncVisibility = () => {
+      if (document.hidden) {
+        // 主窗收到托盘/最小化时停止轮询，避免后台 WebView2 持续 IPC 唤醒拉高空闲 CPU
+        stopPolling();
+      } else {
+        load();
+        startPolling();
+      }
+    };
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      stopPolling();
+      document.removeEventListener("visibilitychange", syncVisibility);
     };
   }, []);
 

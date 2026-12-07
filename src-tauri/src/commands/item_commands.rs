@@ -46,8 +46,7 @@ pub fn remove_items_and_files(
     db: State<Database>,
     ids: Vec<i64>,
 ) -> Result<item_service::RemoveItemsAndFilesResult, String> {
-    let conn = db.get_conn();
-    item_service::remove_items_and_files(&conn, &ids)
+    item_service::remove_items_and_files_db(&db, &ids)
 }
 
 /// 导入前区分文件与文件夹，供「加文件夹本身 / 展开夹内文件」对话框使用。

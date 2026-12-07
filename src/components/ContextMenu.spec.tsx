@@ -28,6 +28,19 @@ vi.stubGlobal("ResizeObserver", class {
 
 const item: ItemWithTags = { id: 5, name: "旧名称.exe", path: "D:/旧名称.exe", type: "exe", created_at: "2026-01-01", is_favorite: false, tags: [] };
 const noop = vi.fn(async () => {});
+const originalPlatform = Object.getOwnPropertyDescriptor(window.navigator, "platform");
+
+function setMockPlatform(value: string) {
+  Object.defineProperty(window.navigator, "platform", { value, configurable: true });
+}
+
+function restorePlatform() {
+  if (originalPlatform) {
+    Object.defineProperty(window.navigator, "platform", originalPlatform);
+  } else {
+    setMockPlatform("");
+  }
+}
 
 function renderMenu(onClose = vi.fn(), target: ItemWithTags = item) {
   render(
@@ -155,17 +168,28 @@ describe("关联柜内的文件夹", () => {
   const folder: ItemWithTags = { id: 8, name: "Sub", path: "D:\\Photos\\Sub", type: "folder", created_at: "2026-01-01", is_favorite: false, tags: [] };
 
   beforeEach(() => {
+    setMockPlatform("Win32");
     useAppStore.setState({
       cabinets: [{ id: 1, name: "照片", color: "#fff", created_at: "2026-10-10", folder_path: "D:\\Photos", folder_truncated: false, folder_state: "ok" }],
       selectedCabinetId: 1,
     });
   });
-  afterEach(() => useAppStore.setState({ cabinets: [], selectedCabinetId: null }));
+  afterEach(() => {
+    restorePlatform();
+    useAppStore.setState({ cabinets: [], selectedCabinetId: null });
+  });
 
   it("「打开」改为进入此文件夹，另可在资源管理器中打开", async () => {
     renderMenu(vi.fn(), folder);
     expect(screen.getByRole("menuitem", { name: /进入此文件夹/ })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("menuitem", { name: /在资源管理器中打开/ }));
+    expect(db.openInExplorer).toHaveBeenCalledWith("D:\\Photos\\Sub");
+  });
+
+  it("macOS 下关联柜内文件夹显示「在访达中打开」", async () => {
+    setMockPlatform("MacIntel");
+    renderMenu(vi.fn(), folder);
+    await userEvent.click(screen.getByRole("menuitem", { name: /在访达中打开/ }));
     expect(db.openInExplorer).toHaveBeenCalledWith("D:\\Photos\\Sub");
   });
 });
@@ -300,7 +324,11 @@ describe("文件夹监视菜单项：状态读回前不显示错误状态", () =
 });
 
 describe("右键「复制文件」与「打开方式…」", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    setMockPlatform("Win32");
+    vi.clearAllMocks();
+  });
+  afterEach(() => restorePlatform());
 
   it("单个文件：复制文件按 id 放入剪贴板并提示；打开方式调用系统对话框", async () => {
     const onClose = renderMenu();
@@ -311,6 +339,13 @@ describe("右键「复制文件」与「打开方式…」", () => {
     renderMenu();
     await userEvent.click(screen.getAllByRole("menuitem", { name: "打开方式…" })[0]);
     expect(db.openWithDialog).toHaveBeenCalledWith(5);
+  });
+
+  it("macOS 下单个文件复制提示指向访达", async () => {
+    setMockPlatform("MacIntel");
+    renderMenu();
+    await userEvent.click(screen.getByRole("menuitem", { name: "复制文件" }));
+    await waitFor(() => expect(showToast).toHaveBeenCalledWith("已复制文件，可粘贴到访达或聊天窗口", "success"));
   });
 
   it("多选：复制整个选中集的文件，部分丢失时警告；不显示打开方式", async () => {

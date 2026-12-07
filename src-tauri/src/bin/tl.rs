@@ -311,9 +311,17 @@ fn run(args: CliArgs) -> Result<(), String> {
                 CabinetCmd::Move { id, parent } => {
                     let conn = db.get_conn();
                     cabinet_service::set_cabinet_parent(&conn, id, parent)?;
-                    match parent {
-                        Some(p) => println!("已把文件柜 #{id} 移到 #{p} 下"),
-                        None => println!("已把文件柜 #{id} 移到顶层"),
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({ "id": id, "parentId": parent }))
+                                .map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        match parent {
+                            Some(p) => println!("已把文件柜 #{id} 移到 #{p} 下"),
+                            None => println!("已把文件柜 #{id} 移到顶层"),
+                        }
                     }
                 }
             }

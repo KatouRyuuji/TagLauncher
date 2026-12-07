@@ -452,11 +452,16 @@ fn add_one_with_meta(conn: &Connection, meta: &AddFileMeta) -> Result<(Item, boo
                 _ => false,
             };
             if conflict {
-                // 区分「克隆盘异文件」与「同文件被编辑后移动/改名」（file_id 不变、签名变化）：
-                // - 既有记录的 path 仍存在 → 那里确有另一个文件（克隆盘撞车）→ 降级无身份插入；
-                // - 既有记录的 path 已不存在 → 大概率同一文件被移动且编辑 → 更新既有记录到
-                //   最新位置并刷新签名，否则会产生"旧记录+新记录"双份且下一轮对账撞唯一索引。
-                if Path::new(&existing_path).exists() {
+                // 先区分「同一路径原地编辑」（file_id 与路径都未变，仅文件内容被改写）与「克隆盘异文件」：
+                // - 同一路径 → 原地编辑，直接刷新既有记录签名；
+                // - 不同路径且既有记录 path 仍存在 → 克隆盘撞车 → 降级无身份插入；
+                // - 既有记录 path 已不存在 → 同一文件被移动且编辑 → 更新既有记录位置并刷新签名。
+                let same_path = if cfg!(any(windows, target_os = "macos")) {
+                    existing_path.replace('/', "\\").eq_ignore_ascii_case(&path.replace('/', "\\"))
+                } else {
+                    existing_path == path
+                };
+                if !same_path && Path::new(&existing_path).exists() {
                     effective_identity = None;
                 } else {
                     // 路径/名称刷新时同步用 detect_type 重算 type：改名/移动可能改变扩展名，
@@ -889,6 +894,98 @@ pub struct RemoveFileFailure {
     pub error: String,
 }
 
+/// 先在短锁内读取待回收对象路径，锁外执行系统回收站操作，最后再持短锁删除已成功回收的记录，
+/// 避免漫长的 COM / osascript 回收操作全程阻塞全局数据库写锁。
+pub fn remove_items_and_files_db(
+    db: &crate::db::Database,
+    ids: &[i64],
+) -> Result<RemoveItemsAndFilesResult, String> {
+    crate::db::ensure_writes_allowed()?;
+    if ids.is_empty() {
+        return Ok(RemoveItemsAndFilesResult {
+            removed_ids: Vec::new(),
+            failed: Vec::new(),
+        });
+    }
+
+    let targets = {
+        let guard = db.query_conn()?;
+        load_id_path_pairs(guard.conn(), ids)?
+    };
+
+    let mut recycled = Vec::new();
+    let mut failed = Vec::new();
+    for (id, path) in targets {
+        crate::db::ensure_writes_allowed()?;
+        if crate::lifecycle::is_shutting_down() {
+            return Err("应用正在退出，已取消删除本地文件".to_string());
+        }
+        match crate::services::recycle_bin::move_to_recycle_bin(&path) {
+            Ok(()) => recycled.push((id, path)),
+            Err(error) => failed.push(RemoveFileFailure { id, path, error }),
+        }
+    }
+
+    let mut removed_ids = Vec::new();
+    if !recycled.is_empty() {
+        let conn = db.get_conn();
+        crate::db::ensure_writes_allowed()?;
+        let tx = crate::db::write_tx(&conn).map_err(|e| e.to_string())?;
+        // CAS 校验路径未在锁外回收期间被并发重命名/重定位改走，防止误删新路径对应的库记录。
+        {
+            let mut stmt = tx
+                .prepare("DELETE FROM items WHERE id = ?1 AND path = ?2")
+                .map_err(|e| e.to_string())?;
+            for (id, path) in recycled {
+                let affected = stmt
+                    .execute(rusqlite::params![id, &path])
+                    .map_err(|e| e.to_string())?;
+                if affected == 1 {
+                    removed_ids.push(id);
+                } else {
+                    let still_exists: bool = tx
+                        .query_row("SELECT 1 FROM items WHERE id = ?1", [id], |_| Ok(()))
+                        .is_ok();
+                    if still_exists {
+                        failed.push(RemoveFileFailure {
+                            id,
+                            path,
+                            error: "对象在删除过程中路径已变更，已保留库记录".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+
+    Ok(RemoveItemsAndFilesResult { removed_ids, failed })
+}
+
+fn load_id_path_pairs(conn: &Connection, ids: &[i64]) -> Result<Vec<(i64, String)>, String> {
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    let unique_ids: Vec<i64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+    let mut targets = Vec::new();
+    for chunk in unique_ids.chunks(IN_CHUNK) {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT id, path FROM items WHERE id IN ({placeholders})");
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let params = chunk
+            .iter()
+            .map(|id| id as &dyn rusqlite::ToSql)
+            .collect::<Vec<_>>();
+        let rows = stmt
+            .query_map(params.as_slice(), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            targets.push(row.map_err(|e| e.to_string())?);
+        }
+    }
+    Ok(targets)
+}
+
 /// 先把仍存在的源文件/文件夹移到回收站，成功（或源已不在）后再出库。
 /// 回收站失败的条目保留库记录，避免「盘上还在、库里没了」。
 pub fn remove_items_and_files(conn: &Connection, ids: &[i64]) -> Result<RemoveItemsAndFilesResult, String> {
@@ -900,22 +997,7 @@ pub fn remove_items_and_files(conn: &Connection, ids: &[i64]) -> Result<RemoveIt
         });
     }
 
-    let mut targets = Vec::new();
-    for chunk in ids.chunks(IN_CHUNK) {
-        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!("SELECT id, path FROM items WHERE id IN ({placeholders})");
-        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let params = chunk
-            .iter()
-            .map(|id| id as &dyn rusqlite::ToSql)
-            .collect::<Vec<_>>();
-        let rows = stmt
-            .query_map(params.as_slice(), |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            targets.push(row.map_err(|e| e.to_string())?);
-        }
-    }
+    let targets = load_id_path_pairs(conn, ids)?;
 
     let mut removed_ids = Vec::new();
     let mut failed = Vec::new();
@@ -1259,19 +1341,44 @@ pub fn read_cabinet_reconcile_snapshot(conn: &Connection, cabinet_id: i64) -> Re
 }
 
 fn read_reconcile_scope(conn: &Connection, cabinet_id: Option<i64>) -> Result<Vec<ReconcileRow>, String> {
-    let (with, filter) = if cabinet_id.is_some() {
-        (
-            "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION SELECT c.id FROM cabinets c JOIN sub ON c.parent_id = sub.id) ",
-            " WHERE id IN (SELECT item_id FROM cabinet_items WHERE cabinet_id IN (SELECT id FROM sub))",
-        )
-    } else {
-        ("", "")
-    };
+    if let Some(cid) = cabinet_id {
+        let (member_ids, _) = crate::services::cabinet_service::cabinet_member_ids(conn, cid, true)?;
+        if member_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(member_ids.len());
+        for chunk in member_ids.chunks(IN_CHUNK) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT id, path, volume_serial, file_id, is_missing, sig_size, fs_created_at, fs_modified_at \
+                 FROM items WHERE id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let params: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+            let mapped = stmt
+                .query_map(params.as_slice(), |r| {
+                    Ok(ReconcileRow {
+                        id: r.get(0)?,
+                        path: r.get(1)?,
+                        volume_serial: r.get(2)?,
+                        file_id: r.get(3)?,
+                        is_missing: r.get(4)?,
+                        sig_size: r.get(5)?,
+                        fs_created_at: r.get(6)?,
+                        fs_modified_at: r.get(7)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            out.extend(mapped.filter_map(skip_err_with_log("read_reconcile_snapshot")));
+        }
+        return Ok(out);
+    }
     let mut stmt = conn
-        .prepare(&format!("{with}SELECT id, path, volume_serial, file_id, is_missing, sig_size, fs_created_at, fs_modified_at FROM items{filter}"))
+        .prepare("SELECT id, path, volume_serial, file_id, is_missing, sig_size, fs_created_at, fs_modified_at FROM items")
         .map_err(|e| e.to_string())?;
     let mapped = stmt
-        .query_map(rusqlite::params_from_iter(cabinet_id), |r| {
+        .query_map([], |r| {
             Ok(ReconcileRow {
                 id: r.get(0)?,
                 path: r.get(1)?,
@@ -1294,6 +1401,7 @@ fn read_reconcile_scope(conn: &Connection, cabinet_id: Option<i64>) -> Result<Ve
 /// 故可在释放全局 DB 锁后执行——这是把重 IO 移出锁的关键一段。
 enum RowProbeOutcome {
     Present(Vec<ReconcileWrite>),
+    Indeterminate,
     Missing(ReconcileRow),
 }
 
@@ -1324,6 +1432,20 @@ fn probe_reconcile_row(row: ReconcileRow) -> RowProbeOutcome {
                     file_id: newid.file_id_hex(),
                     expected: expected(),
                 });
+            }
+        } else if cfg!(unix) {
+            // macOS/Unix 从旧版 st_dev 升级到持久卷 UUID 键或外置卷重挂后，同路径同 inode 时自动愈合 volume_serial
+            if let (Some(stored), Some(newid)) =
+                (row_identity(row.volume_serial, row.file_id.clone()), probe.identity)
+            {
+                if stored.file_id == newid.file_id && stored.volume_serial != newid.volume_serial {
+                    local.push(ReconcileWrite::BackfillIdentity {
+                        id: row.id,
+                        volume_serial: newid.volume_serial as i64,
+                        file_id: newid.file_id_hex(),
+                        expected: expected(),
+                    });
+                }
             }
         }
         if row.sig_size.is_none() && !probe.is_dir && !probe.is_cloud_placeholder && probe.size > 0
@@ -1388,6 +1510,11 @@ fn probe_reconcile_row(row: ReconcileRow) -> RowProbeOutcome {
         return RowProbeOutcome::Present(local);
     }
 
+    // 区分「明确不存在」与「权限不足 / 瞬时 IO 异常」：后者不得误标失效。
+    if path_presence(&row.path) == PathPresence::Indeterminate {
+        return RowProbeOutcome::Indeterminate;
+    }
+
     RowProbeOutcome::Missing(row)
 }
 
@@ -1438,6 +1565,7 @@ pub fn plan_reconcile(rows: Vec<ReconcileRow>) -> Vec<ReconcileWrite> {
                 writes.extend(local);
                 continue;
             }
+            RowProbeOutcome::Indeterminate => continue,
             RowProbeOutcome::Missing(r) => r,
         };
         let identity = row_identity(row.volume_serial, row.file_id);
@@ -1641,16 +1769,23 @@ pub fn resolve_existing_paths_batch(
         };
         let identity = row_identity(vol, fid);
         match path_presence(&path) {
-            PathPresence::Present => match identity {
-                Some(idn) if file_identity::get_identity(&path) != Some(idn) => {}
-                _ => {
+            PathPresence::Present => {
+                let live_id = identity.and_then(|_| file_identity::get_identity(&path));
+                let same_file = match (identity, live_id) {
+                    (Some(idn), Some(found)) if found == idn => true,
+                    // macOS/Unix 卷重挂或旧版 st_dev 升级：同路径且 inode 一致即同一对象
+                    (Some(idn), Some(found)) if cfg!(unix) && found.file_id == idn.file_id => true,
+                    (Some(_), _) => false,
+                    (None, _) => true,
+                };
+                if same_file {
                     if is_missing != 0 {
                         patches.push(Patch::ClearMissing { id, path: path.clone() });
                     }
                     paths.push(path);
                     continue;
                 }
-            },
+            }
             PathPresence::Indeterminate => {
                 if std::path::Path::new(&path).exists() {
                     paths.push(path);
@@ -1744,21 +1879,31 @@ pub fn resolve_current_path(conn: &Connection, id: i64) -> Result<String, String
     // 权限/其它 IO 不确定不得当成丢失，也不在此时重定位覆盖。
     match path_presence(&path) {
         PathPresence::Present => {
-            match identity {
-                Some(idn) if file_identity::get_identity(&path) != Some(idn) => {
-                    // 路径已被其它文件占用 → 落到下方按文件ID重定位真正的对象
+            let live_id = identity.and_then(|_| file_identity::get_identity(&path));
+            let (same_file, healed_vol) = match (identity, live_id) {
+                (Some(idn), Some(found)) if found == idn => (true, None),
+                // macOS/Unix 卷重挂或旧版 st_dev 升级：同路径且 inode 一致即同一对象，顺手愈合 volume_serial
+                (Some(idn), Some(found)) if cfg!(unix) && found.file_id == idn.file_id => {
+                    (true, Some(found.volume_serial as i64))
                 }
-                _ => {
-                    // 路径处文件确认无误：曾因短暂失联被标记失效时顺手愈合标记
-                    if is_missing != 0 {
-                        let _ = conn.execute(
-                            "UPDATE items SET is_missing = 0 WHERE id = ?1 AND path = ?2",
-                            params![id, path],
-                        );
-                    }
-                    return Ok(path);
+                (Some(_), _) => (false, None),
+                (None, _) => (true, None),
+            };
+            if same_file {
+                if let Some(new_vol) = healed_vol {
+                    let _ = conn.execute(
+                        "UPDATE items SET volume_serial = ?1, is_missing = 0 WHERE id = ?2 AND path = ?3",
+                        params![new_vol, id, path],
+                    );
+                } else if is_missing != 0 {
+                    let _ = conn.execute(
+                        "UPDATE items SET is_missing = 0 WHERE id = ?1 AND path = ?2",
+                        params![id, path],
+                    );
                 }
+                return Ok(path);
             }
+            // 路径已被其它文件占用 → 落到下方按文件ID重定位真正的对象
         }
         PathPresence::Indeterminate => return Ok(path),
         PathPresence::Absent => {}

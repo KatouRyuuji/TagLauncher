@@ -47,7 +47,7 @@ import { useWorkspaceHotkeys } from "./hooks/useWorkspaceHotkeys";
 import { resetWorkspaceSearchInput } from "./lib/workspaceChrome";
 import { isUnderDir, parentBrowseDir } from "./lib/cabinetBrowse";
 import { orderByView } from "./lib/itemView";
-import { useLoadedItem, useLoadedItemState, useLoadedItems } from "./hooks/useLoadedItems";
+import { useLoadedItemState, useLoadedItems, useLoadedItemsState } from "./hooks/useLoadedItems";
 import { initModApi, notifySelectionChanged, onModWrite } from "./lib/modApi";
 import { initModRuntime } from "./lib/modRuntime";
 import { ToastContainer } from "./components/ToastContainer";
@@ -113,14 +113,44 @@ function App() {
   const shortcutsHelpOpen = useAppStore((state) => state.shortcutsHelpOpen);
   const previewItemId = useAppStore((state) => state.previewItemId);
   const noteEditorItemId = useAppStore((state) => state.noteEditorItemId);
-  const noteEditorItem = useLoadedItem(view, noteEditorItemId, dataEpoch);
+  const { item: noteEditorItem, settled: noteEditorSettled } = useLoadedItemState(view, noteEditorItemId, dataEpoch);
   const aliasEditorItemId = useAppStore((state) => state.aliasEditorItemId);
-  const aliasEditorItem = useLoadedItem(view, aliasEditorItemId, dataEpoch);
+  const { item: aliasEditorItem, settled: aliasEditorSettled } = useLoadedItemState(view, aliasEditorItemId, dataEpoch);
   const renameItemId = useAppStore((state) => state.renameItemId);
-  const renameTarget = useLoadedItem(view, renameItemId, dataEpoch);
+  const { item: renameTarget, settled: renameSettled } = useLoadedItemState(view, renameItemId, dataEpoch);
   const tagEditorItemId = useAppStore((state) => state.tagEditorItemId);
-  const tagEditorTarget = useLoadedItem(view, tagEditorItemId, dataEpoch);
+  const { item: tagEditorTarget, settled: tagEditorSettled } = useLoadedItemState(view, tagEditorItemId, dataEpoch);
   const { item: previewItem, settled: previewSettled } = useLoadedItemState(view, previewItemId, dataEpoch);
+
+  // 编辑弹窗目标对象若被外部删除，确认不存在后立即清掉 store ID，避免快捷键被永久锁死
+  useEffect(() => {
+    const store = useAppStore.getState();
+    if (noteEditorItemId !== null && noteEditorSettled && noteEditorItem === undefined) {
+      store.setNoteEditorItemId(null);
+    }
+    if (aliasEditorItemId !== null && aliasEditorSettled && aliasEditorItem === undefined) {
+      store.setAliasEditorItemId(null);
+    }
+    if (renameItemId !== null && renameSettled && renameTarget === undefined) {
+      store.setRenameItemId(null);
+    }
+    if (tagEditorItemId !== null && tagEditorSettled && tagEditorTarget === undefined) {
+      store.setTagEditorItemId(null);
+    }
+  }, [
+    noteEditorItemId,
+    noteEditorSettled,
+    noteEditorItem,
+    aliasEditorItemId,
+    aliasEditorSettled,
+    aliasEditorItem,
+    renameItemId,
+    renameSettled,
+    renameTarget,
+    tagEditorItemId,
+    tagEditorSettled,
+    tagEditorTarget,
+  ]);
   const batchRenameOpen = useAppStore((state) => state.batchRenameOpen);
   const hasBatchRenameUndo = useAppStore((state) => state.lastBatchRename !== null);
   const restartOverlay = useAppStore((state) => state.restartOverlay);
@@ -164,7 +194,17 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [view.ids, selectedItemIds],
   );
-  const selectedItems = useLoadedItems(view, orderedSelectedIds, dataEpoch);
+  const { items: selectedItems, settled: selectedItemsSettled } = useLoadedItemsState(view, orderedSelectedIds, dataEpoch);
+  const resolveSelectedItems = useCallback(async () => {
+    if (orderedSelectedIds.length === 0) return [];
+    if (selectedItemsSettled) return selectedItems;
+    const loaded = await loadItems(orderedSelectedIds);
+    const byId = new Map(loaded.map((item) => [item.id, item]));
+    return orderedSelectedIds.flatMap((id) => {
+      const item = byId.get(id);
+      return item ? [item] : [];
+    });
+  }, [orderedSelectedIds, selectedItemsSettled, selectedItems, loadItems]);
 
   // 桥接 Mod 数据变更到主 UI：mod 调用 api.addTag/removeTag/setItemTags/removeItem 等写操作后，
   // 主界面自动刷新对应数据，避免界面陈旧到重启。
@@ -372,7 +412,8 @@ function App() {
     batchRemoveFromCabinet,
   } = useBatchSelection({
     selectedItems,
-    selectedItemIds,
+    selectedItemIds: orderedSelectedIds,
+    resolveSelectedItems,
     setSelectedItemIds,
     setManyItemTags,
     addItemsToCabinet,
@@ -435,15 +476,37 @@ function App() {
   const missingReviewOpen = useAppStore((state) => state.missingReviewOpen);
   const missingItems = useLoadedItems(view, missingReviewOpen ? missingIds : NO_IDS, dataEpoch);
 
-  // 批量收藏（Ctrl+D 与批量工具条共用）：有未收藏项则全部收藏，否则全部取消收藏
+  // 批量收藏（Ctrl+D 与批量工具条共用）：有未收藏项则全部收藏，否则全部取消收藏；
+  // 分页全选尚未取齐时默认按「收藏」展示，避免闪烁「取消收藏」
   const selectedNeedsFavorite = useMemo(
-    () => selectedItems.some((item) => !item.is_favorite),
-    [selectedItems],
+    () =>
+      (!selectedItemsSettled && selectedItems.length < orderedSelectedIds.length) ||
+      selectedItems.some((item) => !item.is_favorite),
+    [orderedSelectedIds.length, selectedItems, selectedItemsSettled],
   );
   const handleToggleSelectedFavorite = useCallback(() => {
-    const ids = idsNeedingFavoriteToggle(selectedItems);
-    void setFavorites(ids, selectedNeedsFavorite);
-  }, [selectedItems, selectedNeedsFavorite, setFavorites]);
+    void resolveSelectedItems()
+      .then((items) => {
+        if (items.length === 0) return;
+        const target = items.some((item) => !item.is_favorite);
+        const ids = idsNeedingFavoriteToggle(items);
+        return setFavorites(ids, target).catch(() => {});
+      })
+      .catch((error: unknown) => {
+        showToast(`读取选中项目失败：${error instanceof Error ? error.message : String(error)}`, "error");
+      });
+  }, [resolveSelectedItems, setFavorites]);
+
+  const handleCopySelectedPaths = useCallback(() => {
+    void resolveSelectedItems()
+      .then((items) => {
+        const payload = formatPathCopy(items.map((item) => item.path));
+        if (payload) return copyText(payload.text, payload.message);
+      })
+      .catch((error: unknown) => {
+        showToast(`复制路径失败：${error instanceof Error ? error.message : String(error)}`, "error");
+      });
+  }, [resolveSelectedItems]);
 
   // 多选时右键菜单作用于整个选中集（单选/未选为 null，菜单回退单对象语义）
   const contextSelection = useMemo(() => {
@@ -452,8 +515,10 @@ function App() {
       ids: orderedSelectedIds,
       paths: selectedItems.map((item) => item.path),
       favoriteTarget: selectedNeedsFavorite,
+      onToggleFavorite: handleToggleSelectedFavorite,
+      onCopyPaths: handleCopySelectedPaths,
     };
-  }, [selectedItemIds.length, orderedSelectedIds, selectedItems, selectedNeedsFavorite]);
+  }, [selectedItemIds.length, orderedSelectedIds, selectedItems, selectedNeedsFavorite, handleToggleSelectedFavorite, handleCopySelectedPaths]);
 
   // F19 取证：Ctrl+Alt+Shift+L 复制主列表诊断
   useEffect(() => installListDiagHotkey(), []);
@@ -471,6 +536,7 @@ function App() {
     onRemoveSelected: () => { void requestBatchRemoveFromApp(); },
     onToggleSelectedFavorite: handleToggleSelectedFavorite,
     onToggleItemFavorite: (id: number) => { void toggleFavorite(id); },
+    onCopySelectedPaths: handleCopySelectedPaths,
     onOpenSettings: () => setShowSettings(true),
   });
 
@@ -607,7 +673,7 @@ function App() {
           removableTags={selectedItemsTags}
           selectedItems={selectedItems}
           cabinets={cabinets}
-          canRemoveFromCabinet={selectedCabinetId !== null}
+          canRemoveFromCabinet={selectedCabinetId !== null && !selectedCabinetLinked}
           onAddTag={batchAddTag}
           onRemoveTag={batchRemoveTag}
           onAddToCabinet={batchAddToCabinet}
@@ -617,14 +683,21 @@ function App() {
           onToggleFavorite={handleToggleSelectedFavorite}
           onRename={() => {
             const store = useAppStore.getState();
-            if (selectedItems.length > 1) store.setBatchRenameOpen(true);
-            else if (selectedItems[0]?.is_missing) showToast("失效对象不能重命名", "warning");
-            else if (selectedItems[0]) store.setRenameItemId(selectedItems[0].id);
+            if (orderedSelectedIds.length > 1) {
+              store.setBatchRenameOpen(true);
+              return;
+            }
+            void resolveSelectedItems()
+              .then(([single]) => {
+                if (!single) return;
+                if (single.is_missing) showToast("失效对象不能重命名", "warning");
+                else store.setRenameItemId(single.id);
+              })
+              .catch((error: unknown) => {
+                showToast(`读取选中项目失败：${error instanceof Error ? error.message : String(error)}`, "error");
+              });
           }}
-          onCopyPaths={() => {
-            const payload = formatPathCopy(selectedItems.map((item) => item.path));
-            if (payload) void copyText(payload.text, payload.message);
-          }}
+          onCopyPaths={handleCopySelectedPaths}
           onSelectAll={() => setSelectedItemIds([...view.ids])}
           onClearSelection={() => setSelectedItemIds([])}
         />
@@ -638,7 +711,7 @@ function App() {
         <ItemDropActions
           visible={isDraggingItem}
           mode={selectedTagIds.length > 0 ? "tags" : "cabinet"}
-          enabled={selectedTagIds.length > 0 || selectedCabinetId !== null}
+          enabled={selectedTagIds.length > 0 || (selectedCabinetId !== null && !selectedCabinetLinked)}
         />
         {dragOver && (
           <div className="absolute inset-4 z-50 flex items-center justify-center rounded-[calc(var(--radius-xl)+6px)] border-2 border-dashed border-[color-mix(in_srgb,var(--accent-primary)_58%,transparent)] bg-[var(--accent-primary-bg-light)] pointer-events-none">
@@ -719,6 +792,9 @@ function App() {
       {batchRenameOpen && (
         <BatchRenameDialog
           items={selectedItems}
+          itemsSettled={selectedItemsSettled}
+          itemIds={orderedSelectedIds}
+          loadItems={loadItems}
           onExecute={batchRename}
           onUndo={undoBatchRename}
           onClose={() => useAppStore.getState().setBatchRenameOpen(false)}

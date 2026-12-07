@@ -406,7 +406,7 @@ export function SelectionCanvas({
     // macOS 下 Control+Click 交由 onContextMenu 处理选中集，click 阶段不得当成加选反选掉目标项
     if (event.button !== 0 || (mac && event.ctrlKey)) return;
     const target = event.target;
-    if (!(target instanceof HTMLElement)) return;
+    if (!(target instanceof Element)) return;
     if (target.closest("button,a,input,select,textarea,[role='button'],[data-item-drag]")) return;
     const node = target.closest("[data-selectable-item-id]");
     if (!(node instanceof HTMLElement) || !event.currentTarget.contains(node)) return;
@@ -432,7 +432,7 @@ export function SelectionCanvas({
 
   const handleContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
     const target = event.target;
-    if (!(target instanceof HTMLElement)) return;
+    if (!(target instanceof Element)) return;
     const node = target.closest("[data-selectable-item-id]");
     if (!(node instanceof HTMLElement) || !event.currentTarget.contains(node)) {
       event.preventDefault();

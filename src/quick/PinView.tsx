@@ -7,6 +7,8 @@ import * as db from "../lib/db";
 import { latestOnly, SKIPPED } from "../lib/latestOnly";
 import { announceWindowWrite, onAnyDataChanged } from "../lib/dataSync";
 import { itemDisplayName } from "../lib/itemDisplay";
+import { isImeKeyboardEvent } from "../lib/itemQuery";
+import { THEME_SNAPSHOT_KEY } from "../lib/themeSnapshot";
 import type { PinViewState } from "../lib/desktopShortcut";
 import { isMacPlatform } from "../lib/platform";
 import { quickKeyAction, stepIndex } from "./quickModel";
@@ -33,6 +35,13 @@ export function PinView({ view }: { view: PinViewState }) {
   const isMac = isMacPlatform();
   const leaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const enterTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+  const selectionSourceRef = useRef<"keyboard" | "mouse">("keyboard");
+
+  useEffect(() => {
+    selectionSourceRef.current = "keyboard";
+    setSelected(0);
+  }, [sourceKey]);
 
   useEffect(() => onAnyDataChanged(() => setTick((t) => t + 1)), []);
   useEffect(() => {
@@ -68,13 +77,46 @@ export function PinView({ view }: { view: PinViewState }) {
       el.remove();
       return rgb || raw;
     };
-    const accent = resolve("--accent-primary");
-    if (accent) void db.pinHandleColor(accent).catch(() => {});
-    const bg = resolve("--bg-surface");
-    const fg = resolve("--text-primary");
-    const muted = resolve("--text-muted") || resolve("--text-secondary");
-    const dark = document.documentElement.getAttribute("data-scheme") === "dark";
-    if (bg || fg) void db.pinHandleChrome(bg, fg, muted, dark).catch(() => {});
+    const syncChrome = () => {
+      const accent = resolve("--accent-primary");
+      if (accent) void db.pinHandleColor(accent).catch(() => {});
+      const bg = resolve("--bg-surface");
+      const fg = resolve("--text-primary");
+      const muted = resolve("--text-muted") || resolve("--text-secondary");
+      const dark = document.documentElement.getAttribute("data-scheme") === "dark";
+      if (bg || fg) void db.pinHandleChrome(bg, fg, muted, dark).catch(() => {});
+    };
+    syncChrome();
+    // 边缘抽屉收起时 quick 窗口为 SW_HIDE 隐藏态，Chromium 会暂停隐藏窗口的 requestAnimationFrame，
+    // 因此直接响应主题应用完成事件，并以 setTimeout(0) 兜底跨窗口 storage 事件，确保原生把手实时换色。
+    let timerId: number | null = null;
+    let appliedInTurn = false;
+    const onThemeApplied = () => {
+      appliedInTurn = true;
+      queueMicrotask(() => {
+        appliedInTurn = false;
+      });
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      syncChrome();
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== THEME_SNAPSHOT_KEY || appliedInTurn) return;
+      if (timerId !== null) window.clearTimeout(timerId);
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        syncChrome();
+      }, 0);
+    };
+    window.addEventListener("taglauncher:theme-snapshot-applied", onThemeApplied);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("taglauncher:theme-snapshot-applied", onThemeApplied);
+      window.removeEventListener("storage", onStorage);
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
   }, [isDrawer, drawer]);
   useEffect(() => clearTimers, []);
   useEffect(() => clearTimers(), [collapsed]);
@@ -103,6 +145,11 @@ export function PinView({ view }: { view: PinViewState }) {
   const shown = useMemo(() => filterPinItems(items, filter), [items, filter]);
   const current = shown[Math.min(selected, shown.length - 1)] ?? null;
 
+  useEffect(() => {
+    if (selectionSourceRef.current !== "keyboard") return;
+    listRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" });
+  }, [selected, filter]);
+
   const open = useCallback(async (id: number) => {
     try {
       await db.launchItem(id);
@@ -114,16 +161,23 @@ export function PinView({ view }: { view: PinViewState }) {
   }, [isDrawer]);
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isImeKeyboardEvent(event)) return;
     const action = quickKeyAction(event);
     if (!action) return;
     if (action === "escape") {
       event.preventDefault();
-      if (filter) setFilter("");
-      else if (isDrawer) void db.pinCollapse().catch(() => {});
+      if (filter) {
+        selectionSourceRef.current = "keyboard";
+        setFilter("");
+        setSelected(0);
+      } else if (isDrawer) {
+        void db.pinCollapse().catch(() => {});
+      }
       return;
     }
     if (action === "up" || action === "down") {
       event.preventDefault();
+      selectionSourceRef.current = "keyboard";
       setSelected((i) => stepIndex(shown.length, Math.min(i, shown.length - 1), action === "down" ? 1 : -1));
       return;
     }
@@ -192,12 +246,13 @@ export function PinView({ view }: { view: PinViewState }) {
             spellCheck={false}
             autoComplete="off"
             onChange={(e) => {
+              selectionSourceRef.current = "keyboard";
               setFilter(e.target.value);
               setSelected(0);
             }}
             onKeyDown={onKeyDown}
           />
-          <ul role="listbox" aria-label="钉住视图对象" className="quick-list" data-testid="pin-items">
+          <ul ref={listRef} role="listbox" aria-label="钉住视图对象" className="quick-list" data-testid="pin-items">
             {data && shown.length === 0 && <li className="quick-empty">{filter ? "没有匹配的对象" : "这里还没有对象"}</li>}
             {shown.map((item, i) => (
               <li
@@ -208,7 +263,10 @@ export function PinView({ view }: { view: PinViewState }) {
                 data-item-id={item.id}
                 className={`quick-row pin-row${item.is_missing ? " quick-missing" : ""}`}
                 title={item.path}
-                onMouseEnter={() => setSelected((prev) => (prev === i ? prev : i))}
+                onMouseEnter={() => {
+                  selectionSourceRef.current = "mouse";
+                  setSelected((prev) => (prev === i ? prev : i));
+                }}
                 onDoubleClick={() => void open(item.id)}
               >
                 <span className="quick-icon">

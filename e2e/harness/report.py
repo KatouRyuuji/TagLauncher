@@ -11,7 +11,7 @@ import pytest
 
 from .paths import E2E
 
-LAYER_BY_DIR = {"cli": "CLI", "ui": "UI", "visual": "视觉", "window": "窗口"}
+LAYER_BY_DIR = {"cli": "CLI", "ui": "UI", "visual": "视觉", "window": "窗口", "desktop": "Desktop"}
 RANK = {"failed": 5, "error": 5, "xpassed": 4, "xfailed": 3, "passed": 2, "skipped": 1}
 
 

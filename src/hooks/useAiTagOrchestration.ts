@@ -95,7 +95,7 @@ export function useAiTagOrchestration({
         return;
       }
       allowNewTagsRef.current = cfg.allowNewTags;
-      const all = await db.getItems().catch(() => [] as ItemWithTags[]);
+      const all = await db.getItems(false).catch(() => [] as ItemWithTags[]);
       const targets = scope === "untagged" ? all.filter((item) => item.tags.length === 0) : all;
       if (targets.length === 0) {
         showToast(scope === "untagged" ? "没有未打标的对象" : "当前没有对象", "info");

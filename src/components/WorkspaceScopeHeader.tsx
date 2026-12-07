@@ -227,7 +227,7 @@ function LinkedCabinetBar({
 function folderLabel(path: string): string {
   const parent = parentDir(path);
   if (!parent) return path;
-  return path.slice(parent.length).replace(/^\\/, "") || path;
+  return path.slice(parent.length).replace(/^[\\/]/, "") || path;
 }
 
 function LibraryBrowseBar({ root }: { root: string }) {

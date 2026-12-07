@@ -104,7 +104,7 @@ export function DraggableTagList({
         }
 
         const element = document.elementFromPoint(pointerEvent.clientX, pointerEvent.clientY);
-        const pill = element instanceof HTMLElement
+        const pill = element instanceof Element
           ? element.closest<HTMLElement>("[data-reorder-tag-idx]")
           : null;
         if (pill) {

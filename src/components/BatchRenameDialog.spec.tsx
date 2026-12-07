@@ -4,9 +4,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { BatchRenameDialog } from "./BatchRenameDialog";
 import type { ItemWithTags } from "../types";
 import * as db from "../lib/db";
+import { showToast } from "../lib/toast";
 import { useAppStore } from "../stores/appStore";
 
 vi.mock("../lib/db", () => ({ renameItems: vi.fn() }));
+vi.mock("../lib/toast", () => ({ showToast: vi.fn() }));
 
 function item(id: number, name: string, extra: Partial<ItemWithTags> = {}): ItemWithTags {
   return { id, name, path: `D:\\资料\\${name}`, type: "document", created_at: "2026-10-08 00:00:00", is_favorite: false, tags: [], ...extra };
@@ -22,6 +24,7 @@ describe("批量重命名弹窗", () => {
   beforeEach(() => {
     vi.mocked(db.renameItems).mockReset();
     vi.mocked(db.renameItems).mockResolvedValue({ renamed: [], failed: [] });
+    vi.mocked(showToast).mockReset();
     useAppStore.setState({ lastBatchRename: null });
   });
 
@@ -71,5 +74,60 @@ describe("批量重命名弹窗", () => {
     await userEvent.click(screen.getByRole("button", { name: "撤销这次重命名" }));
     expect(undo).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.queryByRole("button", { name: "撤销这次重命名" })).not.toBeInTheDocument());
+  });
+
+  it("分页未取齐或已过期时按 itemIds 异步补齐并固定顺序，失败时给出内联告警与 toast", async () => {
+    let resolveLoad!: (list: ItemWithTags[]) => void;
+    const loadItems = vi.fn(
+      () =>
+        new Promise<ItemWithTags[]>((resolve) => {
+          resolveLoad = resolve;
+        }),
+    );
+    const stale = [item(1, "旧名1.txt"), item(2, "旧名2.txt")];
+    const { unmount } = render(
+      <BatchRenameDialog
+        items={stale}
+        itemsSettled={false}
+        itemIds={[2, 1]}
+        loadItems={loadItems}
+        onExecute={vi.fn()}
+        onUndo={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("批量重命名（加载 2 项…）")).toBeInTheDocument();
+    expect(loadItems).toHaveBeenCalledWith([2, 1]);
+
+    resolveLoad([item(1, "新名1.txt"), item(2, "新名2.txt")]);
+    await waitFor(() => expect(screen.getByText("批量重命名（2 项）")).toBeInTheDocument());
+    expect(rows().map((row) => row[0])).toEqual(["新名2.txt", "新名1.txt"]);
+    unmount();
+
+    const failingLoad = vi.fn(async () => {
+      throw new Error("磁盘断开");
+    });
+    render(
+      <BatchRenameDialog
+        items={[item(1, "兜底.txt")]}
+        itemsSettled={false}
+        itemIds={[1, 2]}
+        loadItems={failingLoad}
+        onExecute={vi.fn()}
+        onUndo={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("加载选中项目失败：磁盘断开");
+    expect(showToast).toHaveBeenCalledWith("加载选中项目失败：磁盘断开", "error");
+    expect(rows().map((row) => row[0])).toEqual(["兜底.txt"]);
+
+    // 兜底进入交互后，非法正则告警仍独立显示，不得被 loadError 遮蔽
+    await userEvent.click(screen.getByRole("checkbox", { name: "正则表达式" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "查找" }), { target: { value: "(" } });
+    const alerts = screen.getAllByRole("alert").map((el) => el.textContent ?? "");
+    expect(alerts.some((text) => text.includes("加载选中项目失败：磁盘断开"))).toBe(true);
+    expect(alerts.some((text) => text.includes("正则表达式有误"))).toBe(true);
   });
 });

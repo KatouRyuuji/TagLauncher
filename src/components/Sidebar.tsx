@@ -357,6 +357,7 @@ export function Sidebar({
   const setShowFavorites = useAppStore((state) => state.setShowFavorites);
   const showRecent = useAppStore((state) => state.showRecent);
   const setShowRecent = useAppStore((state) => state.setShowRecent);
+  const setLibraryBrowseRoot = useAppStore((state) => state.setLibraryBrowseRoot);
   const activeDragKind = useInternalDragStore((state) => state.drag?.kind ?? null);
   const hoveredCabinetId = useInternalDragStore((state) =>
     state.drag?.kind === "item" && state.hoverTarget?.kind === "item-cabinet"
@@ -529,7 +530,7 @@ export function Sidebar({
       cancelled = true;
       unsubCabinetItems();
     };
-  }, [cabinets, libraryTotal]);
+  }, [cabinets, libraryTotal, dataEpoch]);
 
   const reorderWithToast = async (write: () => Promise<void>) => {
     try {
@@ -750,6 +751,7 @@ export function Sidebar({
               onClick={() => {
                 setSelectedTagIds([]);
                 setSelectedCabinetId(null);
+                setLibraryBrowseRoot(null);
                 setShowFavorites(false);
                 setShowRecent(false);
               }}
@@ -1386,7 +1388,7 @@ function LinkedFolderMark({ cabinet }: { cabinet: Cabinet }) {
 /** 指针下最近的侧栏行，after 表示落在该行下半区 */
 function sidebarRowAt(event: PointerEvent, selector: string): { element: HTMLElement; after: boolean; middle: boolean } | null {
   const hit = document.elementFromPoint(event.clientX, event.clientY);
-  const element = hit instanceof HTMLElement ? hit.closest<HTMLElement>(selector) : null;
+  const element = hit instanceof Element ? hit.closest<HTMLElement>(selector) : null;
   if (!element) return null;
   const rect = element.getBoundingClientRect();
   const offset = event.clientY - rect.top;

@@ -182,9 +182,14 @@ pub fn interpret_try_exists(result: Result<bool, std::io::Error>) -> Result<bool
     }
 }
 
-/// 只有确定不存在才算已消失。权限或 IO 错误不得当成 NotFound。
+/// 只有确定不存在才算已消失。使用 `symlink_metadata` 避免跟随悬空符号链接而误判为已消失；
+/// 权限或 IO 错误不得当成 NotFound。
 pub fn path_is_definitely_missing(path: &Path) -> Result<bool, String> {
-    interpret_try_exists(path.try_exists())
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(format!("无法确认文件是否存在：{e}")),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -198,7 +203,13 @@ fn volume_allows_recycle_macos(path: &Path) -> Result<(), String> {
             .map_err(|e| format!("无法解析当前目录：{e}"))?
             .join(path)
     };
-    let c_path = CString::new(abs.as_os_str().as_bytes())
+    // statfs(2) 会跟随符号链接：悬空符号链接会报 ENOENT，跨卷符号链接会误检目标卷属性；
+    // 对符号链接改为检查其父目录所在卷，确保删除链接本体本身时口径准确。
+    let probe_path = match std::fs::symlink_metadata(&abs) {
+        Ok(meta) if meta.file_type().is_symlink() => abs.parent().unwrap_or(abs.as_path()),
+        _ => abs.as_path(),
+    };
+    let c_path = CString::new(probe_path.as_os_str().as_bytes())
         .map_err(|_| "路径包含非法字符".to_string())?;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statfs(c_path.as_ptr(), &mut st) } != 0 {
@@ -423,11 +434,13 @@ fn move_to_recycle_bin_xdg(path: &Path) -> Result<(), String> {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn path_tree_size(path: &Path) -> Result<u64, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("无法读取待回收对象大小：{e}"))?;
-    if meta.is_file() {
-        return Ok(meta.len());
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("无法读取待回收对象大小：{e}"))?;
+    // 符号链接与 Windows NTFS 目录联接（Symlink/MountPoint）进回收站仅删除链接本体（0 字节），
+    // 不得递归目标目录，同时保留 OneDrive/iCloud 云盘目录的正常容量统计。
+    if crate::services::file_identity::is_symlink_or_junction(path, &meta) {
+        return Ok(0);
     }
-    if !meta.is_dir() {
+    if meta.is_file() || !meta.is_dir() {
         return Ok(meta.len());
     }
     let mut total = 0u64;
@@ -437,11 +450,14 @@ fn path_tree_size(path: &Path) -> Result<u64, String> {
             std::fs::read_dir(&cur).map_err(|e| format!("无法统计待回收目录大小：{e}"))?;
         for entry in entries {
             let entry = entry.map_err(|e| format!("无法统计待回收目录大小：{e}"))?;
-            let meta = entry
-                .metadata()
+            let entry_path = entry.path();
+            let meta = std::fs::symlink_metadata(&entry_path)
                 .map_err(|e| format!("无法统计待回收目录大小：{e}"))?;
+            if crate::services::file_identity::is_symlink_or_junction(&entry_path, &meta) {
+                continue;
+            }
             if meta.is_dir() {
-                stack.push(entry.path());
+                stack.push(entry_path);
             } else {
                 total = total.saturating_add(meta.len());
             }
@@ -480,10 +496,11 @@ fn volume_allows_recycle(path: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn volume_root(path: &Path) -> Option<std::path::PathBuf> {
-    let mut cur = if path.is_absolute() {
-        path.to_path_buf()
+    let normalized = strip_windows_verbatim_prefix(path);
+    let mut cur = if normalized.is_absolute() {
+        normalized
     } else {
-        std::env::current_dir().ok()?.join(path)
+        std::env::current_dir().ok()?.join(normalized)
     };
     // 盘符根（C:\）或 UNC 根无法再取 parent 的有效根时停止。
     loop {
@@ -626,6 +643,22 @@ fn query_recycle_max_bytes(path: &Path) -> Result<i64, String> {
 }
 
 #[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: &Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{rest}"));
+    }
+    // 仅剥离驱动器 verbatim 前缀（\\?\C:\...），保留卷 GUID 路径（\\?\Volume{...}\...）以免破坏根前缀。
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
 fn move_to_recycle_bin_windows(path: &Path) -> Result<(), String> {
     volume_allows_recycle(path)?;
     let needed = path_tree_size(path)?;
@@ -722,8 +755,10 @@ fn recycle_with_ifile_operation(path: &Path) -> Result<(), String> {
         }
     }
 
+    // SHCreateItemFromParsingName 不接受 `\\?\` 扩展前缀（会报 E_INVALIDARG）：转换为常规解析路径。
+    let parsing_path = strip_windows_verbatim_prefix(path);
     let item: IShellItem = unsafe {
-        SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)
+        SHCreateItemFromParsingName(&HSTRING::from(parsing_path.as_os_str()), None)
             .map_err(|e| format!("无法打开待回收项：{e}"))?
     };
     let sink: IFileOperationProgressSink = RecycleOnlySink.into();
@@ -1109,5 +1144,28 @@ mod tests {
         assert!(com_init_requires_uninit(0));
         assert!(com_init_requires_uninit(1), "S_FALSE 也必须 CoUninitialize");
         assert!(!com_init_requires_uninit(0x8001_0106u32 as i32));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strip_windows_verbatim_prefix_and_volume_root_handle_drive_unc_and_guid() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\dir\file.txt")),
+            std::path::PathBuf::from(r"C:\dir\file.txt")
+        );
+        assert_eq!(
+            volume_root(Path::new(r"\\?\C:\dir\file.txt")),
+            Some(std::path::PathBuf::from(r"C:\"))
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\srv\share\a.txt")),
+            std::path::PathBuf::from(r"\\srv\share\a.txt")
+        );
+        let guid = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\a.txt";
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(guid)),
+            std::path::PathBuf::from(guid),
+            "卷 GUID 路径不得被剥离成无效相对路径"
+        );
     }
 }

@@ -102,6 +102,8 @@ export function SearchBar({ onAddItems, onRefresh, onOpenAbout, onOpenSettings, 
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setAddMenuOpen(false);
         setMoreMenuOpen(false);
       }

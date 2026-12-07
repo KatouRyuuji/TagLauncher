@@ -131,9 +131,12 @@ def collect_page(app, timeout: float = 30):
         return p
 
     try:
-        return wait_until(find, timeout, "收纳快速窗未出现")
-    except AssertionError as e:
-        raise AssertionError(f"{e}；{_quick_diag(app)}") from None
+        try:
+            return wait_until(find, timeout, "收纳快速窗未出现")
+        except AssertionError as e:
+            raise AssertionError(f"{e}；{_quick_diag(app)}") from None
+    finally:
+        finder.release()
 
 
 def wait_attr(locator, name: str, value: str, timeout: float = 10) -> None:

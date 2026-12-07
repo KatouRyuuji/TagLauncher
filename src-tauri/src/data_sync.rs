@@ -125,7 +125,10 @@ fn poll_interval(app: &AppHandle) -> Duration {
 
 /// 检测一轮：有变化时广播并返回来源。
 pub fn check_once(app: &AppHandle, tracker: &mut VersionTracker) -> Option<ChangeOrigin> {
-    if STOPPED.load(Ordering::Acquire) || crate::lifecycle::is_shutting_down() {
+    if STOPPED.load(Ordering::Acquire)
+        || crate::lifecycle::is_shutting_down()
+        || crate::db::writes_frozen()
+    {
         return None;
     }
     let db = app.try_state::<Database>()?;

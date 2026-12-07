@@ -188,14 +188,20 @@ pub fn sync_backup_now(db: State<Database>) -> Result<String, String> {
             }
         }
 
-        // 5. 记录成功时间
+        // 5. 记录成功时间（若上传期间写入已冻结则仅记日志，远端备份已成功）
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        {
+        if !crate::db::writes_frozen() {
             let conn = db.get_conn();
-            set_setting(&conn, KEY_LAST_TS, &now.to_string())?;
+            if let Err(e) = set_setting(&conn, KEY_LAST_TS, &now.to_string()) {
+                if crate::db::writes_frozen() {
+                    log::warn!("[sync] 写入已冻结，跳过记录同步时间戳：{e}");
+                } else {
+                    return Err(e);
+                }
+            }
         }
         Ok(file_name)
     })();
@@ -384,6 +390,10 @@ fn dav_propfind(ctx: &DavContext, path: &str, depth: u8) -> Result<String, Strin
         req = req.set("Authorization", auth);
     }
     let resp = req.call().map_err(map_dav_error)?;
+    // ureq 2.x 在 redirects(0) 下 3xx 返回 Ok(Response) 而非 Err(Status)，必须显式校验 2xx
+    if !(200..300).contains(&resp.status()) {
+        return Err(map_dav_error(ureq::Error::Status(resp.status(), resp)));
+    }
     let mut body = String::new();
     resp.into_reader()
         .take(8 * 1_048_576)
@@ -413,13 +423,11 @@ fn ensure_remote_dir(ctx: &DavContext) -> Result<(), String> {
             req = req.set("Authorization", auth);
         }
         match req.call() {
-            Ok(_) => {}
-            // 405 = 集合已存在；禁重定向后 3xx 会以 Status 浮出，同样视为已存在。
-            Err(ureq::Error::Status(405, _))
-            | Err(ureq::Error::Status(301, _))
-            | Err(ureq::Error::Status(302, _))
-            | Err(ureq::Error::Status(307, _))
-            | Err(ureq::Error::Status(308, _)) => {}
+            Ok(resp) if (200..300).contains(&resp.status()) => {}
+            // redirects(0) 下 3xx 返回 Ok(Response)：拒绝重定向以免误把登录页/跳转当成建目录成功
+            Ok(resp) => return Err(map_dav_error(ureq::Error::Status(resp.status(), resp))),
+            // 405 = 集合已存在
+            Err(ureq::Error::Status(405, _)) => {}
             Err(e) => return Err(map_dav_error(e)),
         }
     }
@@ -537,6 +545,9 @@ fn dav_get_to_file(ctx: &DavContext, file_name: &str, target: &Path) -> Result<(
         .timeout(TRANSFER_TIMEOUT)
         .call()
         .map_err(map_dav_error)?;
+    if !(200..300).contains(&resp.status()) {
+        return Err(map_dav_error(ureq::Error::Status(resp.status(), resp)));
+    }
     let mut reader = resp.into_reader().take(MAX_DOWNLOAD_BYTES + 1);
     let mut file = std::fs::File::create(target).map_err(|e| format!("创建临时文件失败: {}", e))?;
     let copied = std::io::copy(&mut reader, &mut file).map_err(|e| format!("下载失败: {}", e))?;
@@ -689,13 +700,9 @@ fn split_xml_blocks(xml: &str, local_name: &str) -> Vec<String> {
     let mut cursor = 0;
     while let Some(open_rel) = find_tag_open(&lower[cursor..], &name) {
         let open = cursor + open_rel;
-        // 找到本块的关闭标签
-        let close_pat_a = format!("</{}", name);
+        // 找到本块的关闭标签（同时支持 </response> 与 </d:response>，不误匹配 </responsedescription>）
         let after_open = open + 1;
-        let close_rel = lower[after_open..].find(&close_pat_a).or_else(|| {
-            // 带命名空间前缀的关闭标签：</d:response>
-            find_close_with_prefix(&lower[after_open..], &name)
-        });
+        let close_rel = find_close_with_prefix(&lower[after_open..], &name);
         match close_rel {
             Some(rel) => {
                 let close = after_open + rel;

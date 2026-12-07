@@ -4126,7 +4126,7 @@ dependencies = [
 
 [[package]]
 name = "tag-launcher"
-version = "2.0.1-beta"
+version = "2.0.2-beta"
 dependencies = [
  "base64 0.22.1",
  "clap",

@@ -104,10 +104,14 @@ pub fn selection_of(foreground: isize) -> Result<Vec<String>, String> {
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const JXA_FINDER_SEL: &str = r#"ObjC.import('AppKit');
+function isOk(x) {
+  return x != null && !(typeof x.isNil === 'function' && x.isNil());
+}
 function run() {
   var front = $.NSWorkspace.sharedWorkspace.frontmostApplication;
-  if (!front) return '[]';
-  var bid = front.bundleIdentifier ? ObjC.unwrap(front.bundleIdentifier) : '';
+  if (!isOk(front)) return '[]';
+  var bidObj = front.bundleIdentifier;
+  var bid = isOk(bidObj) ? ObjC.unwrap(bidObj) : '';
   if (bid !== 'com.apple.finder') return '[]';
   var finder = Application('Finder');
   var sel = finder.selection();
@@ -115,10 +119,13 @@ function run() {
   for (var i = 0; i < sel.length; i++) {
     try {
       var u = $.NSURL.URLWithString($(sel[i].url()));
-      if (u) {
+      if (isOk(u)) {
         var fp = u.filePathURL;
-        var p = (fp && fp.path) ? fp.path : u.path;
-        if (p) out.push(ObjC.unwrap(p));
+        var p = (isOk(fp) && isOk(fp.path)) ? fp.path : u.path;
+        if (isOk(p)) {
+          var s = ObjC.unwrap(p);
+          if (typeof s === 'string' && s.length > 0) out.push(s);
+        }
       }
     } catch (e) {}
   }

@@ -171,11 +171,15 @@ pub fn parse_user_shortcut(raw: &str) -> Result<(String, Shortcut), String> {
 
 /// "Ctrl+Alt+KeyK" → "Ctrl+Alt+K"（托盘菜单展示用）
 pub fn display_accelerator(accelerator: &str) -> String {
+    display_accelerator_for(accelerator, cfg!(target_os = "macos"))
+}
+
+fn display_accelerator_for(accelerator: &str, is_mac: bool) -> String {
     accelerator
         .split('+')
         .map(|part| {
             if part == "Super" {
-                if cfg!(target_os = "macos") { "⌘".to_string() } else { "Win".to_string() }
+                if is_mac { "⌘".to_string() } else { "Win".to_string() }
             } else if let Some(k) = part.strip_prefix("Key").filter(|k| k.len() == 1) {
                 k.to_string()
             } else if let Some(d) = part.strip_prefix("Digit").filter(|d| d.len() == 1) {
@@ -472,6 +476,8 @@ pub fn show_main_window(app: &AppHandle) {
     }
     // 唤出即检测外部写入：隐藏期间检测间隔较长，唤出时不等下一轮
     crate::data_sync::poke();
+    // 隐藏期间跳过了周期对账，恢复可见时若距上次已超节流间隔立即补跑
+    crate::services::reconcile_runtime::catch_up_if_due(app);
 }
 
 /// 单实例回调：第二次启动转发来的参数（含 exe 本身）按参数路由处理。
@@ -865,12 +871,12 @@ pub async fn set_hotkey(
     let state = app.state::<DesktopState>();
     // 与热键回调分离：此锁只挡并发 set_hotkey，回调不获取。
     let _update_guard = state.hotkey_update.lock().unwrap_or_else(|e| e.into_inner());
-    let previous = {
+    let (previous, had_startup_error) = {
         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         let previous = inner.registered.get(&action).cloned();
         if previous.as_ref().map(|(_, id)| *id) == next.as_ref().map(|(_, s)| s.id()) {
-            inner.startup_errors.remove(&action);
-            None
+            let had_err = inner.startup_errors.remove(&action).is_some();
+            (None, had_err)
         } else if let Some((text, shortcut)) = &next {
             if let Some((other, _)) = inner
                 .registered
@@ -882,12 +888,18 @@ pub async fn set_hotkey(
                     other.label()
                 ));
             }
-            Some(previous)
+            (Some(previous), false)
         } else {
-            Some(previous)
+            (Some(previous), false)
         }
     };
     let Some(previous) = previous else {
+        // 启动时注册失败的快捷键用户点击「清除」时，须把持久化配置一并清空，避免重启后复活。
+        if had_startup_error && next.is_none() {
+            let db = app.state::<Database>();
+            let conn = db.get_conn();
+            settings_service::set_setting(&conn, &action.setting_key(), "")?;
+        }
         // 快捷键未变：已清启动错误。snapshot 必须在释放 inner 之后调用。
         if action == HotkeyAction::OpenQuick {
             crate::quick::sync_window(&app, quick_window_needed(&app));
@@ -1106,7 +1118,12 @@ mod tests {
     #[test]
     fn display_accelerator_is_readable() {
         assert_eq!(display_accelerator("Ctrl+Alt+KeyK"), "Ctrl+Alt+K");
-        assert_eq!(display_accelerator("Super+Digit1"), "Win+1");
+        assert_eq!(display_accelerator_for("Super+Digit1", false), "Win+1");
+        assert_eq!(display_accelerator_for("Super+Digit1", true), "⌘+1");
+        assert_eq!(
+            display_accelerator("Super+Digit1"),
+            if cfg!(target_os = "macos") { "⌘+1" } else { "Win+1" }
+        );
         assert_eq!(display_accelerator("Ctrl+Shift+F9"), "Ctrl+Shift+F9");
     }
 
@@ -1234,7 +1251,11 @@ mod tests {
         );
         assert_eq!(
             HotkeyAction::CollectSelection.label(),
-            "收纳资源管理器选中项"
+            if cfg!(target_os = "macos") {
+                "收纳访达选中项"
+            } else {
+                "收纳资源管理器选中项"
+            }
         );
         // 托盘菜单只列显示主窗与快速搜索：绑定收纳热键不增加托盘项
         let mut settings = settings_with(Some("Ctrl+Alt+KeyK"));

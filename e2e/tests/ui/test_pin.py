@@ -132,11 +132,14 @@ def test_pin_shares_window_with_quick_search(app, sandbox):
     pin_settings(app, enabled=True, source={"kind": "cabinet", "id": parent})
     wait_until(lambda: surface(qp) == "pin", 5, lambda: surface(qp))
     assert len(quick_pages(app)) == 1, "只有一个 quick 窗口（同一个 WebView）"
+    wait_until(lambda: qp.evaluate("() => innerWidth") < 600, 3,
+               lambda: f"钉住浮窗宽度应收缩完成，当前 {qp.evaluate('() => [innerWidth, innerHeight]')}")
     pin_size = qp.evaluate("() => [innerWidth, innerHeight]")
     summon(app, qp)
     assert surface(qp) == "search"
     assert qp.evaluate("() => document.activeElement?.dataset?.testid") == "quick-input"
-    assert qp.evaluate("() => innerWidth") == 680, "搜索表面用快速窗尺寸"
+    wait_until(lambda: qp.evaluate("() => innerWidth") == 680, 3,
+               lambda: f"搜索表面应为快速窗宽度 680，当前 {qp.evaluate('() => [innerWidth, innerHeight]')}")
     app.invoke("quick_hide")
     wait_until(lambda: surface(qp) == "pin", 5, lambda: surface(qp))
     assert is_visible(qp), "搜索收起后还原钉住视图，不隐藏"

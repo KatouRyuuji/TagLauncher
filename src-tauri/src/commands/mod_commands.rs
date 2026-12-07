@@ -581,7 +581,15 @@ pub fn remove_mod_file(
     mod_id: String,
     relative_path: String,
 ) -> Result<(), String> {
+    let mod_root = registry
+        .get_mod_path(&mod_id)
+        .ok_or_else(|| format!("Mod '{}' not found", mod_id))?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
     let path = resolve_mod_file_path(&registry, &mod_id, &relative_path)?;
+    if path == mod_root {
+        return Err("Cannot remove mod root directory".to_string());
+    }
     if path.is_file() {
         std::fs::remove_file(&path).map_err(|e| e.to_string())
     } else if path.is_dir() {

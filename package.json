@@ -1,6 +1,6 @@
 {
   "name": "tag-launcher",
-  "version": "2.0.1-beta",
+  "version": "2.0.2-beta",
   "description": "用标签、文件柜和搜索管理并启动本地文件的跨平台桌面应用（Windows & macOS）",
   "type": "module",
   "scripts": {

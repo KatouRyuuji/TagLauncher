@@ -3,7 +3,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProper
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Check, X } from "lucide-react";
 import { createPortal } from "react-dom";
-import type { ItemWithTags, Tag } from "../types";
+import type { AddNewTagResult, ItemWithTags, Tag } from "../types";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { useImeComposition } from "../hooks/useImeComposition";
 import { useFocusTrap } from "../hooks/useFocusTrap";
@@ -28,7 +28,7 @@ interface ItemTagsEditorProps {
   item: ItemWithTags;
   tags: Tag[];
   onSave: (tagIds: number[]) => Promise<void>;
-  onAddNewTag: (name: string, baseTagIds: number[]) => Promise<number[]>;
+  onAddNewTag: (name: string, baseTagIds: number[]) => Promise<AddNewTagResult>;
   /** 取消时回收本次会话新建但未落库的空标签 */
   onRecycleNewTags?: (tagIds: number[]) => Promise<void>;
   onClose: () => void;
@@ -94,20 +94,10 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
     return () => { cancelled = true; };
   }, [appliedTagFilter, pinyinReady]);
   const tagFilterIme = useImeComposition<string>(setAppliedTagFilter);
-  // 跟踪本次会话中通过 quick-create 真正新建的标签 id（复用同名已有标签不计入）
-  const knownTagIdsRef = useRef<Set<number>>(new Set(tags.map((t) => t.id)));
+  // 仅记录本次会话中通过 quick-create 实际新建的标签 id（复用同名已有标签或外部并发新增的标签绝不计入）
   const createdTagIdsRef = useRef<number[]>([]);
   const trapRef = useFocusTrap<HTMLDivElement>({ active: true });
   const listScrollRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    for (const tag of tags) {
-      if (!knownTagIdsRef.current.has(tag.id)) {
-        knownTagIdsRef.current.add(tag.id);
-        createdTagIdsRef.current.push(tag.id);
-      }
-    }
-  }, [tags]);
 
   const handleClose = () => {
     if (saving || creating) return;
@@ -155,7 +145,12 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
 
     setCreating(true);
     try {
-      const nextIds = await onAddNewTag(name, selectedIds);
+      const result = await onAddNewTag(name, selectedIds);
+      const nextIds = Array.isArray(result) ? result : result.tagIds;
+      const createdTagId = Array.isArray(result) ? undefined : result.createdTagId;
+      if (createdTagId !== undefined && !createdTagIdsRef.current.includes(createdTagId)) {
+        createdTagIdsRef.current.push(createdTagId);
+      }
       setSelectedIds(nextIds);
       setNewTagName("");
     } catch (err) {

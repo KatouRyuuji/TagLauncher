@@ -10,6 +10,7 @@ pub fn get_setting(conn: &Connection, key: &str) -> Option<String> {
 
 /// 写入设置值
 pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
+    crate::db::ensure_writes_allowed()?;
     conn.execute(
         "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)",
         [key, value],

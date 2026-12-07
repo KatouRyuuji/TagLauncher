@@ -296,7 +296,7 @@ function run(argv) {
             .name("tl-open-with".into())
             .spawn(move || {
                 const SCRIPT: &str = r#"on run argv
-    set chosenApp to POSIX path of (choose application with prompt "选择用于打开此文件的应用程序：")
+    set chosenApp to POSIX path of (choose application with prompt "选择用于打开此文件的应用程序：" as alias)
     do shell script "/usr/bin/open -a " & quoted form of chosenApp & " -- " & quoted form of (item 1 of argv)
 end run"#;
                 let res = std::process::Command::new("/usr/bin/osascript")
@@ -388,35 +388,45 @@ pub fn open_with_dialog(db: State<Database>, id: i64) -> Result<(), String> {
 /// - 依次回退 `NSFilenamesPboardType` 与 `public.utf8-plain-text`。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const JXA_READ_PATHS: &str = r#"ObjC.import('AppKit');
+function isOk(x) {
+  return x != null && !(typeof x.isNil === 'function' && x.isNil());
+}
 function run() {
   var pb = $.NSPasteboard.generalPasteboard;
   var out = [];
   var items = pb.pasteboardItems;
-  if (items && items.count > 0) {
+  if (isOk(items) && items.count > 0) {
     for (var i = 0; i < items.count; i++) {
       var raw = items.objectAtIndex(i).stringForType($('public.file-url'));
-      if (raw) {
+      if (isOk(raw)) {
         var u = $.NSURL.URLWithString(raw);
-        if (u) {
+        if (isOk(u)) {
           var fp = u.filePathURL;
-          var p = (fp && fp.path) ? fp.path : u.path;
-          if (p) out.push(ObjC.unwrap(p));
+          var p = (isOk(fp) && isOk(fp.path)) ? fp.path : u.path;
+          if (isOk(p)) {
+            var s = ObjC.unwrap(p);
+            if (typeof s === 'string' && s.length > 0) out.push(s);
+          }
         }
       }
     }
     if (out.length > 0) return JSON.stringify(out);
   }
   var legacy = pb.propertyListForType($('NSFilenamesPboardType'));
-  if (legacy && legacy.count > 0) {
+  if (isOk(legacy) && legacy.count > 0) {
     for (var j = 0; j < legacy.count; j++) {
       var lp = legacy.objectAtIndex(j);
-      if (lp) out.push(ObjC.unwrap(lp));
+      if (isOk(lp)) {
+        var ls = ObjC.unwrap(lp);
+        if (typeof ls === 'string' && ls.length > 0) out.push(ls);
+      }
     }
     if (out.length > 0) return JSON.stringify(out);
   }
-  var s = pb.stringForType($('public.utf8-plain-text'));
-  if (s) {
-    return JSON.stringify(ObjC.unwrap(s).split(/\r?\n/));
+  var txt = pb.stringForType($('public.utf8-plain-text'));
+  if (isOk(txt)) {
+    var ts = ObjC.unwrap(txt);
+    if (typeof ts === 'string' && ts.length > 0) return JSON.stringify(ts.split(/\r?\n/));
   }
   return '[]';
 }"#;

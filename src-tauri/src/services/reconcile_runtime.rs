@@ -90,7 +90,9 @@ pub fn run_sweep(app: &AppHandle) -> Result<ReconcileSummary, String> {
         });
     }
     let started = Instant::now();
-    let scheduler = app.state::<ReconcileScheduler>();
+    let Some(scheduler) = app.try_state::<ReconcileScheduler>() else {
+        return Err("对账调度器尚未初始化".to_string());
+    };
     let _sweep = scheduler
         .sweep_lock
         .lock()
@@ -150,20 +152,20 @@ pub fn request_reconcile(app: &AppHandle, force: bool) -> bool {
     if crate::lifecycle::is_shutting_down() || crate::db::writes_frozen() {
         return false;
     }
-    let scheduler = app.state::<ReconcileScheduler>();
+    let Some(scheduler) = app.try_state::<ReconcileScheduler>() else {
+        return false;
+    };
     {
         let _gate = scheduler
             .gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if scheduler.in_flight.swap(true, Ordering::SeqCst) {
+        if scheduler.in_flight.load(Ordering::SeqCst) {
             if force {
                 scheduler.pending_force.store(true, Ordering::SeqCst);
             }
             return false;
         }
-    }
-    {
         let mut last = scheduler
             .last_run
             .lock()
@@ -171,12 +173,12 @@ pub fn request_reconcile(app: &AppHandle, force: bool) -> bool {
         if !force {
             if let Some(prev) = *last {
                 if prev.elapsed() < THROTTLE {
-                    scheduler.in_flight.store(false, Ordering::SeqCst);
                     return false;
                 }
             }
         }
         *last = Some(Instant::now());
+        scheduler.in_flight.store(true, Ordering::SeqCst);
     }
     let handle = app.clone();
     std::thread::spawn(move || {
@@ -221,12 +223,36 @@ impl Drop for ResetOnPanic<'_> {
     }
 }
 
-/// 60s 周期源：应用生命周期内常驻，节流窗口内自动跳过；收到退出信号立即唤醒结束。
+/// 主窗当前是否可见且未最小化：全隐藏驻留托盘时跳过周期全库磁盘对账，避免空转耗电与唤醒磁盘。
+fn main_window_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+}
+
+/// 主窗从隐藏/最小化恢复时调用：仅当之前至少完成过一次对账且距离上次已满节流窗口（60s）才补跑，
+/// 不抢在冷启动 2s 延迟对账之前触发。
+pub fn catch_up_if_due(app: &AppHandle) -> bool {
+    let Some(scheduler) = app.try_state::<ReconcileScheduler>() else {
+        return false;
+    };
+    let due = scheduler
+        .last_run
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some_and(|prev| prev.elapsed() >= THROTTLE);
+    if due {
+        request_reconcile(app, false)
+    } else {
+        false
+    }
+}
+
+/// 60s 周期源：应用生命周期内常驻，节流窗口内或主窗隐藏驻留时自动跳过；收到退出信号立即唤醒结束。
 pub fn spawn_periodic(app: &AppHandle) {
     let handle = app.clone();
     std::thread::spawn(move || {
         while crate::lifecycle::sleep_or_shutdown(THROTTLE) {
-            if !crate::db::writes_frozen() {
+            if !crate::db::writes_frozen() && main_window_visible(&handle) {
                 request_reconcile(&handle, false);
             }
         }

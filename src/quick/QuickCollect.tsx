@@ -27,6 +27,7 @@ import {
   type CollectSession,
   type FolderMode,
 } from "../lib/collect";
+import { isImeKeyboardEvent } from "../lib/itemQuery";
 import type { Cabinet, Tag } from "../types";
 import { stepIndex } from "./quickModel";
 import { buildCabinetPathLabels } from "../lib/cabinetTree";
@@ -65,9 +66,23 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
   const autoTried = useRef<number | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const filterRef = useRef<HTMLInputElement>(null);
+  const tagListRef = useRef<HTMLUListElement>(null);
+  const doneTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const namesRef = useRef<{ tags: Tag[]; cabinets: Cabinet[] }>({ tags: [], cabinets: [] });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (doneTimerRef.current !== null) {
+        window.clearTimeout(doneTimerRef.current);
+        doneTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const finish = useCallback((handled: number) => {
     void db.collectFinish(sessionRef.current.id, handled).catch(() => {}).finally(onClose);
@@ -91,6 +106,7 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
       if (rememberIt) await db.setCollectPreference(toPreference(choice, classified.folders.length > 0));
       const ids = res.items.map((item) => item.id);
       if (ids.length > 0) announceWindowWrite({ source: "quick", itemIds: ids, tagsChanged: false });
+      if (!mountedRef.current) return;
       const existing = res.items.length - res.createdCount;
       const parts = [`已${describeChoice(choice, namesRef.current.tags, namesRef.current.cabinets)}：新建 ${res.createdCount} 项`];
       if (existing > 0) parts.push(`已存在 ${existing} 项`);
@@ -98,8 +114,13 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
       if (truncated) parts.push("文件夹很大，只导入了前 2000 个文件");
       setOutcome({ text: parts.join("，"), created: res.createdCount, existing, failed: res.failed.length, auto });
       setStep("done");
-      window.setTimeout(() => finish(paths.length), auto ? AUTO_DONE_MS : DONE_MS);
+      if (doneTimerRef.current !== null) window.clearTimeout(doneTimerRef.current);
+      doneTimerRef.current = window.setTimeout(() => {
+        doneTimerRef.current = null;
+        if (mountedRef.current) finish(paths.length);
+      }, auto ? AUTO_DONE_MS : DONE_MS);
     } catch (e) {
+      if (!mountedRef.current) return;
       setError(`收纳失败：${errorText(e)}`);
       setStep("choose");
     }
@@ -137,11 +158,27 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
 
   useEffect(() => {
     if (step === "tag") filterRef.current?.focus();
-    else if (step === "choose" || step === "cabinet") rootRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+    else if (step === "choose" || step === "cabinet") {
+      const btn = rootRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)");
+      if (btn) btn.focus();
+      else rootRef.current?.focus();
+    }
   }, [step]);
 
   const choiceBase = { folderMode, tagIds: [] as number[], cabinetId: null as number | null };
-  const cancel = () => finish(sessionRef.current.paths.length);
+  const cancel = useCallback(() => finish(sessionRef.current.paths.length), [finish]);
+
+  useEffect(() => {
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.key === "Process") return;
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      if (step === "tag" || step === "cabinet") setStep("choose");
+      else if (step === "choose") cancel();
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
+  }, [step, cancel]);
   const runImport = () => void execute({ ...choiceBase, action: "import" }, false, remember);
   const runTag = () => {
     if (picked.length > 0) void execute({ ...choiceBase, action: "tag", tagIds: picked }, false, remember);
@@ -152,19 +189,26 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
     const q = filter.trim().toLowerCase();
     return q ? tags.filter((t) => t.name.toLowerCase().includes(q)) : tags;
   }, [tags, filter]);
+  const renderedTags = useMemo(() => visibleTags.slice(0, 80), [visibleTags]);
   const pickedSet = useMemo(() => new Set(picked), [picked]);
   const targets = useMemo(() => collectableCabinets(cabinets), [cabinets]);
   const cabinetLabels = useMemo(() => buildCabinetPathLabels(cabinets), [cabinets]);
   const togglePick = (id: number) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
 
+  useEffect(() => {
+    if (step !== "tag") return;
+    tagListRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" });
+  }, [step, index]);
+
   const onKeyDown = (event: React.KeyboardEvent) => {
+    if (isImeKeyboardEvent(event)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       if (step === "tag" || step === "cabinet") setStep("choose");
       else if (step === "choose") cancel();
       return;
     }
-    if (step === "choose" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    if (step === "choose" && session.paths.length > 0 && !event.ctrlKey && !event.altKey && !event.metaKey) {
       const k = event.key.toLowerCase();
       if (k === "t") { event.preventDefault(); setIndex(0); setStep("tag"); }
       else if (k === "c") { event.preventDefault(); setIndex(0); setStep("cabinet"); }
@@ -173,14 +217,15 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
   };
 
   const onTagKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isImeKeyboardEvent(event)) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      setIndex((i) => stepIndex(visibleTags.length, Math.min(i, visibleTags.length - 1), event.key === "ArrowDown" ? 1 : -1));
+      setIndex((i) => stepIndex(renderedTags.length, Math.min(i, renderedTags.length - 1), event.key === "ArrowDown" ? 1 : -1));
     } else if (event.key === "Enter") {
       event.preventDefault();
       if (event.ctrlKey || event.metaKey) runTag();
       else {
-        const tag = visibleTags[Math.min(index, visibleTags.length - 1)];
+        const tag = renderedTags[Math.min(index, renderedTags.length - 1)];
         if (tag) togglePick(tag.id);
       }
     }
@@ -191,7 +236,7 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
   const busy = step === "running" || step === "done";
 
   return (
-    <div className="quick-shell quick-collect" data-testid="quick-collect" data-session-id={session.id} ref={rootRef} onKeyDown={onKeyDown}>
+    <div className="quick-shell quick-collect" data-testid="quick-collect" data-session-id={session.id} ref={rootRef} tabIndex={-1} onKeyDown={onKeyDown}>
       <div className="quick-collect-title" data-testid="collect-summary" data-count={count} data-invocations={session.invocations}>
         收纳 {count} 项{hasFolders ? `（含 ${folders!.length} 个文件夹）` : ""}
         {session.invocations > 1 && <span className="quick-collect-note">合并了 {session.invocations} 次右键调用</span>}
@@ -204,7 +249,10 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
       )}
       <div className="quick-collect-body">
       {count === 0 ? (
-        <div className="quick-empty">没有可收纳的有效路径。</div>
+        <div className="quick-empty">
+          <span>没有可收纳的有效路径。</span>
+          <button type="button" className="quick-button" onClick={cancel}>关闭</button>
+        </div>
       ) : step === "tag" ? (
         <div className="quick-picker" data-testid="collect-tag-picker">
           <div className="quick-picker-title">选标签（Enter 勾选，{isMacPlatform() ? "⌘" : "Ctrl"}+Enter 收纳，Esc 返回）</div>
@@ -217,9 +265,9 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
             onChange={(e) => { setFilter(e.target.value); setIndex(0); }}
             onKeyDown={onTagKeyDown}
           />
-          <ul role="listbox" aria-label="标签" aria-multiselectable="true" className="quick-list">
-            {visibleTags.length === 0 && <li className="quick-empty">没有匹配的标签（新建标签请在主窗口操作）</li>}
-            {visibleTags.slice(0, 80).map((tag, i) => {
+          <ul ref={tagListRef} role="listbox" aria-label="标签" aria-multiselectable="true" className="quick-list">
+            {renderedTags.length === 0 && <li className="quick-empty">没有匹配的标签（新建标签请在主窗口操作）</li>}
+            {renderedTags.map((tag, i) => {
               const checked = pickedSet.has(tag.id);
               return (
                 <li
@@ -255,6 +303,9 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
               </button>
             ))}
           </div>
+          <button type="button" className="quick-button" onClick={() => setStep("choose")}>
+            返回
+          </button>
         </div>
       ) : (
         <>

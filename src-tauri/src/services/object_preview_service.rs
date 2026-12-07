@@ -86,11 +86,16 @@ pub fn list_object_directory(path: &str) -> Result<Vec<ObjectDirectoryEntry>, St
             break;
         }
         let Ok(entry) = entry else { continue };
-        let Ok(meta) = entry.metadata() else { continue };
-        if meta.file_type().is_symlink() {
+        let path_buf = entry.path();
+        // 使用 symlink_metadata + Reparse Tag 精确过滤符号链接与 NTFS 目录联接，
+        // 避免预览目录钻取逃逸已注册的对象范围，同时不误伤 OneDrive / iCloud 云盘目录。
+        let Ok(sym_meta) = std::fs::symlink_metadata(&path_buf) else {
+            continue;
+        };
+        if crate::services::file_identity::is_symlink_or_junction(&path_buf, &sym_meta) {
             continue;
         }
-        let path_buf = entry.path();
+        let meta = sym_meta;
         let is_app_bundle =
             meta.is_dir() && crate::services::item_service::is_app_bundle_name_or_path(&path_buf);
         let is_dir = meta.is_dir() && !is_app_bundle;

@@ -31,8 +31,10 @@ pub fn set_master_enabled(conn: &Connection, enabled: bool) -> Result<(), String
 }
 
 pub fn set_item_watch(conn: &Connection, item_id: i64, enabled: bool) -> Result<(), String> {
+    crate::db::ensure_writes_allowed()?;
+    let tx = crate::db::write_tx(conn).map_err(|e| e.to_string())?;
     if enabled {
-        let (item_type, missing, path): (String, i64, String) = conn
+        let (item_type, missing, path): (String, i64, String) = tx
             .query_row(
                 "SELECT type, is_missing, path FROM items WHERE id = ?1",
                 [item_id],
@@ -45,18 +47,19 @@ pub fn set_item_watch(conn: &Connection, item_id: i64, enabled: bool) -> Result<
         if missing != 0 {
             return Err("失效的文件夹不能打开监视".to_string());
         }
-        conn.execute(
+        tx.execute(
             "INSERT INTO watch_roots (item_id, enabled, recursive) VALUES (?1, 1, 1)
              ON CONFLICT(item_id) DO UPDATE SET enabled = 1",
             [item_id],
         )
         .map_err(|e| e.to_string())?;
         // 新开监视：该根之下已有散文件也藏出默认「全部」，与 v025 同一口径；根对象本身不改。
-        crate::db::hide_from_all::backfill_under_folder(conn, &path).map_err(|e| e.to_string())?;
+        crate::db::hide_from_all::backfill_under_folder(&tx, &path).map_err(|e| e.to_string())?;
     } else {
-        conn.execute("UPDATE watch_roots SET enabled = 0 WHERE item_id = ?1", [item_id])
+        tx.execute("UPDATE watch_roots SET enabled = 0 WHERE item_id = ?1", [item_id])
             .map_err(|e| e.to_string())?;
     }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -433,8 +436,21 @@ fn active_root_path(db: &crate::db::Database, key: RootKey) -> Option<String> {
 /// 对单个监视根做一次全量补扫：遍历（上限 WATCH_SCAN_CAP）后只把库里没有的路径交给 add_items。
 /// 根目录不存在（盘离线）时直接返回空结果，不报错。
 pub fn scan_root(db: &crate::db::Database, key: RootKey) -> Result<AddItemsResult, String> {
+    scan_root_with_stop(db, key, None)
+}
+
+/// 可响应重载取消信号（`stop`）的补扫变体，供 `FolderWatchHub` 工作线程使用。
+pub fn scan_root_with_stop(
+    db: &crate::db::Database,
+    key: RootKey,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<AddItemsResult, String> {
+    let cancelled = || {
+        crate::lifecycle::is_shutting_down()
+            || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+    };
     crate::db::ensure_writes_allowed()?;
-    if crate::lifecycle::is_shutting_down() {
+    if cancelled() {
         return Ok(empty_add_result());
     }
     let Some(root) = active_root_path(db, key) else {
@@ -451,7 +467,7 @@ pub fn scan_root(db: &crate::db::Database, key: RootKey) -> Result<AddItemsResul
     if truncated {
         log::warn!("[folder-watch] {key} 超过 {WATCH_SCAN_CAP} 项，超出部分未同步");
     }
-    if crate::lifecycle::is_shutting_down() {
+    if cancelled() {
         return Ok(empty_add_result());
     }
     prune_ignored_under(db, &root)?;
@@ -463,10 +479,10 @@ pub fn scan_root(db: &crate::db::Database, key: RootKey) -> Result<AddItemsResul
         .into_iter()
         .filter(|path| !known.contains(&path_key(path)) && !is_ignored(path, &ignored))
         .collect();
-    // 分批入库；每批前响应退出，中止时不写 last_scan_at，下一启动重新补扫。
+    // 分批入库；每批前响应退出/重载取消，中止时不写 last_scan_at，下一轮重新补扫。
     let mut result = empty_add_result();
     for chunk in fresh.chunks(SCAN_ADD_CHUNK) {
-        if crate::lifecycle::is_shutting_down() {
+        if cancelled() {
             return Ok(result);
         }
         let part = crate::services::item_service::add_items_with_context(
@@ -478,7 +494,7 @@ pub fn scan_root(db: &crate::db::Database, key: RootKey) -> Result<AddItemsResul
         result.items.extend(part.items);
         result.failed.extend(part.failed);
     }
-    if crate::lifecycle::is_shutting_down() {
+    if cancelled() {
         return Ok(result);
     }
     {
@@ -486,6 +502,75 @@ pub fn scan_root(db: &crate::db::Database, key: RootKey) -> Result<AddItemsResul
         mark_scanned(&conn, key, truncated);
     }
     Ok(result)
+}
+
+/// 跨平台前缀剥离：兼容 Windows 大小写/分隔符差异及 macOS FSEvents 规范路径（如 `/private/var` vs `/var`）。
+fn strip_root_prefix(path: &Path, root: &Path, canonical_root: Option<&Path>) -> Option<std::path::PathBuf> {
+    if !root.as_os_str().is_empty() {
+        if let Ok(rel) = path.strip_prefix(root) {
+            return Some(rel.to_path_buf());
+        }
+    }
+    if let Some(canon) = canonical_root.filter(|c| !c.as_os_str().is_empty()) {
+        if let Ok(rel) = path.strip_prefix(canon) {
+            return Some(rel.to_path_buf());
+        }
+    }
+    let norm = |p: &Path| -> String {
+        let raw = p.to_string_lossy();
+        let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            raw.into_owned()
+        };
+        let s = stripped.replace('/', "\\");
+        let trimmed = s.trim_end_matches('\\');
+        if trimmed.ends_with(':') {
+            format!("{trimmed}\\")
+        } else if trimmed.is_empty() {
+            if s.is_empty() {
+                String::new()
+            } else {
+                "\\".to_string()
+            }
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let check_ci = |base: &Path| -> Option<std::path::PathBuf> {
+        let base_s = norm(base);
+        let path_s = norm(path);
+        if base_s.is_empty() || path_s.len() <= base_s.len() || !path_s.is_char_boundary(base_s.len()) {
+            return None;
+        }
+        let bytes = path_s.as_bytes();
+        let (prefix, rest) = if base_s.ends_with('\\') {
+            (&path_s[..base_s.len()], &path_s[base_s.len()..])
+        } else if bytes.get(base_s.len()) == Some(&b'\\') {
+            (&path_s[..base_s.len()], &path_s[base_s.len() + 1..])
+        } else {
+            return None;
+        };
+        let eq = if cfg!(any(windows, target_os = "macos")) {
+            prefix.eq_ignore_ascii_case(&base_s)
+        } else {
+            prefix == base_s
+        };
+        if !eq || rest.is_empty() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            Some(std::path::PathBuf::from(rest))
+        }
+        #[cfg(not(windows))]
+        {
+            Some(std::path::PathBuf::from(rest.replace('\\', "/")))
+        }
+    };
+    check_ci(root).or_else(|| canonical_root.and_then(check_ci))
 }
 
 /// 把变更通知里的新增/移入路径展开为待入库条目：须位于 root 下，自 root 起每一级都不被跳过规则排除；
@@ -497,13 +582,21 @@ pub fn expand_event_paths(
 ) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let canonical_root = std::fs::canonicalize(root).ok();
     for path in paths {
-        let Ok(relative) = path.strip_prefix(root) else {
+        let Some(relative) = strip_root_prefix(path, root, canonical_root.as_deref()) else {
             continue;
         };
         if relative.as_os_str().is_empty() {
             continue;
         }
+        // 使用规范化后的实际入库路径（保留库中 root 前缀风格），避免 macOS `/private/var` 造成路径双份
+        let effective_path = root.join(&relative);
+        let probe_path = if effective_path.exists() {
+            effective_path.as_path()
+        } else {
+            path.as_path()
+        };
         let mut current = root.to_path_buf();
         let mut skipped = false;
         let mut enclosing_app_bundle: Option<std::path::PathBuf> = None;
@@ -525,18 +618,18 @@ pub fn expand_event_paths(
         }
         let candidates = if let Some(app_dir) = enclosing_app_bundle {
             vec![app_dir.to_string_lossy().to_string()]
-        } else if path.is_dir() {
+        } else if probe_path.is_dir() {
             let (mut entries, _) = crate::services::import_paths::walk_folder_entries(
-                path,
+                probe_path,
                 WATCH_SCAN_CAP,
                 include_dirs,
             );
             if include_dirs {
-                entries.insert(0, path.to_string_lossy().to_string());
+                entries.insert(0, probe_path.to_string_lossy().to_string());
             }
             entries
-        } else if path.is_file() {
-            vec![path.to_string_lossy().to_string()]
+        } else if probe_path.is_file() {
+            vec![probe_path.to_string_lossy().to_string()]
         } else {
             Vec::new()
         };
@@ -659,5 +752,41 @@ mod tests {
             ".app 包及其内部 FSEvents 通知应折叠为单一 .app 应用条目"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_root_prefix_handles_utf8_boundaries_and_verbatim_prefix() {
+        // 多字节 UTF-8 落在 base_s.len() 字节边界中间时不得 panic
+        assert_eq!(
+            strip_root_prefix(Path::new(r"\\服务器\share\a.txt"), Path::new(r"C:\"), None),
+            None
+        );
+        assert_eq!(
+            strip_root_prefix(Path::new("中文/a.txt"), Path::new("/"), None),
+            None
+        );
+        // Windows canonicalize 产生的 `\\?\` 扩展前缀应与普通通知路径正确匹配
+        assert_eq!(
+            strip_root_prefix(
+                Path::new(r"D:\WatchDir\sub\item.txt"),
+                Path::new(r"D:\LinkDir"),
+                Some(Path::new(r"\\?\D:\WatchDir")),
+            ),
+            Some(std::path::PathBuf::from(if cfg!(windows) {
+                r"sub\item.txt"
+            } else {
+                "sub/item.txt"
+            }))
+        );
+        // 空根路径不得匹配任何绝对路径；多尾斜杠根路径（C:\\ / //）规范化后正常剥离
+        assert_eq!(strip_root_prefix(Path::new("/a.txt"), Path::new(""), None), None);
+        assert_eq!(
+            strip_root_prefix(Path::new(r"c:\a.txt"), Path::new(r"C:\\"), None),
+            Some(std::path::PathBuf::from("a.txt"))
+        );
+        assert_eq!(
+            strip_root_prefix(Path::new("/a.txt"), Path::new("//"), None),
+            Some(std::path::PathBuf::from("a.txt"))
+        );
     }
 }

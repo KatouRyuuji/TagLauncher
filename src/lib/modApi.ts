@@ -621,8 +621,8 @@ async function toggleFavorite(id: number): Promise<boolean> { const r = await db
 async function addCabinet(name: string, color: string): Promise<Cabinet> { const r = await db.addCabinet(name, color); await notifyCabinetsRefreshed(); return r; }
 async function updateCabinet(id: number, n: string, c: string): Promise<void> { await db.updateCabinet(id, n, c); await notifyCabinetsRefreshed(); }
 async function removeCabinet(id: number): Promise<void> { await db.removeCabinet(id); await notifyCabinetsRefreshed(); }
-async function addItemToCabinet(cId: number, iId: number): Promise<void> { await db.addItemToCabinet(cId, iId); notifyCabinetItemsChanged(cId, [iId]); }
-async function removeItemFromCabinet(cId: number, iId: number): Promise<void> { await db.removeItemFromCabinet(cId, iId); notifyCabinetItemsChanged(cId, [iId]); }
+async function addItemToCabinet(cId: number, iId: number): Promise<void> { await db.addItemToCabinet(cId, iId); notifyCabinetItemsChanged(cId, [iId]); await notifyItemsRefreshed(); }
+async function removeItemFromCabinet(cId: number, iId: number): Promise<void> { await db.removeItemFromCabinet(cId, iId); notifyCabinetItemsChanged(cId, [iId]); await notifyItemsRefreshed(); }
 
 // 数据写入（批量版）：走后端原子批量命令，成功后派发对应变更事件
 async function removeItems(ids: number[]): Promise<void> {
@@ -636,10 +636,12 @@ async function setManyItemTags(updates: Array<{ itemId: number; tagIds: number[]
 async function addItemsToCabinet(cabinetId: number, itemIds: number[]): Promise<void> {
   await db.addItemsToCabinet(cabinetId, itemIds);
   notifyCabinetItemsChanged(cabinetId, itemIds);
+  await notifyItemsRefreshed();
 }
 async function removeItemsFromCabinet(cabinetId: number, itemIds: number[]): Promise<void> {
   await db.removeItemsFromCabinet(cabinetId, itemIds);
   notifyCabinetItemsChanged(cabinetId, itemIds);
+  await notifyItemsRefreshed();
 }
 async function launchItems(ids: number[]): Promise<void> {
   if (ids.length === 0) return;

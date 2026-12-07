@@ -32,9 +32,9 @@ describe("全局快捷键录制", () => {
   });
 
   it("友好显示（Windows 与 macOS 各自修饰符）", () => {
-    expect(formatShortcut("Ctrl+Alt+KeyK")).toBe("Ctrl + Alt + K");
-    expect(formatShortcut("Super+Space")).toBe("Win + 空格");
-    expect(formatShortcut("Ctrl+Digit1")).toBe("Ctrl + 1");
+    expect(formatShortcut("Ctrl+Alt+KeyK", false)).toBe("Ctrl + Alt + K");
+    expect(formatShortcut("Super+Space", false)).toBe("Win + 空格");
+    expect(formatShortcut("Ctrl+Digit1", false)).toBe("Ctrl + 1");
     expect(formatShortcut("Super+Space", true)).toBe("⌘ Cmd + 空格");
     expect(formatShortcut("Ctrl+Alt+Shift+KeyK", true)).toBe("⌃ Ctrl + ⌥ Option + ⇧ Shift + K");
   });

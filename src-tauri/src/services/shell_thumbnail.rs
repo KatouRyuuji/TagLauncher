@@ -20,8 +20,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
     GdipCreateBitmapFromHICON, GdipCreateBitmapFromScan0, GdipDisposeImage, GdipSaveImageToFile,
-    GdiplusStartup, GdiplusStartupInput, GpBitmap, GpImage, PixelFormatAlpha, PixelFormatGDI,
-    PixelFormatPAlpha,
+    GdiplusStartup, GdiplusStartupInput, GpBitmap, GpImage, PixelFormatAlpha,
+    PixelFormatCanonical, PixelFormatGDI, PixelFormatPAlpha,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileAttributesW, FILE_ATTRIBUTE_OFFLINE, INVALID_FILE_ATTRIBUTES,
@@ -134,15 +134,17 @@ struct StaJob {
 
 struct StaPool {
     queue: Arc<(Mutex<VecDeque<StaJob>>, Condvar)>,
+    started: usize,
 }
 
 fn sta_pool() -> &'static StaPool {
     static POOL: OnceLock<StaPool> = OnceLock::new();
     POOL.get_or_init(|| {
         let queue = Arc::new((Mutex::new(VecDeque::<StaJob>::new()), Condvar::new()));
+        let mut started = 0usize;
         for idx in 0..STA_POOL_THREADS {
             let q = Arc::clone(&queue);
-            let _ = std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name(format!("tl-shell-sta-{idx}"))
                 .spawn(move || unsafe {
                     let coinit = CoInitializeEx(
@@ -162,8 +164,20 @@ fn sta_pool() -> &'static StaPool {
                         let res = if coinit < 0 && coinit != RPC_E_CHANGED_MODE {
                             Err(format!("CoInitializeEx 失败: 0x{coinit:08x}"))
                         } else {
-                            execute_sta_job(&job.input_path, &job.output_path, job.kind)
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                execute_sta_job(&job.input_path, &job.output_path, job.kind)
+                            })) {
+                                Ok(r) => r,
+                                Err(_) => Err("系统缩略图提取内部异常".to_string()),
+                            }
                         };
+                        // 先从 in_flight 表移除再唤醒等待方，避免新请求误命中已完成槽位拿到旧结果。
+                        {
+                            let mut map = in_flight_map().lock().unwrap_or_else(|e| e.into_inner());
+                            if map.get(&job.output_path).is_some_and(|s| Arc::ptr_eq(s, &job.slot)) {
+                                map.remove(&job.output_path);
+                            }
+                        }
                         let (res_lock, res_cv) = &*job.slot;
                         *res_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                         res_cv.notify_all();
@@ -173,8 +187,14 @@ fn sta_pool() -> &'static StaPool {
                         CoUninitialize();
                     }
                 });
+            if spawned.is_ok() {
+                started += 1;
+            }
         }
-        StaPool { queue }
+        if started == 0 {
+            log::error!("[shell-thumb] 无法启动任何 STA 工作线程");
+        }
+        StaPool { queue, started }
     })
 }
 
@@ -201,6 +221,17 @@ fn run_deduped_job(input_path: &str, output_path: &Path, kind: JobKind) -> Resul
 
     if is_leader {
         let pool = sta_pool();
+        if pool.started == 0 {
+            let mut map = in_flight_map().lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&out_key).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
+                map.remove(&out_key);
+            }
+            let err = Err("系统缩略图线程池不可用".to_string());
+            let (res_lock, res_cv) = &*slot;
+            *res_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
+            res_cv.notify_all();
+            return err;
+        }
         let (q_lock, q_cv) = &*pool.queue;
         q_lock
             .lock()
@@ -219,14 +250,7 @@ fn run_deduped_job(input_path: &str, output_path: &Path, kind: JobKind) -> Resul
     while guard.is_none() {
         guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
     }
-    let result = guard.clone().unwrap();
-    drop(guard);
-
-    if is_leader {
-        let mut map = in_flight_map().lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&out_key);
-    }
-    result
+    guard.clone().unwrap()
 }
 
 /// 提取 path 的系统缩略图并保存为 PNG。取不到缩略图或任一步骤失败时返回 Err。
@@ -496,7 +520,8 @@ unsafe fn save_icon_as_png(icon: HICON, output_path: &Path) -> Result<(), String
                 }
             }
         }
-        save_pixels_as_png(width, height, width * 4, &pixels, output_path)
+        // HICON 的 hbmColor 像素是直通 Alpha（PixelFormat32bppARGB），而非预乘 Alpha（PARGB）
+        save_pixels_as_png(width, height, width * 4, &pixels, false, output_path)
     })();
     if !info.hbmColor.is_null() {
         DeleteObject(info.hbmColor);
@@ -586,7 +611,7 @@ unsafe fn save_hbitmap_as_png(hbmp: HBITMAP, output_path: &Path) -> Result<(), S
             pixel[3] = 255;
         }
     }
-    save_pixels_as_png(width, height, width * 4, &pixels, output_path)
+    save_pixels_as_png(width, height, width * 4, &pixels, true, output_path)
 }
 
 unsafe fn save_pixels_as_png(
@@ -594,10 +619,14 @@ unsafe fn save_pixels_as_png(
     height: i32,
     stride: i32,
     pixels: &[u8],
+    premultiplied: bool,
     output_path: &Path,
 ) -> Result<(), String> {
-    let pixel_format =
-        (11 | (32 << 8) | PixelFormatAlpha | PixelFormatPAlpha | PixelFormatGDI) as i32;
+    let pixel_format = if premultiplied {
+        (11 | (32 << 8) | PixelFormatAlpha | PixelFormatPAlpha | PixelFormatGDI) as i32
+    } else {
+        (10 | (32 << 8) | PixelFormatAlpha | PixelFormatGDI | PixelFormatCanonical) as i32
+    };
     save_gdiplus_png(
         |bitmap| {
             GdipCreateBitmapFromScan0(width, height, stride, pixel_format, pixels.as_ptr(), bitmap)

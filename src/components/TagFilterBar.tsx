@@ -113,7 +113,7 @@ export function TagFilterBar() {
                 aria-pressed={active}
                 aria-label={excluded ? `${tag.name}（已排除）` : undefined}
                 data-excluded={excluded || undefined}
-                title={excluded ? `${tag.name}（已排除，点击取消）` : `${tag.name}（点击取消筛选，右键改为排除）`}
+                title={excluded ? `${tag.name}（已排除，点击转为正向筛选，右键取消排除）` : `${tag.name}（点击取消筛选，右键改为排除）`}
                 style={excluded
                   ? {
                       borderColor: "transparent",

@@ -27,7 +27,8 @@ export function AudioPreviewBody({
   const src = toAssetUrl(item.path);
   const coverSrc = audio?.album_cover_data_url || coverFallbackUrl;
   const audioRef = useRef<HTMLAudioElement>(null);
-  const [coverFailed, setCoverFailed] = useState(!coverSrc);
+  const [coverFailedSrc, setCoverFailedSrc] = useState<string | null>(null);
+  const coverFailed = Boolean(coverSrc) && coverFailedSrc === coverSrc;
   const [failed, setFailed] = useState(!src);
   const [playing, setPlaying] = useState(false);
   const [current, setCurrent] = useState(0);
@@ -84,7 +85,7 @@ export function AudioPreviewBody({
               src={coverSrc}
               alt=""
               className="preview-audio-cover"
-              onError={() => setCoverFailed(true)}
+              onError={() => setCoverFailedSrc(coverSrc ?? null)}
             />
           ) : (
             <div className="preview-audio-cover preview-audio-cover-fallback" aria-hidden="true">

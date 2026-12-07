@@ -37,9 +37,34 @@ pub fn command_line(exe: &str, placeholder: &str) -> String {
     format!("\"{exe}\" {COLLECT_ARG} \"{placeholder}\"")
 }
 
-/// 从已注册的命令行取出 exe 路径（第一个引号对里的内容）
+/// POSIX/zsh 单引号安全转义：彻底禁止 `$()`、反引号、`\` 与 `"` 展开，杜绝壳命令注入。
+pub fn zsh_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+/// 从已注册的命令行取出 exe 路径（同时支持 Windows `"..."` 与 macOS zsh `'...'` 单引号格式）
 pub fn registered_exe(command: &str) -> Option<String> {
-    let rest = command.trim_start().strip_prefix('"')?;
+    let trimmed = command.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        let mut out = String::new();
+        let bytes = rest.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if rest[i..].starts_with("'\\''") {
+                    out.push('\'');
+                    i += 4;
+                    continue;
+                }
+                return Some(out);
+            }
+            let ch = rest[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        return None;
+    }
+    let rest = trimmed.strip_prefix('"')?;
     let end = rest.find('"')?;
     Some(rest[..end].to_string())
 }
@@ -303,7 +328,11 @@ mod platform {
     }
 
     pub fn workflow_document_wflow(exe: &str) -> String {
-        let cmd = xml_escape(&format!("{} >/dev/null 2>&1 &", command_line(exe, "$@")));
+        let raw_cmd = format!(
+            "{} {COLLECT_ARG} \"$@\" >/dev/null 2>&1 &",
+            zsh_single_quote(exe)
+        );
+        let cmd = xml_escape(&raw_cmd);
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -568,6 +597,10 @@ mod tests {
         assert_eq!(registered_exe(&cmd).as_deref(), Some(r"C:\x y\a.exe"));
         assert_eq!(registered_exe("a.exe --collect"), None);
         assert!(same_path(r"C:\X Y\A.EXE", "c:/x y/a.exe"));
+        // macOS zsh 单引号转义与还原（含空格、单引号、$()、反引号与中文）
+        let mac_exe = "/Applications/User's $(id) `uname` 测试/TagLauncher.app/Contents/MacOS/TagLauncher";
+        let mac_cmd = format!("{} {COLLECT_ARG} \"$@\" >/dev/null 2>&1 &", zsh_single_quote(mac_exe));
+        assert_eq!(registered_exe(&mac_cmd).as_deref(), Some(mac_exe));
     }
 
     #[test]

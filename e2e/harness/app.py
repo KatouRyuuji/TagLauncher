@@ -39,7 +39,8 @@ class AppSession:
     """一个运行中的应用进程 + CDP 连接。"""
 
     def __init__(self, pw: Playwright, sandbox: Sandbox, *, cdp: bool = True, args: list[str] | None = None,
-                 dismiss_welcome: bool = True, throttle_update: bool = True, reload: bool = True):
+                 dismiss_welcome: bool = True, throttle_update: bool = True, reload: bool = True,
+                 stealth_off: bool = False, init_stubs: dict[str, object] | None = None):
         self.pw = pw
         self.sb = sandbox
         self.cdp = cdp
@@ -48,6 +49,8 @@ class AppSession:
         # reload=False：保留首帧（如启动期一次性的迁移弹窗）；桩在应用脚本之后注入
         self.reload = reload
         self.throttle_update = throttle_update
+        self.stealth_off = stealth_off
+        self.init_stubs = dict(init_stubs) if init_stubs else {}
         self.proc: subprocess.Popen | None = None
         self.browser: Browser | None = None
         self.page: Page | None = None
@@ -56,6 +59,7 @@ class AppSession:
         self.page_errors: list[str] = []
         self.launch_count = 0
         self.spawned_at_ms: float | None = None
+        self.page_loaded_at: float = 0.0
         self.guard: stealth.Guard | None = None
 
     # ------------------------------------------------------------------ 生命周期
@@ -68,7 +72,7 @@ class AppSession:
         self.launch_count += 1
         log_path = self.sb.root / f"process-{self.launch_count}.log"
         log = log_path.open("w", encoding="utf-8")
-        if stealth.ENABLED and STEALTH["on"] and self.guard is None:
+        if stealth.ENABLED and STEALTH["on"] and not self.stealth_off and self.guard is None:
             self.guard = stealth.Guard(self.sb.root)
         env = self.sb.env(self.port)
         policy = bool(self.cdp and webview2_policy.enabled())
@@ -196,14 +200,24 @@ class AppSession:
         # 应用的启动期更新检查有 8s 延迟，reload 发生在其之前（spike 验证）。
         mark("找到应用页面")
         page.context.add_init_script(STUB_JS)
+        stubs_js = ""
+        if self.init_stubs:
+            stubs_js = "\n".join(
+                f"window.__e2e.stub({json.dumps(cmd)}, {{value: {json.dumps(val)}}});"
+                for cmd, val in self.init_stubs.items()
+            )
+            page.context.add_init_script(stubs_js)
         if not self.throttle_update and self.reload:
             # 测启动期更新检查时，要从"从未检查过"开始。CI 上找到页面可能晚于 8s（f1c4766 实测
             # 10.6s），重载前的页面已跑过一次检查并写下节流时间戳，重载后的检查会被 24h 节流吞掉。
             # 只在本标签页第一次加载时清理（sessionStorage 跨 reload 保留），用例自己的二次重载仍走节流。
             page.context.add_init_script(UPDATE_RESET_JS)
         page.evaluate(STUB_JS)
+        if stubs_js:
+            page.evaluate(stubs_js)
         if self.reload:
             page.reload(wait_until="domcontentloaded")
+        self.page_loaded_at = time.monotonic()
         self.page = page
         page.on("pageerror", lambda err: self.page_errors.append(str(err)))
         if self.reload:
@@ -533,6 +547,7 @@ class AppSession:
     def reload_page(self) -> None:
         """整页重载（IPC 直接改数据后让前端全量重读）；桩随 init script 恢复默认。"""
         self.page.reload(wait_until="domcontentloaded")
+        self.page_loaded_at = time.monotonic()
         self.page.locator('[data-region="root"]').wait_for(state="attached", timeout=60_000)
         self.page.wait_for_function("() => window.__e2e && window.__e2e.calls.some((c) => c.cmd === 'get_tags')"
                                     " && window.__e2e.calls.some((c) => c.cmd === 'view_query')", timeout=30_000)

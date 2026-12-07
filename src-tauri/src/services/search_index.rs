@@ -593,10 +593,14 @@ impl RebuildCache {
                         })
                     };
 
-                    let n_lower = if same_name {
+                    let n_lower = if same_name && same_alias {
                         Arc::clone(&ps.names_lower[pidx])
                     } else {
-                        Arc::<str>::from(name.to_lowercase())
+                        let disp = match alias.map(js_trim) {
+                            Some(a) if !a.is_empty() => a,
+                            _ => name,
+                        };
+                        Arc::<str>::from(disp.to_lowercase())
                     };
 
                     let entry = if same_name
@@ -720,7 +724,11 @@ impl RebuildCache {
                         note: note.map(Box::<str>::from),
                         alias: alias.map(Box::<str>::from),
                     });
-                    let n_lower = Arc::<str>::from(name.to_lowercase());
+                    let disp = match alias.map(js_trim) {
+                        Some(a) if !a.is_empty() => a,
+                        _ => name,
+                    };
+                    let n_lower = Arc::<str>::from(disp.to_lowercase());
                     let tag_texts: Vec<Arc<Text>> = tag_ids_buf
                         .iter()
                         .filter_map(|tid| tag_info_arc.get(tid).map(|t| text_of(&t.name)))
@@ -1613,16 +1621,17 @@ impl SearchIndex {
             }),
         };
 
+        let needle = text.to_lowercase();
         let mut substring = None;
         for id in ids {
             let Some(i) = snap.pos.get(id) else {
                 continue;
             };
             let name = &snap.names_lower[i];
-            if name.starts_with(text) {
+            if name.starts_with(&needle) {
                 return Some(id);
             }
-            if substring.is_none() && name.contains(text) {
+            if substring.is_none() && name.contains(&needle) {
                 substring = Some(id);
             }
         }

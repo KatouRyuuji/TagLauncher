@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { open as dialogOpen, save } from "@tauri-apps/plugin-dialog";
-import { open as shellOpen } from "@tauri-apps/plugin-shell";
+import * as db from "../lib/db";
 import {
   Cloud,
   Database,
@@ -164,7 +164,7 @@ export function SettingsPanel({ open, onClose }: SettingsPanelProps) {
 
     setBusy("folder");
     try {
-      await shellOpen(themeDirectoryInfo.themes_dir);
+      await db.openInExplorer(themeDirectoryInfo.themes_dir);
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error), "error");
     } finally {

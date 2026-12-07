@@ -48,12 +48,28 @@ const cargoToml = readFileSync(join(tauriDir, 'Cargo.toml'), 'utf8');
 const version = packageVersion(/^version\s*=\s*"([^"]+)"/m.exec(cargoToml)[1]);
 const arch = target ? (target.startsWith('aarch64') ? 'arm64' : 'x64') : (process.arch === 'arm64' ? 'arm64' : 'x64');
 
-// MSVC 环境：vswhere → vcvars（x64 主机交叉编 arm64 用 vcvarsamd64_arm64）
+// MSVC 环境：vswhere 按目标架构查找对应 vcvars（x64 主机交叉编 arm64 用 vcvarsamd64_arm64）
 const vswhere = join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
-const vsPath = execFileSync(vswhere, ['-latest', '-products', '*', '-property', 'installationPath'], { encoding: 'utf8' }).trim();
 const hostArm = process.arch === 'arm64';
-const vcvars = join(vsPath, 'VC', 'Auxiliary', 'Build',
-  arch === 'arm64' ? (hostArm ? 'vcvarsarm64.bat' : 'vcvarsamd64_arm64.bat') : (hostArm ? 'vcvarsarm64_amd64.bat' : 'vcvars64.bat'));
+const vcvarsName = arch === 'arm64'
+  ? (hostArm ? 'vcvarsarm64.bat' : 'vcvarsamd64_arm64.bat')
+  : (hostArm ? 'vcvarsarm64_amd64.bat' : 'vcvars64.bat');
+const vcComponent = arch === 'arm64'
+  ? 'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
+  : 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64';
+let vcvars = '';
+if (existsSync(vswhere)) {
+  const found = execFileSync(
+    vswhere,
+    ['-sort', '-products', '*', '-requires', vcComponent, '-find', `VC\\Auxiliary\\Build\\${vcvarsName}`],
+    { encoding: 'utf8' },
+  ).split(/\r?\n/).map((line) => line.trim()).find(Boolean) || '';
+  vcvars = found;
+}
+if (!vcvars || !existsSync(vcvars)) {
+  console.error(`[ERROR] MSVC build script ${vcvarsName} (${vcComponent}) not found via vswhere.`);
+  process.exit(1);
+}
 
 const work = mkdtempSync(join(tmpdir(), 'tl-win11-menu-'));
 try {

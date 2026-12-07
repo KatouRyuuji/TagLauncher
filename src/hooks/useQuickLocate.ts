@@ -8,6 +8,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../stores/appStore";
 import { requestSelectionScrollFollow } from "../components/SelectionCanvas";
+import { resetWorkspaceSearchInput } from "../lib/workspaceChrome";
 import { showToast } from "../lib/toast";
 
 export const QUICK_LOCATE_EVENT = "quick-locate";
@@ -38,6 +39,7 @@ export function useQuickLocate(
           }, QUICK_LOCATE_TIMEOUT_MS),
         };
         useAppStore.getState().clearWorkspaceFilters();
+        resetWorkspaceSearchInput();
         setRequest((n) => n + 1);
       }))
       .then((stop) => {

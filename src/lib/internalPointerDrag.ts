@@ -253,7 +253,7 @@ export function findClosestNumberDataAttribute(
   attributeName: string,
 ): number | null {
   const element = document.elementFromPoint(pointX, pointY);
-  if (!(element instanceof HTMLElement)) {
+  if (!(element instanceof Element)) {
     return null;
   }
 

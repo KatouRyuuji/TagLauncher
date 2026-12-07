@@ -309,14 +309,14 @@ export function ItemListView({
 
   const virtualItems = virtualizer.getVirtualItems();
   useLayoutEffect(() => {
+    rowMetricsRef.current.clear();
+  }, [ids]);
+
+  useLayoutEffect(() => {
     for (const vRow of virtualItems) {
       rowMetricsRef.current.set(vRow.index, { start: vRow.start, size: vRow.size });
     }
   }, [virtualItems]);
-
-  useLayoutEffect(() => {
-    rowMetricsRef.current.clear();
-  }, [ids]);
 
   const firstRow = virtualItems[0]?.index ?? 0;
   const lastRow = virtualItems[virtualItems.length - 1]?.index ?? -1;

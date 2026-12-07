@@ -22,7 +22,7 @@ function parseArgs(argv) {
 }
 
 const target = parseArgs(process.argv.slice(2));
-const isArm64 = target === 'aarch64-pc-windows-msvc';
+const isArm64 = target ? target.startsWith('aarch64') : process.arch === 'arm64';
 const arch = isArm64 ? 'arm64' : 'x64';
 
 const version = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8')).version;

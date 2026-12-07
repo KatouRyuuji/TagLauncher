@@ -197,7 +197,44 @@ pub fn open_in_explorer(path: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let p = Path::new(path);
-        if p.exists() {
+        let is_package_bundle = crate::services::item_service::is_app_bundle_name_or_path(p)
+            || p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "bundle"
+                            | "framework"
+                            | "kext"
+                            | "plugin"
+                            | "pkg"
+                            | "mpkg"
+                            | "xcodeproj"
+                            | "xcworkspace"
+                            | "playground"
+                            | "pages"
+                            | "numbers"
+                            | "key"
+                            | "rtfd"
+                            | "photoslibrary"
+                            | "appex"
+                            | "prefpane"
+                    )
+                });
+        if p.is_dir() && !is_package_bundle {
+            // 普通文件夹显式交由 Finder 打开目录内部（与 Windows `explorer <dir>` 一致），
+            // 指定 `-a Finder` 避免未知第三方 bundle 目录被默认宿主应用直接启动。
+            let status = std::process::Command::new("/usr/bin/open")
+                .arg("-a")
+                .arg("Finder")
+                .arg("--")
+                .arg(path)
+                .status()
+                .map_err(|e| format!("无法在访达中打开文件夹：{e}"))?;
+            if !status.success() {
+                return Err(format!("访达打开目录失败（退出码 {:?}）", status.code()));
+            }
+        } else if p.exists() {
             let status = std::process::Command::new("/usr/bin/open")
                 .arg("-R")
                 .arg("--")
@@ -209,6 +246,8 @@ pub fn open_in_explorer(path: &str) -> Result<(), String> {
             }
         } else if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
             std::process::Command::new("/usr/bin/open")
+                .arg("-a")
+                .arg("Finder")
                 .arg("--")
                 .arg(parent)
                 .status()

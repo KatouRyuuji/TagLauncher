@@ -114,7 +114,7 @@ export function useItemRemoval({
       const untrackedFolder = targets.some(
         (item) => item.type === "folder" && roots.some((root) => isUnderDir(item.path, root)),
       );
-      if (untrackedFolder) plan = planUntrack(itemIds, await db.getItems(), roots);
+      if (untrackedFolder) plan = planUntrack(itemIds, await db.getItems(false), roots);
       const confirmItems = targets.map((item) => ({ name: item.name, path: item.path, type: item.type }));
       return { plan, targets: confirmItems };
     },
@@ -167,8 +167,6 @@ export function useItemRemoval({
       await commitRemove(itemIds, deleteFiles, untrack);
     } catch {
       setRemoveBusyLabel(null);
-      setSkipRemoveItemConfirm(false);
-      setPreferDeleteFiles(false);
       return;
     }
     setRemoveBusyLabel(null);
@@ -189,12 +187,13 @@ export function useItemRemoval({
   }, [commitRemove, pendingBatchRemoveItemIds, pendingRemoveItemId, skipRemoveItemConfirm, untrack]);
 
   const handleCancelRemoveFromApp = useCallback(() => {
+    if (removeBusyLabel !== null) return;
     setPendingRemoveItemId(null);
     setPendingBatchRemoveItemIds(null);
     setSkipRemoveItemConfirm(false);
     setPreferDeleteFiles(false);
     setUntrack(NO_UNTRACK);
-  }, []);
+  }, [removeBusyLabel]);
 
   useEffect(() => {
     const handler = (event: Event) => {

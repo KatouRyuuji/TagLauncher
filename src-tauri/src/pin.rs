@@ -404,6 +404,8 @@ static MOVE_GEN: AtomicU64 = AtomicU64::new(0);
 static LEAVE_GEN: AtomicU64 = AtomicU64::new(0);
 /// 钉住表面时顶栏走原生 HTCAPTION（热路径只读此原子，不锁 Runtime）。
 static CAPTION_DRAG: AtomicBool = AtomicBool::new(false);
+/// 钉住视图是否修改过 quick 窗口属性（resizable / always_on_top / shadow），切回搜索或关闭钉住时按需还原。
+static PIN_ATTRS_DIRTY: AtomicBool = AtomicBool::new(false);
 // Bounded native-input evidence. Synthetic WM_NCHITTEST diagnostics do not count.
 static CAPTION_INPUT_EVENTS: [std::sync::atomic::AtomicU32; 5] =
     [const { std::sync::atomic::AtomicU32::new(0) }; 5];
@@ -430,6 +432,14 @@ fn count(i: usize) {
 
 fn set_caption_drag(on: bool) {
     CAPTION_DRAG.store(on, Ordering::SeqCst);
+}
+
+fn reset_search_window_attrs(window: &WebviewWindow) {
+    if PIN_ATTRS_DIRTY.swap(false, Ordering::SeqCst) {
+        let _ = window.set_resizable(false);
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_shadow(true);
+    }
 }
 
 /// 给 quick 窗口装顶栏原生拖动（幂等）。创建窗口与切到钉住表面时调用。
@@ -776,6 +786,7 @@ pub fn restore(app: &AppHandle) -> Result<(), String> {
         set_foreground_hook(app, false);
         crate::pin_strip::hide(app);
         if let Some(w) = app.get_webview_window(crate::quick::QUICK_LABEL) {
+            reset_search_window_attrs(&w);
             hide_window(&w);
             emit_view(&w);
         }
@@ -793,6 +804,7 @@ pub fn restore(app: &AppHandle) -> Result<(), String> {
         PinMode::Float => {
             set_foreground_hook(app, false);
             crate::pin_strip::hide(app);
+            PIN_ATTRS_DIRTY.store(true, Ordering::SeqCst);
             let _ = window.set_always_on_top(settings.topmost);
             let _ = window.set_resizable(true);
             let _ = window.set_shadow(true);
@@ -801,6 +813,7 @@ pub fn restore(app: &AppHandle) -> Result<(), String> {
             show_no_activate(&window);
         }
         PinMode::Drawer => {
+            PIN_ATTRS_DIRTY.store(true, Ordering::SeqCst);
             let _ = window.set_always_on_top(true);
             let _ = window.set_resizable(false);
             // 无阴影：tao 给带阴影的无边框窗口在客户区四周留出系统边框宽的内缩（Win10 每边约 8px），
@@ -840,11 +853,11 @@ pub fn enter_search(window: &WebviewWindow) {
     set_caption_drag(false);
     if was_pin {
         crate::pin_strip::hide(window.app_handle());
-        let _ = window.set_resizable(false);
-        let _ = window.set_always_on_top(true);
-        let _ = window.set_shadow(true);
+        reset_search_window_attrs(window);
         ignore_own_moves();
         emit_view(window);
+    } else {
+        reset_search_window_attrs(window);
     }
 }
 
@@ -916,7 +929,9 @@ pub fn expand(app: &AppHandle, by_hover: bool) -> Result<bool, String> {
     }
     show_no_activate(&window);
     crate::pin_strip::hide(app);
-    animate(app, &window, start, pw);
+    if !animate(app, &window, start, pw) {
+        return Ok(false);
+    }
     sync_webview_bounds(&window);
     watch_leave(app, by_hover);
     Ok(true)
@@ -942,7 +957,9 @@ pub fn collapse(app: &AppHandle, from_leave: bool) -> Result<bool, String> {
         return Ok(false);
     };
     rt().drawer = DrawerState::Collapsed;
-    animate(app, &window, pw, anim_start(pw, hw));
+    if !animate(app, &window, pw, anim_start(pw, hw)) {
+        return Ok(false);
+    }
     show_handle(app);
     #[cfg(windows)]
     hide_window(&window);
@@ -951,10 +968,11 @@ pub fn collapse(app: &AppHandle, from_leave: bool) -> Result<bool, String> {
 }
 
 /// 贴边锚定地把宽度从 `from` 变到 `to`。按时间插值，阻塞调用线程约 [`ANIM_DURATION`]。
-fn animate(app: &AppHandle, window: &WebviewWindow, from: u32, to: u32) {
+/// 返回 true 表示动画完整走完；被新操作（如唤出搜索/全屏/关闭）打断时返回 false。
+fn animate(app: &AppHandle, window: &WebviewWindow, from: u32, to: u32) -> bool {
     let gen = ANIM_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let Some(m) = drawer_monitor(app) else {
-        return;
+        return false;
     };
     let work = work_of(&m);
     let (_, ph) = drawer_size(work, m.scale_factor());
@@ -965,7 +983,7 @@ fn animate(app: &AppHandle, window: &WebviewWindow, from: u32, to: u32) {
     let started = Instant::now();
     loop {
         if ANIM_GEN.load(Ordering::SeqCst) != gen {
-            return;
+            return false;
         }
         let t = (started.elapsed().as_secs_f64() / ANIM_DURATION.as_secs_f64()).min(1.0);
         let w = anim_at(from, to, t);
@@ -986,6 +1004,7 @@ fn animate(app: &AppHandle, window: &WebviewWindow, from: u32, to: u32) {
             std::thread::sleep(rem);
         }
     }
+    ANIM_GEN.load(Ordering::SeqCst) == gen
 }
 
 /// 把当前客户区尺寸投递给 WebView 控制器（不等待）。动画每帧调用，避免页面停在上一档宽度。
@@ -1061,9 +1080,9 @@ fn left_button_down() -> bool {
         extern "C" {
             fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
         }
-        // SAFETY：CoreGraphics 纯只读查询（kCGEventSourceStateCombinedSessionState = 1,
+        // SAFETY：CoreGraphics 纯只读查询（kCGEventSourceStateCombinedSessionState = 0,
         // kCGMouseButtonLeft = 0），无需辅助功能权限即可判断左键/触控板按压是否尚未松手。
-        unsafe { CGEventSourceButtonState(1, 0) }
+        unsafe { CGEventSourceButtonState(0, 0) }
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     false
@@ -1461,6 +1480,7 @@ pub fn shutdown(app: &AppHandle) {
     MOVE_GEN.fetch_add(1, Ordering::SeqCst);
     LEAVE_GEN.fetch_add(1, Ordering::SeqCst);
     set_caption_drag(false);
+    PIN_ATTRS_DIRTY.store(false, Ordering::SeqCst);
     {
         let mut r = rt();
         r.dragging = false;
@@ -1496,7 +1516,43 @@ mod caption {
     static INSTALLED: AtomicIsize = AtomicIsize::new(0);
 
     fn dpi_scale(hwnd: HWND) -> f64 {
-        // SAFETY：只读查询本进程窗口的 DC
+        use std::sync::OnceLock;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+        type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
+        static GET_DPI_FOR_WINDOW: OnceLock<Option<GetDpiForWindowFn>> = OnceLock::new();
+        let get_dpi_fn = *GET_DPI_FOR_WINDOW.get_or_init(|| {
+            const USER32: [u16; 11] = [
+                b'u' as u16,
+                b's' as u16,
+                b'e' as u16,
+                b'r' as u16,
+                b'3' as u16,
+                b'2' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                0,
+            ];
+            // SAFETY：user32.dll 已加载在 GUI 进程中，按导出名查询 GetDpiForWindow（Win10 1607+）
+            unsafe {
+                let module = GetModuleHandleW(USER32.as_ptr());
+                if module.is_null() {
+                    return None;
+                }
+                let proc = GetProcAddress(module, b"GetDpiForWindow\0".as_ptr());
+                proc.map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, GetDpiForWindowFn>(p))
+            }
+        });
+        if let Some(get_dpi) = get_dpi_fn {
+            // SAFETY：hwnd 是本进程窗口；失败返回 0 时回退系统 DPI
+            let dpi = unsafe { get_dpi(hwnd) };
+            if dpi > 0 {
+                return dpi as f64 / 96.0;
+            }
+        }
+        // SAFETY：回退查询本进程窗口的 DC
         unsafe {
             let hdc = GetDC(hwnd);
             if hdc.is_null() {
@@ -1764,29 +1820,37 @@ pub fn apply_settings(app: &AppHandle, next: PinSettings) -> Result<PinSettings,
     }
     let was_active = active();
     rt().settings = next;
-    // 搜索表面在用时不打断（收起时自然还原到新的钉住视图）
+    // 搜索或收纳表面在用时不打断（收起时自然还原到新的钉住视图）
     let searching = surface() == Surface::Search
         && app
             .get_webview_window(crate::quick::QUICK_LABEL)
             .is_some_and(|w| w.is_visible().unwrap_or(false));
+    let collecting = app
+        .try_state::<crate::collect::CollectState>()
+        .is_some_and(|s| s.snapshot().is_some());
+    let quick_busy = searching || collecting;
     if was_active && !next.active() {
         // 关闭钉住：探头同步关掉。
-        // 快速搜索仍开（共用窗口）：只隐藏，不销毁；f394436 跳过整段 restore 后，
-        // test_pin_shares 窗口仍可见。hide_window 与 destroy 不会同时走。
-        // 快速搜索未开：交给唯一生命周期执行者销毁，不在 UI 回调中等待后台工作。
+        // 快速搜索或收纳正在使用时只关闭钉住钩子与把手，不打断当前活动会话；
+        // 否则按快速搜索是否仍开决定只隐藏或销毁窗口。
         ANIM_GEN.fetch_add(1, Ordering::SeqCst);
+        set_caption_drag(false);
         rt().surface = Surface::Search;
         set_foreground_hook(app, false);
         crate::pin_strip::hide(app);
-        if crate::desktop::quick_window_needed(app) {
-            if let Some(w) = app.get_webview_window(crate::quick::QUICK_LABEL) {
-                hide_window(&w);
-                emit_view(&w);
+        if !quick_busy {
+            if crate::desktop::quick_window_needed(app) {
+                if let Some(w) = app.get_webview_window(crate::quick::QUICK_LABEL) {
+                    reset_search_window_attrs(&w);
+                    hide_window(&w);
+                    emit_view(&w);
+                }
+            } else {
+                PIN_ATTRS_DIRTY.store(false, Ordering::SeqCst);
+                crate::quick::destroy_window(app);
             }
-        } else {
-            crate::quick::destroy_window(app);
         }
-    } else if !searching {
+    } else if !quick_busy {
         restore(app)?;
     }
     crate::desktop::refresh_tray(app);

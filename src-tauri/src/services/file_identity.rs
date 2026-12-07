@@ -105,6 +105,115 @@ pub fn probe_path_fast(path: &str) -> Option<FastPathProbe> {
     })
 }
 
+/// 判断路径是否为真正的符号链接或 Windows NTFS 目录联接（Mount Point / Junction）。
+/// 与 `import_paths.rs` 同口径：Windows 下 OneDrive / iCloud / Dropbox 等云端占位符也会带
+/// `FILE_ATTRIBUTE_REPARSE_POINT`（tag `IO_REPARSE_TAG_CLOUD* = 0x9000_xxxx`），不得误判为链接。
+pub fn is_symlink_or_junction(path: &Path, meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FindClose, FindFirstFileW, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+        };
+        const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return false;
+        }
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim_end_matches(['\\', '/']);
+        if trimmed.is_empty() || trimmed.ends_with(':') {
+            return false;
+        }
+        let wide: Vec<u16> = std::ffi::OsStr::new(trimmed)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+        if handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        unsafe { FindClose(handle) };
+        return (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            && matches!(
+                data.dwReserved0,
+                IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+            );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn fold_uuid_to_u32(uuid: [u8; 16]) -> u32 {
+    let a = u32::from_le_bytes([uuid[0], uuid[1], uuid[2], uuid[3]]);
+    let b = u32::from_le_bytes([uuid[4], uuid[5], uuid[6], uuid[7]]);
+    let c = u32::from_le_bytes([uuid[8], uuid[9], uuid[10], uuid[11]]);
+    let d = u32::from_le_bytes([uuid[12], uuid[13], uuid[14], uuid[15]]);
+    a ^ b.rotate_left(7) ^ c.rotate_left(13) ^ d.rotate_left(19)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_mount_volume_uuid_key(mount_path: *const libc::c_char) -> Option<u32> {
+    const ATTR_BIT_MAP_COUNT: u16 = 5;
+    #[repr(C, align(4))]
+    struct VolUuidBuf {
+        length: u32,
+        uuid: [u8; 16],
+    }
+    let mut list = libc::attrlist {
+        bitmapcount: ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut buf = VolUuidBuf {
+        length: 0,
+        uuid: [0u8; 16],
+    };
+    let rc = unsafe {
+        libc::getattrlist(
+            mount_path,
+            (&mut list as *mut libc::attrlist).cast(),
+            (&mut buf as *mut VolUuidBuf).cast(),
+            std::mem::size_of::<VolUuidBuf>(),
+            0,
+        )
+    };
+    if rc != 0 || (buf.length as usize) < std::mem::size_of::<VolUuidBuf>() {
+        return None;
+    }
+    if buf.uuid == [0u8; 16] {
+        return None;
+    }
+    let key = fold_uuid_to_u32(buf.uuid);
+    (key != 0).then_some(key)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_volume_serial(c_path: &std::ffi::CString, fallback_dev: u32) -> u32 {
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut sfs) } == 0 {
+        if let Some(key) = macos_mount_volume_uuid_key(sfs.f_mntonname.as_ptr()) {
+            return key;
+        }
+    }
+    fallback_dev
+}
+
 #[cfg(target_os = "macos")]
 pub fn probe_path_fast(path: &str) -> Option<FastPathProbe> {
     use std::ffi::CString;
@@ -118,8 +227,8 @@ pub fn probe_path_fast(path: &str) -> Option<FastPathProbe> {
     let is_dataless =
         (st.st_flags & MACOS_SF_DATALESS) != 0 || is_icloud_stub_filename(Path::new(path));
     let file_id = st.st_ino;
-    let identity = (file_id != 0).then_some(FileIdentity {
-        volume_serial: st.st_dev as u32,
+    let identity = (file_id != 0).then(|| FileIdentity {
+        volume_serial: macos_volume_serial(&c_path, st.st_dev as u32),
         file_id,
     });
     let fs_created_at = (st.st_birthtime > 0).then_some(st.st_birthtime);
@@ -168,7 +277,23 @@ pub fn get_identity(path: &str) -> Option<FileIdentity> {
     identity
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+pub fn get_identity(path: &str) -> Option<FileIdentity> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(Path::new(path).as_os_str().as_bytes()).ok()?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::stat(c_path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let file_id = st.st_ino;
+    (file_id != 0).then(|| FileIdentity {
+        volume_serial: macos_volume_serial(&c_path, st.st_dev as u32),
+        file_id,
+    })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn get_identity(path: &str) -> Option<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
@@ -240,6 +365,13 @@ struct VolumeSlot {
     inode_cache: std::collections::HashMap<u64, String>,
 }
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MacosFsid {
+    val: [libc::c_int; 2],
+}
+
 /// 单次对账期间复用卷句柄/卷缓存和盘符枚举，释放解析器时自动回收。
 #[derive(Default)]
 pub struct FileResolver {
@@ -249,6 +381,8 @@ pub struct FileResolver {
     volumes: std::collections::HashMap<String, Option<VolumeHandle>>,
     #[cfg(not(windows))]
     volumes: std::collections::HashMap<String, Option<VolumeSlot>>,
+    #[cfg(target_os = "macos")]
+    macos_mounts: Option<Vec<(Option<u32>, MacosFsid)>>,
 }
 
 #[cfg(windows)]
@@ -297,12 +431,8 @@ impl FileResolver {
             self.volumes
                 .entry(vol_key)
                 .or_insert_with(|| Some(VolumeSlot::default()));
-            if let Some(resolved) = macos_fsgetpath(identity) {
-                if get_identity(&resolved) == Some(identity) {
-                    return Some(resolved);
-                }
-            }
-            return None;
+            let mounts = self.macos_mounts.get_or_insert_with(macos_collect_local_mounts);
+            return macos_fsgetpath(identity, mounts);
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -332,40 +462,98 @@ impl FileResolver {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_fsgetpath(identity: FileIdentity) -> Option<String> {
-    // libc::fsid_t 不公开字段；按 Darwin ABI 使用两个 int32 的等价布局。
-    #[repr(C)]
-    struct Fsid {
-        val: [libc::c_int; 2],
+fn macos_collect_local_mounts() -> Vec<(Option<u32>, MacosFsid)> {
+    let mut out = Vec::new();
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count <= 0 {
+        return out;
     }
+    let cap = (count as usize) + 8;
+    let mut mounts: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; cap];
+    let buf_bytes = (mounts.len() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
+    let actual = unsafe { libc::getfsstat(mounts.as_mut_ptr(), buf_bytes, libc::MNT_NOWAIT) };
+    if actual <= 0 {
+        return out;
+    }
+    for m in &mounts[..(actual as usize).min(mounts.len())] {
+        // 跳过远程 SMB/NFS/FUSE 挂载：fsgetpath 仅支持本地卷，避免 getattrlist 在断网远端卷上同步卡死。
+        if (m.f_flags & (libc::MNT_LOCAL as u32)) == 0 {
+            continue;
+        }
+        let fsid: MacosFsid = unsafe { *(&m.f_fsid as *const libc::fsid_t as *const MacosFsid) };
+        let uuid_key = macos_mount_volume_uuid_key(m.f_mntonname.as_ptr());
+        out.push((uuid_key, fsid));
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn macos_fsgetpath(identity: FileIdentity, mounts: &[(Option<u32>, MacosFsid)]) -> Option<String> {
     extern "C" {
         fn fsgetpath(
             buf: *mut libc::c_char,
             buflen: libc::size_t,
-            fsid: *mut Fsid,
+            fsid: *mut MacosFsid,
             obj_id: u64,
         ) -> libc::ssize_t;
     }
-    let mut fsid = Fsid {
-        val: [identity.volume_serial as libc::c_int, 0],
+    let try_fsid = |mut fsid: MacosFsid| -> Option<String> {
+        let mut buf = vec![0u8; 4096];
+        let n = unsafe {
+            fsgetpath(
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                &mut fsid,
+                identity.file_id,
+            )
+        };
+        if n <= 0 {
+            return None;
+        }
+        let end = buf[..n as usize]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(n as usize);
+        std::str::from_utf8(&buf[..end]).ok().map(str::to_string)
     };
-    let mut buf = vec![0u8; 4096];
-    let n = unsafe {
-        fsgetpath(
-            buf.as_mut_ptr() as *mut libc::c_char,
-            buf.len(),
-            &mut fsid,
-            identity.file_id,
-        )
+
+    let verify_legacy_dev = |resolved: &str| -> bool {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = CString::new(Path::new(resolved).as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        unsafe { libc::stat(c_path.as_ptr(), &mut st) == 0 }
+            && st.st_ino == identity.file_id
+            && (st.st_dev as u32) == identity.volume_serial
     };
-    if n <= 0 {
-        return None;
+
+    // 优先遍历本地已挂载卷，先按持久 ATTR_VOL_UUID 键反查真实 statfs.f_fsid（重挂/重启后依然精准定位）；
+    // 若未命中再兼容升级前遗留的裸 st_dev 记录（按 live stat 的 st_ino + st_dev 双重核验，避免被新 UUID 键误拒）。
+    for &(uuid_key, fsid) in mounts {
+        if uuid_key == Some(identity.volume_serial) {
+            if let Some(resolved) = try_fsid(fsid) {
+                if get_identity(&resolved) == Some(identity) {
+                    return Some(resolved);
+                }
+            }
+        }
     }
-    let end = buf[..n as usize]
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(n as usize);
-    std::str::from_utf8(&buf[..end]).ok().map(str::to_string)
+    for &(_, fsid) in mounts {
+        if (fsid.val[0] as u32) == identity.volume_serial {
+            if let Some(resolved) = try_fsid(fsid) {
+                if verify_legacy_dev(&resolved) {
+                    return Some(resolved);
+                }
+            }
+        }
+    }
+
+    try_fsid(MacosFsid {
+        val: [identity.volume_serial as libc::c_int, 0],
+    })
+    .filter(|resolved| get_identity(resolved) == Some(identity) || verify_legacy_dev(resolved))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

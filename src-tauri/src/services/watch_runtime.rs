@@ -21,8 +21,6 @@ const DEBOUNCE: Duration = Duration::from_millis(800);
 const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(600);
 /// 根目录在线但挂不上通知（如部分网络盘）时退回轮询补扫的间隔。
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
-/// 工作线程检查停止标志与到期补扫的粒度。
-const WAKE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 进程内监视调度：总闸/对象开关变化时整表重载；单个工作线程串行处理所有根的
 /// 变更通知与到期补扫，写库不并发。
@@ -200,6 +198,7 @@ fn check_or_scan_root(
     state: &mut RootState,
     index: usize,
     tx: &Sender<(usize, DebounceEventResult)>,
+    stop: &AtomicBool,
     force_rescan: bool,
 ) {
     let online = state.path.is_dir();
@@ -222,11 +221,12 @@ fn check_or_scan_root(
         };
 
     if (was_unattached || polling_fallback || force_rescan)
+        && !stop.load(Ordering::Acquire)
         && !crate::lifecycle::is_shutting_down()
         && !crate::db::writes_frozen()
     {
         let db = app.state::<Database>();
-        match watch_service::scan_root(&db, state.key) {
+        match watch_service::scan_root_with_stop(&db, state.key, Some(stop)) {
             Ok(result) => emit_imported(app, result.created_count),
             Err(error) => log::warn!("[folder-watch] {} 补扫失败: {error}", state.key),
         }
@@ -263,7 +263,7 @@ fn worker_loop(
                 break;
             }
             if Instant::now() >= state.next_scan {
-                check_or_scan_root(&app, state, index, &tx, false);
+                check_or_scan_root(&app, state, index, &tx, &stop, false);
             }
         }
         if stop.load(Ordering::Acquire)
@@ -272,7 +272,14 @@ fn worker_loop(
         {
             break;
         }
-        let (index, result) = match rx.recv_timeout(WAKE_INTERVAL) {
+        // 精准阻塞至最近一个监视根的下次补扫时刻；reload/shutdown 会通过 wake_tx 立即唤醒，空闲期零 1Hz 轮询。
+        let now = Instant::now();
+        let wait = states
+            .iter()
+            .map(|s| s.next_scan.saturating_duration_since(now))
+            .min()
+            .unwrap_or(FULL_SCAN_INTERVAL);
+        let (index, result) = match rx.recv_timeout(wait) {
             Ok(message) => message,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
@@ -292,7 +299,7 @@ fn worker_loop(
                 "[folder-watch] {} 变更通知溢出或报错，立即执行全量补扫",
                 state.key
             );
-            check_or_scan_root(&app, state, index, &tx, true);
+            check_or_scan_root(&app, state, index, &tx, &stop, true);
         }
         if !plan.import.is_empty()
             && !stop.load(Ordering::Acquire)

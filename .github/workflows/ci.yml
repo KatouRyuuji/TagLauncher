@@ -7,7 +7,7 @@ name: CI
 
 on:
   push:
-    branches: ['main', 'v2.0.1-beta']
+    branches: ['main', 'v2.0.2-beta']
   pull_request:
 
 # 同一分支的旧运行自动取消，节省 runner 时间

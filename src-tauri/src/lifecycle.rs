@@ -273,6 +273,12 @@ mod win {
 }
 
 #[cfg(test)]
+pub(crate) fn test_serial() -> &'static Mutex<()> {
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+    &TEST_SERIAL
+}
+
+#[cfg(test)]
 pub(crate) fn reset_for_test() {
     SHUTTING_DOWN.store(false, Ordering::SeqCst);
     OS_SESSION_ENDING.store(false, Ordering::SeqCst);
@@ -286,11 +292,9 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    static TEST_SERIAL: Mutex<()> = Mutex::new(());
-
     #[test]
     fn cancelled_os_shutdown_restores_window_close_interception() {
-        let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = test_serial().lock().unwrap_or_else(|e| e.into_inner());
         reset_for_test();
         assert!(should_prevent_window_close());
 
@@ -315,7 +319,7 @@ mod tests {
 
     #[test]
     fn sleep_or_shutdown_wakes_immediately_when_shutdown_begins() {
-        let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = test_serial().lock().unwrap_or_else(|e| e.into_inner());
         reset_for_test();
         assert!(sleep_or_shutdown(Duration::from_millis(5)));
 

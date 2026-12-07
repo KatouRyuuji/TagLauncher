@@ -121,20 +121,35 @@ impl TuiApp {
     }
 }
 
+struct TerminalRestoreGuard {
+    entered_alt_screen: bool,
+}
+
+impl Drop for TerminalRestoreGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        if self.entered_alt_screen {
+            let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
+        }
+    }
+}
+
 pub fn run() -> Result<(), String> {
     let db = super::open_db()?;
 
     enable_raw_mode().map_err(|e| format!("进入 raw mode 失败: {e}"))?;
+    let mut guard = TerminalRestoreGuard {
+        entered_alt_screen: false,
+    };
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen).map_err(|e| format!("切换备用屏幕失败: {e}"))?;
+    guard.entered_alt_screen = true;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).map_err(|e| format!("初始化终端失败: {e}"))?;
 
     let result = event_loop(&mut terminal, TuiApp::new(db));
-
-    // 无论如何先恢复终端状态，再向上传播运行期错误
-    let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    drop(terminal);
+    drop(guard);
     result
 }
 

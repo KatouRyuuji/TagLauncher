@@ -514,7 +514,8 @@ fn extract_associated_icon_to_png(input_path: &str, output_path: &Path) -> Resul
     let p = Path::new(input_path);
     if p.is_dir() && crate::services::item_service::is_app_bundle_name_or_path(p) {
         if let Some(icns) = find_app_bundle_icns(p) {
-            let tmp = output_path.with_extension("sips.tmp.png");
+            // 使用唯一且不以 `.png` 结尾的临时路径，避免并发提取竞态及被缓存扫描误收入
+            let tmp = crate::extensions::fs_util::unique_sibling_temp_path(output_path);
             let status = std::process::Command::new("/usr/bin/sips")
                 .args(["-s", "format", "png", "-Z", "256"])
                 .arg(&icns)

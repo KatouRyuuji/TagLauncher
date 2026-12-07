@@ -398,17 +398,19 @@ pub fn add_tag_relation(conn: &Connection, parent_id: i64, child_id: i64) -> Res
     if parent_id == child_id {
         return Err("标签不能成为自己的父级".to_string());
     }
-    ensure_exists(conn, "tags", parent_id, "父标签")?;
-    ensure_exists(conn, "tags", child_id, "子标签")?;
+    let tx = crate::db::write_tx(conn).map_err(|e| e.to_string())?;
+    ensure_exists(&tx, "tags", parent_id, "父标签")?;
+    ensure_exists(&tx, "tags", child_id, "子标签")?;
     // 若 parent 已在 child 的后代集合中，新增 parent→child 会成环。
-    if descendants_of(conn, child_id)?.contains(&parent_id) {
+    if descendants_of(&tx, child_id)?.contains(&parent_id) {
         return Err("该关系会形成循环（父标签已是子标签的后代）".to_string());
     }
-    conn.execute(
+    tx.execute(
         "INSERT OR IGNORE INTO tag_relations (parent_id, child_id) VALUES (?1, ?2)",
         params![parent_id, child_id],
     )
     .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
 

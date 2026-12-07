@@ -26,7 +26,7 @@ interface UseItemTagActionsParams {
 export interface UseItemTagActionsResult {
   addTagToItem: (itemId: number, tagId: number) => Promise<void>;
   removeTagFromItem: (itemId: number, tagId: number) => Promise<void>;
-  addNewTagToItem: (itemId: number, tagName: string, baseTagIds?: number[]) => Promise<number[]>;
+  addNewTagToItem: (itemId: number, tagName: string, baseTagIds?: number[]) => Promise<{ tagIds: number[]; createdTagId?: number }>;
   clearCurrentFilter: (itemId: number) => Promise<void>;
   /** 批量清除当前筛选归类（整组拖拽落点用）：标签筛选走一次 setManyItemTags，柜筛选走一次 removeItemsFromCabinet */
   clearCurrentFilterForItems: (itemIds: number[]) => Promise<void>;
@@ -78,10 +78,10 @@ export function useItemTagActions({
   // 仅创建 Tag 记录、不立即写入对象标签。调用方（标签编辑器）负责在「保存」时统一落库，
   // 避免"新建标签即刻应用、点取消却已生效"的不一致。
   const addNewTagToItem = useCallback(
-    async (itemId: number, tagName: string, baseTagIds?: number[]): Promise<number[]> => {
+    async (itemId: number, tagName: string, baseTagIds?: number[]): Promise<{ tagIds: number[]; createdTagId?: number }> => {
       const normalizedName = tagName.trim();
       if (!normalizedName) {
-        return baseTagIds ?? [];
+        return { tagIds: baseTagIds ?? [] };
       }
 
       // 大小写不敏感复用：与 AI 打标路径（useAiTagOrchestration.ensureTagByName）一致——
@@ -90,18 +90,22 @@ export function useItemTagActions({
         .getState()
         .tags.find((t) => t.name.toLowerCase() === normalizedName.toLowerCase());
       let tagId: number;
+      let createdTagId: number | undefined;
 
       if (existingTag) {
         tagId = existingTag.id;
       } else {
         const newTag = await addTag(normalizedName, pickRandomTagColor());
         tagId = newTag.id;
+        createdTagId = newTag.id;
       }
 
-      const [item] = await loadItems([itemId]);
-      const currentTagIds = item ? item.tags.map((t) => t.id) : [];
-      const sourceTagIds = baseTagIds ?? currentTagIds;
-      return Array.from(new Set([...sourceTagIds, tagId]));
+      let sourceTagIds = baseTagIds;
+      if (sourceTagIds === undefined) {
+        const [item] = await loadItems([itemId]);
+        sourceTagIds = item ? item.tags.map((t) => t.id) : [];
+      }
+      return { tagIds: Array.from(new Set([...sourceTagIds, tagId])), createdTagId };
     },
     [addTag, loadItems],
   );
