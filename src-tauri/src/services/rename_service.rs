@@ -9,7 +9,9 @@
 //! 环中任一步失败则把已完成的步骤按相反顺序改回原名。各组按路径从深到浅执行，同批的子对象先于所在文件夹改名。
 
 use crate::db::Database;
-use crate::services::{file_identity, item_service};
+#[cfg(windows)]
+use crate::services::file_identity;
+use crate::services::item_service;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};

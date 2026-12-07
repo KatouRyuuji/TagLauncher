@@ -524,7 +524,8 @@ fn macos_fsgetpath(identity: FileIdentity, mounts: &[(Option<u32>, MacosFsid)]) 
             return false;
         };
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        unsafe { libc::stat(c_path.as_ptr(), &mut st) == 0 }
+        let stat_ok = unsafe { libc::stat(c_path.as_ptr(), &mut st) == 0 };
+        stat_ok
             && st.st_ino == identity.file_id
             && (st.st_dev as u32) == identity.volume_serial
     };
