@@ -78,7 +78,7 @@ async function autoCloudBackup(): Promise<void> {
   if (Date.now() - lastTs < DAY_MS) return;
 
   try {
-    await db.syncBackupNow();
+    if ((await db.syncBackupNow()) === null) return;
     showToast("已自动备份到云端", "success");
   } catch (e) {
     // 自动备份失败要让用户知道（否则以为有备份实际没有）；每次启动至多一条

@@ -1,17 +1,5 @@
-//! 应用全局生命周期、优雅退出、重启与 Windows 系统关机/注销（`WM_QUERYENDSESSION` / `WM_ENDSESSION`）协调器。
-//!
-//! 核心保证：
-//! 1. **绝不阻断系统直接关机/重启/注销**：顶层隐藏会话守卫窗口接收 `WM_QUERYENDSESSION` 时立即标记
-//!    `OS_SESSION_ENDING` 并返回 `1`，使主窗「关闭到托盘」（`CloseAction::Tray`）与常驻快速窗（`quick`）
-//!    在系统关机期间绝不调用 `prevent_close()` 拦截系统关机；若其他程序取消了系统关机（`WM_ENDSESSION(wParam=0)`），
-//!    自动恢复常态运行。
-//! 2. **系统杀进程前同步刷盘**：Windows 在 `WM_ENDSESSION(wParam!=0)` 返回后可能直接终止进程而不进入
-//!    Tauri 事件循环尾部的 `RunEvent::Exit`；本协调器在 `WM_ENDSESSION`、`RunEvent::ExitRequested`、
-//!    `RunEvent::Exit`、主窗退出销毁、托盘「退出」及 `restart_app` 任一入口幂等执行一次完整收尾：
-//!    唤醒并停止后台线程 → 释放目录监听与原生 Win32 把手/钩子 → 保存窗口位置 → 执行「退出时清除最近使用」→
-//!    关闭全部只读连接池并以 `synchronous=FULL` + `wal_checkpoint(TRUNCATE)` 归并数据库。
-//! 3. **可中断后台休眠**：启动期延迟任务（2s 对账、8s 巡检、10s 自动备份、1.5s 钉住恢复/预创建）与周期源统一通过
-//!    [`sleep_or_shutdown`] 等待，退出触发时在毫秒级内立即唤醒退出，杜绝僵尸线程在关库后继续读写或重建窗口。
+//! Windows 查询关机期间暂停到期的后台任务，取消时恢复。
+//! 确认退出时先停止后台工作并限时等待落盘。窗口与插件由正常事件循环收尾。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -21,7 +9,8 @@ use tauri_plugin_window_state::AppHandleExt;
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static OS_SESSION_ENDING: AtomicBool = AtomicBool::new(false);
-static SHUTDOWN_COMPLETED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
+static UI_STOPPED: AtomicBool = AtomicBool::new(false);
 
 fn shutdown_waiter() -> &'static (Mutex<bool>, Condvar) {
     static WAITER: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
@@ -31,7 +20,6 @@ fn shutdown_waiter() -> &'static (Mutex<bool>, Condvar) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownReason {
     NormalExit,
-    MainWindowClosed,
     OsSessionEnd,
     Restart,
 }
@@ -55,6 +43,7 @@ pub fn should_prevent_window_close() -> bool {
 /// 标记开始退出并立即唤醒所有处于 [`sleep_or_shutdown`] 中的后台线程。
 pub fn begin_shutdown() {
     if !SHUTTING_DOWN.swap(true, Ordering::SeqCst) {
+        crate::quick::cancel_on_exit();
         let (lock, cv) = shutdown_waiter();
         let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
         *flag = true;
@@ -77,6 +66,10 @@ pub fn sleep_or_shutdown(duration: Duration) -> bool {
     let (guard, _) = cv
         .wait_timeout_while(guard, duration, |shutting| !*shutting)
         .unwrap_or_else(|e| e.into_inner());
+    // 仅后台线程使用。查询阶段到期的任务等到取消后继续，确认关机则直接退出。
+    let guard = cv
+        .wait_while(guard, |shutdown| !*shutdown && is_os_session_ending())
+        .unwrap_or_else(|e| e.into_inner());
     !*guard && !is_shutting_down()
 }
 
@@ -95,67 +88,92 @@ pub fn on_os_end_session(committed: bool) -> bool {
         begin_shutdown();
         true
     } else {
-        if !SHUTDOWN_COMPLETED.load(Ordering::SeqCst) {
+        let (lock, cv) = shutdown_waiter();
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_shutting_down() {
             OS_SESSION_ENDING.store(false, Ordering::SeqCst);
+            cv.notify_all();
         }
         false
     }
 }
 
-/// 幂等执行全量优雅退出/重启收尾（在整个进程生命周期内至多实际执行一次）。
+/// 普通退出须等整库覆盖完成凭据回填或回滚。让事件循环继续接收系统会话消息，
+/// 已经进入 WM_ENDSESSION 收尾时则按系统关机时限放行。
+pub(crate) fn defer_exit_for_replacement(app: &AppHandle) -> bool {
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    if SHUTDOWN_STARTED.load(Ordering::Acquire)
+        || !app
+            .try_state::<crate::db::Database>()
+            .is_some_and(|db| db.replacement_in_progress())
+    {
+        return false;
+    }
+    if !WAITING.swap(true, Ordering::AcqRel) {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            app.state::<crate::db::Database>().wait_for_replacement();
+            WAITING.store(false, Ordering::Release);
+            app.exit(0);
+        });
+    }
+    true
+}
+
+// 给系统处理其他窗口留出时间。限时覆盖等锁、SQLite 和底层文件系统 I/O。
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+
+fn finish_background(app: &AppHandle, reason: ShutdownReason) {
+    let app = app.clone();
+    let (done, wait) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("tl-shutdown".into())
+        .spawn(move || {
+            crate::data_sync::shutdown();
+            #[cfg(windows)]
+            let join_thumbnails = crate::services::shell_thumbnail::stop_workers();
+            if let Some(db) = app.try_state::<crate::db::Database>() {
+                db.shutdown_with(|conn| {
+                    if reason != ShutdownReason::Restart {
+                        crate::clear_recent_on_exit(conn);
+                    }
+                });
+            }
+            if let Some(hub) = app.try_state::<crate::services::watch_runtime::FolderWatchHub>() {
+                hub.shutdown();
+            }
+            #[cfg(windows)]
+            join_thumbnails();
+            let _ = done.send(());
+        });
+    if let Err(e) = worker {
+        log::error!("[exit] 无法启动收尾线程：{e}");
+    } else if let Err(e) = wait.recv_timeout(SHUTDOWN_WAIT) {
+        log::warn!("[exit] 后台收尾未完成：{e}");
+    }
+}
+
+/// WM_ENDSESSION 可能在 WebView/COM 调用中重入。此时仅等待后台收尾，
+/// 用 Tauri 事件代理投递退出，窗口和插件清理留在正常事件循环中执行。
 pub fn shutdown_gracefully(app: &AppHandle, reason: ShutdownReason) {
     begin_shutdown();
-    if SHUTDOWN_COMPLETED.swap(true, Ordering::SeqCst) {
+    if !SHUTDOWN_STARTED.swap(true, Ordering::SeqCst) {
+        finish_background(app, reason);
+        if reason == ShutdownReason::OsSessionEnd {
+            app.exit(0);
+        }
+    }
+    if reason == ShutdownReason::OsSessionEnd || UI_STOPPED.swap(true, Ordering::SeqCst) {
         return;
     }
 
-    // 1. 趁主窗口尚未销毁或状态仍可读时先持久化窗口几何状态
     let _ = app.save_window_state(crate::WINDOW_STATE_FLAGS);
-
-    // 2. 停止跨窗口轮询、目录监视线程、钉住抽屉钩子/原生把手、快速窗与托盘图标
-    crate::data_sync::shutdown();
-    if let Some(hub) = app.try_state::<crate::services::watch_runtime::FolderWatchHub>() {
-        hub.shutdown();
-    }
     crate::pin::shutdown(app);
-    crate::quick::shutdown_now(app);
     crate::desktop::shutdown_tray(app);
 
-    // 3. 非「切换目录/导入后内部重启」场景下，按用户设置执行退出时清除最近使用记录
-    if reason != ShutdownReason::Restart && !crate::db::writes_frozen() {
-        crate::clear_recent_on_exit(app);
-    }
-
-    // 4. 排空并关闭所有只读连接池，持久化干净退出哨兵并执行 WAL TRUNCATE 归并刷盘
-    if let Some(db) = app.try_state::<crate::db::Database>() {
-        db.shutdown();
-    }
-
-    // 释放单实例锁：
-    // - Windows 下 destroy() 会对 state 中的 MutexHandle 执行 CloseHandle（且不移出 state），
-    //   常规退出（RunEvent::Exit）会由插件自身 on_event 释放一次，故此处仅在 Restart
-    //   （主线程 app.restart() 直接拉起新进程并 std::process::exit，不经 RunEvent::Exit）时显式释放，
-    //   杜绝同一内核 HANDLE 被二次 CloseHandle（STATUS_INVALID_HANDLE）；
-    // - 非 Windows（macOS Unix 域套接字 / Linux DBus）destroy() 幂等，所有退出原因统一清理，
-    //   防止残留陈旧套接字文件。
-    if should_destroy_single_instance_in_lifecycle(cfg!(windows), reason) {
-        tauri_plugin_single_instance::destroy(app);
-    }
-
+    // request_restart 和普通退出都经过 RunEvent::Exit，单实例句柄只由插件释放一次。
     #[cfg(windows)]
     win::destroy_guard_window();
-}
-
-/// 判定生命周期收尾中是否应主动调用 `tauri_plugin_single_instance::destroy`。
-pub(crate) const fn should_destroy_single_instance_in_lifecycle(
-    is_windows: bool,
-    reason: ShutdownReason,
-) -> bool {
-    if is_windows {
-        matches!(reason, ShutdownReason::Restart)
-    } else {
-        true
-    }
 }
 
 /// 在主线程安装 Windows 系统关机/注销会话监听守卫。
@@ -172,13 +190,15 @@ mod win {
     use std::sync::atomic::AtomicIsize;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Threading::SetProcessShutdownParameters;
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, SetProcessShutdownParameters};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WM_ENDSESSION,
-        WM_QUERYENDSESSION, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, EnumThreadWindows, GetClassNameW,
+        RegisterClassW, WM_ENDSESSION, WM_NCDESTROY, WM_QUERYENDSESSION, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
-    static SESSION_APP: OnceLock<AppHandle> = OnceLock::new();
+    static ON_SESSION_END: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
     static GUARD_HWND: AtomicIsize = AtomicIsize::new(0);
 
     fn wide(s: &str) -> Vec<u16> {
@@ -199,8 +219,8 @@ mod win {
             }
             WM_ENDSESSION => {
                 if on_os_end_session(wparam != 0) {
-                    if let Some(app) = SESSION_APP.get() {
-                        shutdown_gracefully(app, ShutdownReason::OsSessionEnd);
+                    if let Some(shutdown) = ON_SESSION_END.get() {
+                        shutdown();
                     }
                 }
                 0
@@ -209,16 +229,72 @@ mod win {
         }
     }
 
+    // tao 0.37 在此窗口的 WM_ENDSESSION 里同步调用 loop_destroyed。
+    // COM 嵌套消息循环可能正借用事件回调（tauri-apps/tao#1345）。
+    unsafe extern "system" fn session_subclass(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        if matches!(msg, WM_QUERYENDSESSION | WM_ENDSESSION) {
+            return unsafe { guard_wnd_proc(hwnd, msg, wparam, lparam) };
+        }
+        if msg == WM_NCDESTROY {
+            unsafe { RemoveWindowSubclass(hwnd, Some(session_subclass), id) };
+        }
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
+    unsafe extern "system" fn install_on_target(hwnd: HWND, result: LPARAM) -> i32 {
+        let mut name = [0u16; 64];
+        let n = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
+        if name[..n as usize]
+            .iter()
+            .copied()
+            .eq("Tao Thread Event Target".encode_utf16())
+            && unsafe { SetWindowSubclass(hwnd, Some(session_subclass), 1, 0) } != 0
+        {
+            // EnumThreadWindows 同步调用，result 指向调用栈上的目标句柄。
+            unsafe { *(result as *mut HWND) = hwnd };
+            return 0;
+        }
+        1
+    }
+
+    fn guard_event_target() -> HWND {
+        let mut target: HWND = std::ptr::null_mut();
+        unsafe {
+            EnumThreadWindows(
+                GetCurrentThreadId(),
+                Some(install_on_target),
+                std::ptr::addr_of_mut!(target) as LPARAM,
+            );
+        }
+        target
+    }
+
     pub fn install(app: AppHandle) {
-        let _ = SESSION_APP.set(app.clone());
+        let handle = app.clone();
+        if ON_SESSION_END
+            .set(Box::new(move || {
+                shutdown_gracefully(&handle, ShutdownReason::OsSessionEnd)
+            }))
+            .is_err()
+        {
+            return;
+        }
         let create = move || unsafe {
             // 提升本进程在系统关机序列中的通知优先级（0x3FF 高于默认的 0x280），
             // 确保在子进程/文件系统辅助组件尚未卸载前完成 SQLite WAL 归并。
             let _ = SetProcessShutdownParameters(0x3FF, 0);
 
-            if GUARD_HWND.load(Ordering::SeqCst) != 0 {
+            if !guard_event_target().is_null() {
                 return;
             }
+            log::warn!("[exit] 未挂接 Tao 消息窗，使用独立会话守卫");
             let class_name = wide("TagLauncherSessionGuard");
             let title = wide("TagLauncherSessionGuard");
             let hinst = GetModuleHandleW(std::ptr::null());
@@ -270,6 +346,25 @@ mod win {
             }
         }
     }
+
+    #[test]
+    fn guards_the_runtime_window_before_webview_setup() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+        fn runtime<R: tauri::Runtime>() -> R {
+            R::new_any_thread(Default::default()).unwrap()
+        }
+        let _guard = test_serial().lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        let _runtime = runtime::<tauri::Wry>();
+        let target = guard_event_target();
+        assert!(!target.is_null(), "检查当前 Tao 的事件窗口类名");
+        // 只通知当前测试线程自己的隐藏窗，查询后立即取消。
+        assert_eq!(unsafe { SendMessageW(target, WM_QUERYENDSESSION, 0, 0) }, 1);
+        assert!(is_os_session_ending());
+        assert_eq!(unsafe { SendMessageW(target, WM_ENDSESSION, 0, 0) }, 0);
+        assert!(should_prevent_window_close());
+        reset_for_test();
+    }
 }
 
 #[cfg(test)]
@@ -282,7 +377,8 @@ pub(crate) fn test_serial() -> &'static Mutex<()> {
 pub(crate) fn reset_for_test() {
     SHUTTING_DOWN.store(false, Ordering::SeqCst);
     OS_SESSION_ENDING.store(false, Ordering::SeqCst);
-    SHUTDOWN_COMPLETED.store(false, Ordering::SeqCst);
+    SHUTDOWN_STARTED.store(false, Ordering::SeqCst);
+    UI_STOPPED.store(false, Ordering::SeqCst);
     let (lock, _) = shutdown_waiter();
     *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
 }
@@ -303,8 +399,21 @@ mod tests {
         assert!(is_os_session_ending());
         assert!(!should_prevent_window_close());
 
+        // 先等工作线程就绪，避免把线程启动耗时计入暂停和唤醒时间。
+        let (ready, started) = std::sync::mpsc::sync_channel(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            tx.send(sleep_or_shutdown(Duration::ZERO)).unwrap();
+        });
+        started.recv().unwrap();
+        let paused = rx.recv_timeout(Duration::from_millis(30));
+
         // 其他程序取消了系统关机（WM_ENDSESSION wParam=0）：恢复常态
         assert!(!on_os_end_session(false));
+        assert_eq!(paused, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(true));
+        task.join().unwrap();
         assert!(!is_os_session_ending());
         assert!(!is_shutting_down());
         assert!(should_prevent_window_close());
@@ -314,6 +423,9 @@ mod tests {
         assert!(is_os_session_ending());
         assert!(is_shutting_down());
         assert!(!should_prevent_window_close());
+        assert!(!on_os_end_session(false));
+        assert!(is_os_session_ending());
+        assert!(!sleep_or_shutdown(Duration::ZERO));
         reset_for_test();
     }
 
@@ -328,7 +440,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         begin_shutdown();
         let completed_full_sleep = worker.join().unwrap();
-        assert!(!completed_full_sleep, "收到退出信号应立即中断等待并返回 false");
+        assert!(
+            !completed_full_sleep,
+            "收到退出信号应立即中断等待并返回 false"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "唤醒耗时应远低于 10s 休眠上限: {:?}",
@@ -338,31 +453,13 @@ mod tests {
     }
 
     #[test]
-    fn single_instance_destroy_policy_prevents_windows_double_close() {
-        assert!(!should_destroy_single_instance_in_lifecycle(
-            true,
-            ShutdownReason::NormalExit
-        ));
-        assert!(!should_destroy_single_instance_in_lifecycle(
-            true,
-            ShutdownReason::OsSessionEnd
-        ));
-        assert!(should_destroy_single_instance_in_lifecycle(
-            true,
-            ShutdownReason::Restart
-        ));
-
-        assert!(should_destroy_single_instance_in_lifecycle(
-            false,
-            ShutdownReason::NormalExit
-        ));
-        assert!(should_destroy_single_instance_in_lifecycle(
-            false,
-            ShutdownReason::OsSessionEnd
-        ));
-        assert!(should_destroy_single_instance_in_lifecycle(
-            false,
-            ShutdownReason::Restart
-        ));
+    fn committed_session_end_cancels_pending_restart() {
+        let _g = test_serial().lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        on_os_query_end_session();
+        let restart = std::thread::spawn(|| sleep_or_shutdown(Duration::ZERO));
+        assert!(on_os_end_session(true));
+        assert!(!restart.join().unwrap());
+        reset_for_test();
     }
 }

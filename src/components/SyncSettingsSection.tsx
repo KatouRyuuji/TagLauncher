@@ -95,6 +95,7 @@ export function SyncSettingsSection() {
     }
     try {
       const name = await db.syncBackupNow();
+      if (name === null) return;
       showToast(`已备份到云端：${name}`, "success");
       const fresh = await db.syncGetConfig();
       setConfig((c) => ({ ...c, lastSyncTs: fresh.lastSyncTs }));

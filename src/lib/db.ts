@@ -1018,8 +1018,8 @@ export async function syncListBackups(): Promise<RemoteBackup[]> {
   return invokeCmd("sync_list_backups");
 }
 
-/** 立即备份到云端，返回云端文件名 */
-export async function syncBackupNow(): Promise<string> {
+/** 立即备份到云端，成功返回文件名，退出取消返回 null */
+export async function syncBackupNow(): Promise<string | null> {
   return invokeCmd("sync_backup_now");
 }
 

@@ -160,30 +160,48 @@ pub fn sync_list_backups(db: State<Database>) -> Result<Vec<RemoteBackup>, Strin
 }
 
 /// 立即备份到云端：快照 → 剔除敏感配置 → 上传 → 清理旧份 → 记录时间。
-/// 返回云端文件名。
+/// 成功返回云端文件名，退出取消返回空值。
 #[tauri::command(async)]
-pub fn sync_backup_now(db: State<Database>) -> Result<String, String> {
+pub fn sync_backup_now(db: State<Database>) -> Result<Option<String>, String> {
+    use crate::lifecycle::is_shutting_down;
+    if !crate::lifecycle::sleep_or_shutdown(std::time::Duration::ZERO) {
+        return Ok(None);
+    }
     crate::db::ensure_writes_allowed()?;
-    let ctx = load_context(&db)?;
-    ensure_remote_dir(&ctx)?;
 
-    // 1. 快照到临时文件（Online Backup，页级一致）
-    // 注意：快照到剔除敏感配置之间存在明文落盘窗口；闭包 + 尾部 remove_file 保证
-    // strip 失败/流程中断都会删除临时文件，进程崩溃的残留由 load_context 的
-    // cleanup_stale_sync_temps 在下一次同步操作前清理。
-    let temp = temp_file_path("upload");
     let result = (|| {
-        data_commands::snapshot_live_db(&db, &temp)?;
+        let ctx = load_context(&db)?;
+        if is_shutting_down() {
+            return Ok(None);
+        }
+        ensure_remote_dir(&ctx)?;
+        // 手动与自动备份可同时到达。每次上传独占一个暂存库，直到脱敏和传输完成。
+        let staged = data_commands::StagedFile(temp_file_path("upload"));
+        let temp = &staged.0;
+        if !data_commands::snapshot_if_running(&db, temp)? {
+            // 只有真正退出时才由下方统一静默取消。维护冲突要让用户知道备份未执行。
+            return Err("数据库正在切换或维护，请稍后重试".into());
+        }
         // 2. 云端副本剔除敏感配置：AI 密钥与云同步凭据自身
-        strip_cloud_secrets(&temp)?;
+        strip_cloud_secrets(temp)?;
 
         // 3. 上传
+        if is_shutting_down() {
+            return Ok(None);
+        }
         let file_name = format!("taglauncher_{}.db", data_commands::utc_timestamp_compact());
-        upload_backup(&ctx, &file_name, &temp)?;
+        upload_backup(&ctx, &file_name, temp)?;
+        drop(staged);
 
         // 4. 清理旧份（尽力而为，失败不影响本次备份结果）
+        if is_shutting_down() {
+            return Ok(None);
+        }
         if let Ok(list) = list_remote_backups(&ctx) {
             for stale in select_stale_backups(&list, REMOTE_KEEP_COUNT) {
+                if is_shutting_down() {
+                    break;
+                }
                 let _ = dav_delete(&ctx, &stale);
             }
         }
@@ -193,8 +211,11 @@ pub fn sync_backup_now(db: State<Database>) -> Result<String, String> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        if !crate::db::writes_frozen() {
+        if !crate::db::writes_frozen() && !is_shutting_down() {
             let conn = db.get_conn();
+            if is_shutting_down() {
+                return Ok(None);
+            }
             if let Err(e) = set_setting(&conn, KEY_LAST_TS, &now.to_string()) {
                 if crate::db::writes_frozen() {
                     log::warn!("[sync] 写入已冻结，跳过记录同步时间戳：{e}");
@@ -203,10 +224,10 @@ pub fn sync_backup_now(db: State<Database>) -> Result<String, String> {
                 }
             }
         }
-        Ok(file_name)
+        Ok(Some(file_name))
     })();
-    let _ = std::fs::remove_file(&temp);
-    result
+    // 退出可能发生在网络重试或取得数据库连接期间，前端无需展示成功或失败提示。
+    if is_shutting_down() { Ok(None) } else { result }
 }
 
 /// 从云端恢复：下载 → 校验 → 本地安全备份 → 覆盖实库（保留本机凭据）。
@@ -258,6 +279,7 @@ pub fn sync_restore(
         // 4. 保留本机凭据（云端副本无 ai.*/sync.*；覆盖后回填本机现值，
         //    否则恢复一次云同步配置就丢，用户须重新配置才能继续同步）。
         //    读取失败直接中止：继续覆盖会丢本机凭据。
+        let _replacement = db.begin_replacement()?;
         let local_secrets = read_local_secrets(&db)?;
 
         // 5. 覆盖实库；失败自动回滚到安全备份
@@ -305,8 +327,7 @@ struct DavContext {
 }
 
 fn load_context(db: &Database) -> Result<DavContext, String> {
-    // 每次远端操作前顺手清理系统临时目录里的同步临时库残留（上次流程中断/崩溃
-    // 留下的 taglauncher_sync_*.db，上传残留可能含明文密钥）
+    // 清理上次中断时可能含本机凭据的同步临时库。
     cleanup_stale_sync_temps();
     let (url, username, password, remote_dir) = {
         let ro = db.query_conn()?;
@@ -487,7 +508,9 @@ fn with_retry<T>(mut op: impl FnMut() -> Result<T, ureq::Error>) -> Result<T, ur
     loop {
         match op() {
             Err(e) if is_transient(&e) && attempt < RETRY_DELAYS.len() => {
-                std::thread::sleep(RETRY_DELAYS[attempt]);
+                if !crate::lifecycle::sleep_or_shutdown(RETRY_DELAYS[attempt]) {
+                    return Err(e);
+                }
                 attempt += 1;
             }
             result => return result,
@@ -820,17 +843,14 @@ pub fn reapply_local_secrets(db: &Database, secrets: &[(String, String)]) -> Res
 }
 
 fn temp_file_path(purpose: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "taglauncher_sync_{}_{}_{}.db",
-        purpose,
-        std::process::id(),
+    let target = std::env::temp_dir().join(format!(
+        "taglauncher_sync_{purpose}_{}.db",
         data_commands::utc_timestamp_compact()
-    ))
+    ));
+    crate::extensions::fs_util::unique_sibling_temp_path(&target)
 }
 
-/// 清理系统临时目录里残留的同步临时库（上次流程中断/崩溃留下的
-/// taglauncher_sync_*.db，上传残留可能含明文密钥）。尽力而为，失败忽略。
-/// 只清理超过 1 小时未修改的文件：进行中的其它实例的临时文件不受影响。
+/// 只清理超过 1 小时未修改的同步数据库及其原子写临时文件。
 fn cleanup_stale_sync_temps() {
     const STALE_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -839,7 +859,11 @@ fn cleanup_stale_sync_temps() {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !name.starts_with("taglauncher_sync_") || !name.ends_with(".db") {
+        let snapshot = name.starts_with("taglauncher_sync_") && name.ends_with(".db");
+        let staged = name.trim_start_matches('.').starts_with("taglauncher_sync_")
+            && name.contains(".db.tl-")
+            && name.ends_with(".tmp");
+        if !snapshot && !staged {
             continue;
         }
         let stale = entry
@@ -1083,8 +1107,11 @@ mod tests {
 
     #[test]
     fn upload_retries_transient_errors() {
+        let _guard = crate::lifecycle::test_serial()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (result, log, _) = upload_with(vec![503, 201, 502, 201]);
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}, requests: {log:?}");
         let methods: Vec<&str> = log.iter().map(|l| l.split(' ').next().unwrap()).collect();
         assert_eq!(methods, ["PUT", "PUT", "MOVE", "MOVE"]);
     }

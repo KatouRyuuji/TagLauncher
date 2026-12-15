@@ -131,7 +131,10 @@ pub(crate) fn on_lifecycle_worker() -> bool {
 }
 
 pub(crate) fn defer_lifecycle(job: impl FnOnce() + Send + 'static) {
-    if let Err(e) = executor().defer(job) {
+    if crate::lifecycle::is_shutting_down() {
+        return;
+    }
+    if let Err(e) = executor().defer_guarded(|| !crate::lifecycle::is_shutting_down(), job) {
         log::error!("[quick] {e}");
     }
 }
@@ -139,10 +142,19 @@ pub(crate) fn defer_lifecycle(job: impl FnOnce() + Send + 'static) {
 pub(crate) fn call_lifecycle<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
+    if crate::lifecycle::is_shutting_down() {
+        return Err("应用正在退出".into());
+    }
     if current_thread_is_ui() && !on_lifecycle_worker() {
         return Err("UI 不得等待快速窗生命周期任务".into());
     }
-    executor().call(job)
+    executor().call(move || {
+        if crate::lifecycle::is_shutting_down() {
+            Err("应用正在退出".to_string())
+        } else {
+            Ok(job())
+        }
+    })?
 }
 
 thread_local! {
@@ -366,6 +378,9 @@ fn ensure_window_precreate(app: &AppHandle, scheduled: u64) -> Result<(), String
     }
     set_destroy_state(next_state_after_ensure(false, destroy_state()));
     let window = create_quick_window_owned(app)?;
+    if crate::lifecycle::is_shutting_down() {
+        return Ok(());
+    }
     PRECREATE_OWNED_GEN.store(scheduled, Ordering::SeqCst);
     if should_discard_precreate(
         scheduled,
@@ -401,10 +416,16 @@ fn create_quick_window_owned(app: &AppHandle) -> Result<WebviewWindow, String> {
     let window = builder
         .build()
         .map_err(|e| format!("创建快速搜索窗失败：{e}"))?;
+    // build 等待 UI 时可能已确认退出。新窗初始隐藏，交给事件循环统一释放。
+    if crate::lifecycle::is_shutting_down() {
+        return Err("应用正在退出".into());
+    }
     // 失焦自动隐藏（Esc / 打开对象 / 点到别处都应收起）
     let handle = app.clone();
     window.on_window_event(move |event| {
-        if LIFECYCLE_EPOCH.load(Ordering::SeqCst) != window_epoch {
+        if crate::lifecycle::is_shutting_down()
+            || LIFECYCLE_EPOCH.load(Ordering::SeqCst) != window_epoch
+        {
             return;
         }
         match event {
@@ -440,7 +461,7 @@ fn create_quick_window_owned(app: &AppHandle) -> Result<WebviewWindow, String> {
 /// 主窗上是浑浊灰卡片）。build < 22621 或 API 失败时不挂系统背景，前端走干净实底。
 /// 隐藏时关闭以免 DWM 在不可见窗口上继续合成（空闲 CPU）。
 pub(crate) fn apply_glass_effect(window: &WebviewWindow) {
-    if !INTENDED_VISIBLE.load(Ordering::SeqCst) {
+    if crate::lifecycle::is_shutting_down() || !INTENDED_VISIBLE.load(Ordering::SeqCst) {
         return;
     }
     #[cfg_attr(not(windows), allow(unused_mut))]
@@ -501,6 +522,7 @@ fn schedule_glass(window: &WebviewWindow) {
 }
 
 pub(crate) fn set_intended_visible(visible: bool) {
+    let visible = visible && !crate::lifecycle::is_shutting_down();
     INTENDED_VISIBLE.store(visible, Ordering::SeqCst);
     if !visible {
         VISIBILITY_GEN.fetch_add(1, Ordering::SeqCst);
@@ -546,6 +568,9 @@ pub(crate) fn set_controller_visible(window: &WebviewWindow, visible: bool) {
     #[cfg(windows)]
     {
         let _ = window.with_webview(move |webview| {
+            if crate::lifecycle::is_shutting_down() {
+                return;
+            }
             // SAFETY：with_webview 回调在 runtime 主线程（即 Windows UI/WebView2 线程）执行，
             // controller 在回调期间有效。wry 2.12：调用方已在主线程则同步跑完；否则
             // send_event FIFO 排队。不再加非可重入锁：主线程上 with_webview 同步重入
@@ -567,7 +592,7 @@ fn pause_quick_controller_if_unintended(window: &WebviewWindow) {
     #[cfg(windows)]
     {
         let _ = window.with_webview(move |webview| {
-            if INTENDED_VISIBLE.load(Ordering::SeqCst) {
+            if crate::lifecycle::is_shutting_down() || INTENDED_VISIBLE.load(Ordering::SeqCst) {
                 return;
             }
             // SAFETY：同 set_controller_visible
@@ -636,28 +661,20 @@ fn destroy_window_owned(app: &AppHandle, collect_cleanup: bool) {
     dispatch_destroy(app, &window, token);
 }
 
-/// 应用退出收尾：取消一切预创建/低内存定时器并立即隐藏销毁快速搜索窗。
-pub fn shutdown_now(app: &AppHandle) {
-    VISIBILITY_GEN.fetch_add(1, Ordering::SeqCst);
+/// 全局退出只使在途任务失效。窗口由 Tauri 退出流程释放，避免 UI 与生命周期线程重复销毁。
+pub(crate) fn cancel_on_exit() {
+    // 保留正在等待 Destroyed 的令牌，使已排队的调用能收到取消结果。
     PRECREATE_GEN.fetch_add(1, Ordering::SeqCst);
+    PRECREATE_OWNED_GEN.store(PRECREATE_NOT_OWNED, Ordering::SeqCst);
     set_intended_visible(false);
-    if let Some(window) = quick_window(app) {
-        #[cfg(windows)]
-        if let Ok(h) = window.hwnd() {
-            crate::dwm_backdrop::clear(h.0 as isize);
-            unsafe {
-                use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-                ShowWindow(h.0 as _, SW_HIDE);
-            }
-        }
-        let _ = window.hide();
-        let _ = window.destroy();
-    }
 }
 
 /// 功能开启时延迟预创建（后台线程，不阻塞启动）；关闭时销毁。
 pub fn sync_window(app: &AppHandle, enabled: bool) {
-    if !enabled || crate::lifecycle::is_shutting_down() {
+    if crate::lifecycle::is_shutting_down() {
+        return;
+    }
+    if !enabled {
         PRECREATE_GEN.fetch_add(1, Ordering::SeqCst);
         destroy_window(app);
         return;
@@ -775,6 +792,9 @@ pub fn show(app: &AppHandle, t0_ms: u64, activate: bool) -> Result<(), String> {
         set_memory_level(&window, false);
     }
     place_on_target_monitor(app, &window);
+    if crate::lifecycle::is_shutting_down() {
+        return Err("应用正在退出".into());
+    }
     window.show().map_err(|e| e.to_string())?;
     // 钉住表面用原生 ShowWindow 显隐，tao 的可见标志可能停在「可见」而窗口其实已隐藏 → 上面的 show 是空操作；补一次原生显示
     native_show(&window, activate);
@@ -796,6 +816,9 @@ pub fn show(app: &AppHandle, t0_ms: u64, activate: bool) -> Result<(), String> {
 }
 
 fn native_show(window: &tauri::WebviewWindow, activate: bool) {
+    if crate::lifecycle::is_shutting_down() {
+        return;
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW, SW_SHOWNOACTIVATE};
@@ -914,6 +937,9 @@ fn set_memory_level(window: &WebviewWindow, low: bool) {
     {
         let target = window.clone();
         let _ = window.with_webview(move |webview| {
+            if crate::lifecycle::is_shutting_down() {
+                return;
+            }
             use webview2_com::Microsoft::Web::WebView2::Win32::{
                 ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
                 COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,

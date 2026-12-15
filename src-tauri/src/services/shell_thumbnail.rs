@@ -1,4 +1,4 @@
-//! Windows Shell 图像提取（4 线程常驻 STA COM 池 + 进程级常驻 GDI+ + 原生 `.lnk` 解析 + 云盘占位符防唤醒）：
+//! Windows Shell 图像提取（4 线程 STA COM 池 + 共享 GDI+ + 原生 `.lnk` 解析 + 云盘占位符防唤醒）：
 //! - 经 `IShellItemImageFactory` 获取系统缩略图或关联图标，保留透明通道并使用常驻 GDI+ 编码为 PNG；
 //! - 原生通过 `IShellLinkW` + `IPersistFile` + `SHDefExtractIconW` 提取 `.lnk` 目标/自定义图标（无快捷方式角标），
 //!   彻底淘汰每次启动 `powershell.exe` 子进程（单次从 300~800ms 降至 ~1.5ms）；
@@ -7,10 +7,8 @@
 
 #![cfg(target_os = "windows")]
 
-use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows_sys::core::{GUID, HRESULT, PCWSTR};
 use windows_sys::Win32::Foundation::SIZE;
@@ -20,14 +18,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
     GdipCreateBitmapFromHICON, GdipCreateBitmapFromScan0, GdipDisposeImage, GdipSaveImageToFile,
-    GdiplusStartup, GdiplusStartupInput, GpBitmap, GpImage, PixelFormatAlpha,
-    PixelFormatCanonical, PixelFormatGDI, PixelFormatPAlpha,
+    GpBitmap, GpImage, PixelFormatAlpha, PixelFormatCanonical, PixelFormatGDI, PixelFormatPAlpha,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileAttributesW, FILE_ATTRIBUTE_OFFLINE, INVALID_FILE_ATTRIBUTES,
-};
-use windows_sys::Win32::System::Com::{
-    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows_sys::Win32::UI::Shell::{
     SHCreateItemFromParsingName, SHDefExtractIconW, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON,
@@ -56,7 +50,6 @@ const CLSID_PNG_ENCODER: GUID = GUID {
     data4: [0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E],
 };
 
-const RPC_E_CHANGED_MODE: HRESULT = -2147417850; // 0x80010106
 const THUMB_SIZE: i32 = 256;
 const STA_POOL_THREADS: usize = 4;
 
@@ -96,161 +89,15 @@ pub fn is_cloud_placeholder(path: &str) -> bool {
     (attrs & CLOUD_MASK) != 0
 }
 
-/// 进程级常驻初始化 GDI+（免去每张图标反复启停 GDI+ 编解码器与后台线程）。
-fn ensure_gdiplus() -> Result<(), String> {
-    static GDIPLUS_INIT: OnceLock<Result<(), String>> = OnceLock::new();
-    GDIPLUS_INIT
-        .get_or_init(|| unsafe {
-            let mut token: usize = 0;
-            let input = GdiplusStartupInput {
-                GdiplusVersion: 1,
-                DebugEventCallback: 0,
-                SuppressBackgroundThread: 0,
-                SuppressExternalCodecs: 0,
-            };
-            let status = GdiplusStartup(&mut token, &input, std::ptr::null_mut());
-            if status != 0 {
-                Err(format!("GdiplusStartup 失败: {status}"))
-            } else {
-                Ok(())
-            }
-        })
-        .clone()
-}
+mod sta;
+pub(crate) use sta::stop_workers;
+use sta::run_deduped_job;
 
 #[derive(Clone, Copy)]
 enum JobKind {
     Thumbnail,
     ShellIcon,
     ShortcutIcon,
-}
-
-struct StaJob {
-    input_path: String,
-    output_path: PathBuf,
-    kind: JobKind,
-    slot: Arc<(Mutex<Option<Result<(), String>>>, Condvar)>,
-}
-
-struct StaPool {
-    queue: Arc<(Mutex<VecDeque<StaJob>>, Condvar)>,
-    started: usize,
-}
-
-fn sta_pool() -> &'static StaPool {
-    static POOL: OnceLock<StaPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let queue = Arc::new((Mutex::new(VecDeque::<StaJob>::new()), Condvar::new()));
-        let mut started = 0usize;
-        for idx in 0..STA_POOL_THREADS {
-            let q = Arc::clone(&queue);
-            let spawned = std::thread::Builder::new()
-                .name(format!("tl-shell-sta-{idx}"))
-                .spawn(move || unsafe {
-                    let coinit = CoInitializeEx(
-                        std::ptr::null(),
-                        (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
-                    );
-                    let _should_uninit = coinit == 0 || coinit == 1;
-                    loop {
-                        let job = {
-                            let (lock, cv) = &*q;
-                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            while guard.is_empty() {
-                                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-                            }
-                            guard.pop_front().unwrap()
-                        };
-                        let res = if coinit < 0 && coinit != RPC_E_CHANGED_MODE {
-                            Err(format!("CoInitializeEx 失败: 0x{coinit:08x}"))
-                        } else {
-                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                execute_sta_job(&job.input_path, &job.output_path, job.kind)
-                            })) {
-                                Ok(r) => r,
-                                Err(_) => Err("系统缩略图提取内部异常".to_string()),
-                            }
-                        };
-                        // 先从 in_flight 表移除再唤醒等待方，避免新请求误命中已完成槽位拿到旧结果。
-                        {
-                            let mut map = in_flight_map().lock().unwrap_or_else(|e| e.into_inner());
-                            if map.get(&job.output_path).is_some_and(|s| Arc::ptr_eq(s, &job.slot)) {
-                                map.remove(&job.output_path);
-                            }
-                        }
-                        let (res_lock, res_cv) = &*job.slot;
-                        *res_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-                        res_cv.notify_all();
-                    }
-                    #[allow(unreachable_code)]
-                    if _should_uninit {
-                        CoUninitialize();
-                    }
-                });
-            if spawned.is_ok() {
-                started += 1;
-            }
-        }
-        if started == 0 {
-            log::error!("[shell-thumb] 无法启动任何 STA 工作线程");
-        }
-        StaPool { queue, started }
-    })
-}
-
-type InFlightSlot = Arc<(Mutex<Option<Result<(), String>>>, Condvar)>;
-
-fn in_flight_map() -> &'static Mutex<HashMap<PathBuf, InFlightSlot>> {
-    static MAP: OnceLock<Mutex<HashMap<PathBuf, InFlightSlot>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn run_deduped_job(input_path: &str, output_path: &Path, kind: JobKind) -> Result<(), String> {
-    ensure_gdiplus()?;
-    let out_key = output_path.to_path_buf();
-    let (slot, is_leader) = {
-        let mut map = in_flight_map().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&out_key) {
-            (Arc::clone(existing), false)
-        } else {
-            let slot = Arc::new((Mutex::new(None), Condvar::new()));
-            map.insert(out_key.clone(), Arc::clone(&slot));
-            (slot, true)
-        }
-    };
-
-    if is_leader {
-        let pool = sta_pool();
-        if pool.started == 0 {
-            let mut map = in_flight_map().lock().unwrap_or_else(|e| e.into_inner());
-            if map.get(&out_key).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
-                map.remove(&out_key);
-            }
-            let err = Err("系统缩略图线程池不可用".to_string());
-            let (res_lock, res_cv) = &*slot;
-            *res_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
-            res_cv.notify_all();
-            return err;
-        }
-        let (q_lock, q_cv) = &*pool.queue;
-        q_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(StaJob {
-                input_path: input_path.to_string(),
-                output_path: out_key.clone(),
-                kind,
-                slot: Arc::clone(&slot),
-            });
-        q_cv.notify_one();
-    }
-
-    let (lock, cv) = &*slot;
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while guard.is_none() {
-        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-    }
-    guard.clone().unwrap()
 }
 
 /// 提取 path 的系统缩略图并保存为 PNG。取不到缩略图或任一步骤失败时返回 Err。
@@ -639,7 +486,6 @@ unsafe fn save_gdiplus_png(
     create_bitmap: impl FnOnce(*mut *mut GpBitmap) -> i32,
     output_path: &Path,
 ) -> Result<(), String> {
-    ensure_gdiplus()?;
     let mut bitmap: *mut GpBitmap = std::ptr::null_mut();
     let status = create_bitmap(&mut bitmap);
     if status != 0 || bitmap.is_null() {
@@ -666,6 +512,7 @@ mod tests {
 
     #[test]
     fn parallel_icon_requests_publish_complete_png() {
+        let _guard = crate::lifecycle::test_serial().lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("tl-parallel-icons-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let input = dir.join("并发图标.txt");
@@ -691,6 +538,7 @@ mod tests {
 
     #[test]
     fn png_preserves_pixel_orientation_and_alpha() {
+        let _gdiplus = sta::GdiPlus::start().unwrap();
         use windows_sys::Win32::Graphics::Gdi::CreateDIBSection;
         use windows_sys::Win32::Graphics::GdiPlus::{GdipBitmapGetPixel, GdipCreateBitmapFromFile};
         let output = std::env::temp_dir().join(format!("tl-alpha-{}.png", std::process::id()));
@@ -721,7 +569,6 @@ mod tests {
             DeleteObject(bitmap);
             saved.unwrap();
 
-            ensure_gdiplus().unwrap();
             let mut decoded = std::ptr::null_mut();
             assert_eq!(
                 GdipCreateBitmapFromFile(to_wide(&output.to_string_lossy()).as_ptr(), &mut decoded),
@@ -741,6 +588,7 @@ mod tests {
 
     #[test]
     fn shell_icons_support_directories_and_missing_paths_fail() {
+        let _guard = crate::lifecycle::test_serial().lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("tl-shell-icon-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let output = dir.join("folder.png");

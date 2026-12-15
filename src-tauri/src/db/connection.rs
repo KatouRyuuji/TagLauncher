@@ -24,8 +24,12 @@ pub struct Database {
     next_query_slot: AtomicUsize,
     /// 冷启动是否因干净退出哨兵跳过了同步 `PRAGMA quick_check`（跳过时在启动稳定后后台补检一次）
     skipped_boot_quick_check: AtomicBool,
-    /// 后台完整性巡检发现损坏时置位：退出收尾不再写入 `db.clean_shutdown = '1'`，迫使下次冷启动走同步自愈
-    corrupted: AtomicBool,
+    /// 巡检和后台备份共用一个维护时段，关库或替换数据时一并排空。
+    maintenance: Mutex<()>,
+    /// 整库恢复和目录切换跨越多次写入，普通退出须等操作完成。
+    replacement: Mutex<()>,
+    /// 巡检失败或中断时保留未干净退出标记，下次冷启动同步复核。
+    needs_check: AtomicBool,
     /// 在线整库覆盖 / 冻结刷盘期间临时禁止新开只读连接的引用计数，支持嵌套与并发重入
     readers_paused: AtomicUsize,
     /// 是否已执行关闭收尾（阻止关闭期间重新打开只读连接或重复 checkpoint）
@@ -54,7 +58,9 @@ impl Database {
             query_pool: std::array::from_fn(|_| Mutex::new(None)),
             next_query_slot: AtomicUsize::new(0),
             skipped_boot_quick_check: AtomicBool::new(skipped_quick_check),
-            corrupted: AtomicBool::new(false),
+            maintenance: Mutex::new(()),
+            replacement: Mutex::new(()),
+            needs_check: AtomicBool::new(false),
             readers_paused: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
         };
@@ -89,31 +95,70 @@ impl Database {
         self.skipped_boot_quick_check.load(Ordering::Relaxed)
     }
 
+    fn begin_maintenance(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let guard = self.maintenance.lock().unwrap_or_else(|p| p.into_inner());
+        // 覆盖结束到凭据回填完成之间，只读池可能已恢复，维护任务仍需避开这段时间。
+        if self.shutting_down.load(Ordering::Acquire)
+            || crate::lifecycle::is_shutting_down()
+            || super::writes_frozen()
+            || self.is_readers_paused()
+            || self.replacement_in_progress()
+        {
+            return None;
+        }
+        Some(guard)
+    }
+
     /// 后台独立连接完整性巡检（供快速冷启动后延迟异步调用，不占用 `self.conn` 写锁、不阻塞首屏）：
     /// 注意：SQLite FTS5 虚表（`items_fts`）在 `SQLITE_OPEN_READ_ONLY` / `query_only = ON` 连接上执行
     /// `PRAGMA quick_check` 会报错 `"unable to validate the inverted index ... attempt to write a readonly database"`，
     /// 故此处打开短生命周期的独立普通连接执行无写入校验（与 `validate_importable_db` 同口径），检毕即释放。
     pub fn verify_quick_check_readonly(&self) -> Result<(), String> {
-        if self.shutting_down.load(Ordering::Acquire)
-            || super::writes_frozen()
-            || self.is_readers_paused()
+        let Some(_maintenance) = self.begin_maintenance() else {
+            return Ok(());
+        };
+        let checker = Connection::open(&self.path).map_err(|e| {
+            self.needs_check.store(true, Ordering::Release);
+            format!("打开后台巡检连接失败：{e}")
+        })?;
+        let _ = checker.busy_timeout(BUSY_TIMEOUT);
+        checker.progress_handler(1000, Some(crate::lifecycle::is_shutting_down));
+        let res: Result<String, rusqlite::Error> =
+            checker.query_row("PRAGMA quick_check", [], |r| r.get(0));
+        if !matches!(&res, Ok(s) if s == "ok") {
+            self.needs_check.store(true, Ordering::Release);
+        }
+        if crate::lifecycle::is_shutting_down()
+            && matches!(&res, Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted))
         {
             return Ok(());
         }
-        let checker = Connection::open(&self.path)
-            .map_err(|e| format!("打开后台巡检连接失败：{e}"))?;
-        let _ = checker.busy_timeout(BUSY_TIMEOUT);
-        let res: Result<String, rusqlite::Error> =
-            checker.query_row("PRAGMA quick_check", [], |r| r.get(0));
         if is_corruption(&res) {
             return Err(format!("后台数据库完整性校验异常: {:?}", res));
         }
         res.map(|_| ()).map_err(|e| e.to_string())
     }
 
+    /// 后台备份使用独立读事务，避免整库复制占用 UI 命令依赖的写连接或查询池。
+    pub(crate) fn with_backup_reader(
+        &self,
+        copy: impl FnOnce(&Connection) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let Some(_maintenance) = self.begin_maintenance() else {
+            return Ok(false);
+        };
+        let mut reader =
+            open_read_only(&self.path).map_err(|e| format!("打开备份读连接失败：{e}"))?;
+        let tx = reader.transaction().map_err(|e| e.to_string())?;
+        // BEGIN DEFERRED 在首次读时才建立快照，提前固定视图，避免并发写使分批备份反复重来。
+        tx.query_row("SELECT 1 FROM sqlite_schema LIMIT 1", [], |_| Ok(()))
+            .map_err(|e| format!("读取备份快照失败：{e}"))?;
+        copy(&tx)
+    }
+
     /// 标记后台巡检检测到损坏：清除干净退出哨兵并阻止本次退出再写 `clean=1`，确保下次启动执行同步自愈。
     pub fn mark_corrupted(&self) {
-        self.corrupted.store(true, Ordering::SeqCst);
+        self.needs_check.store(true, Ordering::SeqCst);
         if !super::writes_frozen() {
             let conn = self.get_conn();
             let _ = conn.execute(
@@ -139,6 +184,7 @@ impl Database {
     /// 释放 256MB mmap 映射与 WAL 读快照游标，确保后续整库覆盖（Online Backup）或
     /// `PRAGMA wal_checkpoint(TRUNCATE)` 能将 `-wal` 彻底截断归零而无句柄争用。
     pub fn close_readers(&self) {
+        let _maintenance = self.maintenance.lock().unwrap_or_else(|p| p.into_inner());
         {
             let mut read_guard = self.read.lock().unwrap_or_else(|p| p.into_inner());
             let _ = read_guard.take();
@@ -149,34 +195,52 @@ impl Database {
         }
     }
 
-    /// 幂等优雅关库收尾（正常退出、系统关机 `WM_ENDSESSION`、重启及 `Drop` 兜底共用）：
-    /// 1. 置 `shutting_down` 并先排空关闭全部只读连接（释放 mmap 与 WAL 读游标）；
-    /// 2. 未冻结时执行 `PRAGMA optimize`，并以 `synchronous = FULL` 强刷 `db.clean_shutdown = '1'`；
-    /// 3. 执行 `PRAGMA wal_checkpoint(TRUNCATE)` 将 `-wal` 归并截断为 0 字节，抵抗关机瞬间硬断电并加速下次冷启动。
+    /// 在即将覆盖实库或切换目录时调用，网络传输和快照均在锁外完成。
+    pub(crate) fn begin_replacement(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        let guard = self.replacement.lock().unwrap_or_else(|p| p.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) || crate::lifecycle::is_shutting_down() {
+            return Err("应用正在退出，已取消数据切换".into());
+        }
+        super::ensure_writes_allowed()?;
+        Ok(guard)
+    }
+
+    /// 退出标志置位后，新覆盖会被拒绝。UI 线程只探测，等待交给后台线程。
+    pub(crate) fn replacement_in_progress(&self) -> bool {
+        matches!(
+            self.replacement.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
+    pub(crate) fn wait_for_replacement(&self) {
+        drop(self.replacement.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+
+    /// 幂等关库，排空读连接后写入干净退出标记并归并 WAL。
     pub fn shutdown(&self) {
+        self.shutdown_with(|_| {});
+    }
+
+    /// 在同一写连接锁内完成用户退出操作和关闭，冻结后的实库只做 WAL 归并。
+    pub(crate) fn shutdown_with(&self, before_close: impl FnOnce(&Connection)) {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.wait_for_replacement();
         self.close_readers();
         let conn = self.get_conn();
         if super::writes_frozen() {
-            let _ = conn.execute_batch(
-                "PRAGMA query_only = OFF;
-                 PRAGMA wal_checkpoint(TRUNCATE);
-                 PRAGMA query_only = ON;",
-            );
+            let _ = conn.execute_batch("PRAGMA query_only = OFF;");
+            self.checkpoint_and_freeze(&conn, false);
             return;
         }
-        let _ = conn.execute_batch("PRAGMA optimize; PRAGMA synchronous = FULL;");
-        if !self.corrupted.load(Ordering::Acquire) {
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, '1')",
-                [CLEAN_SHUTDOWN_META_KEY],
-            );
+        let durable = conn.execute_batch("PRAGMA synchronous = FULL;").is_ok();
+        before_close(&conn);
+        if !crate::lifecycle::is_os_session_ending() {
+            let _ = conn.execute_batch("PRAGMA optimize;");
         }
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        // 收尾后拒绝迟到的后台写入，避免其在 clean=1 与 WAL 截断后再次改写实库。
-        let _ = conn.execute_batch("PRAGMA query_only = ON;");
+        self.checkpoint_and_freeze(&conn, durable);
     }
 
     /// 兼容原调用名：委托给完整幂等收尾 [`Database::shutdown`]。
@@ -184,25 +248,32 @@ impl Database {
         self.shutdown();
     }
 
-    /// 冻结写入（切换数据目录 / 导入数据 / 云恢复后待重启窗口）：
-    /// 冻结前先关闭旧只读连接池，并将当前实库（如刚覆盖写入的新库）以 `synchronous = FULL` 标记干净、
-    /// 执行 `wal_checkpoint(TRUNCATE)` 刷入主文件，再置全局冻结标志与 `query_only = ON`——
-    /// 即使在点击重启前遭遇断电或强杀，新导入/恢复的数据也已 100% 落入主库文件。
+    /// 切换目录、导入或云恢复后暂停写入，待重启后使用目标库。
     pub fn freeze_writes(&self) {
         let _pause = self.pause_readers();
         super::freeze_writes();
         let conn = self.get_conn();
-        let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
-        if !self.corrupted.load(Ordering::Acquire) {
+        let durable = conn.execute_batch("PRAGMA synchronous = FULL;").is_ok();
+        self.checkpoint_and_freeze(&conn, durable);
+    }
+
+    fn checkpoint_and_freeze(&self, conn: &Connection, mark_clean: bool) {
+        if mark_clean && !self.needs_check.load(Ordering::Acquire) {
             let _ = conn.execute(
                 "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, '1')",
                 [CLEAN_SHUTDOWN_META_KEY],
             );
         }
-        let _ = conn.execute_batch(
-            "PRAGMA wal_checkpoint(TRUNCATE);
-             PRAGMA query_only = ON;",
-        );
+        // 仅缩短归并 WAL 时的等锁时间。清除最近使用等退出写入沿用正常等待策略。
+        if crate::lifecycle::is_shutting_down() {
+            let _ = conn.busy_timeout(Duration::from_millis(200));
+        }
+        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i32>(0)) {
+            Ok(0) => {}
+            Ok(_) => log::warn!("[db] WAL 仍被占用，保留至下次启动"),
+            Err(e) => log::warn!("[db] WAL 归并失败：{e}"),
+        }
+        let _ = conn.execute_batch("PRAGMA query_only = ON;");
     }
 
     /// 获取数据库写连接（自动加锁）
@@ -571,8 +642,18 @@ mod tests {
 
     #[test]
     fn read_and_query_pool_connections_see_commits_and_shutdown_truncates_wal() {
+        let _guard = crate::lifecycle::test_serial()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let path = temp_db("ro");
         let db = Database::new(&path).expect("db");
+        let replacement = db.begin_replacement().unwrap();
+        assert!(db.replacement_in_progress());
+        assert!(!db
+            .with_backup_reader(|_| panic!("整库替换完成前不能打开快照"))
+            .unwrap());
+        drop(replacement);
+        assert!(!db.replacement_in_progress());
         db.get_conn()
             .execute("INSERT INTO tags (name) VALUES ('可见')", [])
             .unwrap();
@@ -601,7 +682,14 @@ mod tests {
         }
         assert!(!db.skipped_boot_quick_check());
         // 即使先前已打开过 read 与 4 路 query_pool，shutdown 也会先排空关闭只读连接再做 TRUNCATE checkpoint
-        db.shutdown();
+        db.get_conn()
+            .execute_batch(
+                "INSERT OR REPLACE INTO app_meta(key, value) VALUES ('recent.clear_on_exit', '1');
+                 INSERT INTO items(name, path, type, last_used_at)
+                 VALUES ('recent', 'recent.txt', 'text', CURRENT_TIMESTAMP);",
+            )
+            .unwrap();
+        db.shutdown_with(crate::clear_recent_on_exit);
         assert!(
             wal_absent_or_empty(&path),
             "优雅关库后 -wal 必须被截断归零"
@@ -610,6 +698,7 @@ mod tests {
             db.query_conn().is_err(),
             "已关库实例不得再次打开新的只读连接"
         );
+        assert!(db.begin_replacement().is_err(), "关库后拒绝开始整库覆盖");
         assert!(
             db.get_conn()
                 .execute("INSERT INTO tags (name) VALUES ('shutdown-write')", [])
@@ -619,6 +708,11 @@ mod tests {
         drop(db);
 
         let db2 = Database::new(&path).expect("reopen clean db");
+        let cleared: bool = db2
+            .get_conn()
+            .query_row("SELECT last_used_at IS NULL FROM items WHERE name='recent'", [], |r| r.get(0))
+            .unwrap();
+        assert!(cleared, "清除最近使用应在关库前落盘");
         assert!(
             db2.skipped_boot_quick_check(),
             "干净退出且空 WAL 时冷启动跳过阻塞 quick_check"
@@ -917,6 +1011,9 @@ mod tests {
         let g1 = db.pause_readers();
         assert!(db.read_conn().is_err());
         assert!(db.query_conn().is_err());
+        assert!(!db
+            .with_backup_reader(|_| panic!("暂停读取期间不能打开快照"))
+            .unwrap());
 
         {
             let _g2 = db.pause_readers();
@@ -933,6 +1030,7 @@ mod tests {
         assert!(db.query_conn().is_ok());
 
         db.shutdown();
+        drop(db);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

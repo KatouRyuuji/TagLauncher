@@ -511,7 +511,8 @@ setShowFavorites(v)       → 清空 selectedCabinetId 和 selectedTagIds
 - 默认数据目录为 `%LOCALAPPDATA%\TagLauncher\Save\`（`path_service::default_save_dir`；数据与程序目录解耦，升级/重装/删除程序目录均不影响数据；`LOCALAPPDATA` 缺失时兜底 exe 同级 `Save/`）。用户可切换到自定义目录，重定向路径记录在 exe 旁 `datapath.json`（`read_data_dir_redirect` / `write_data_dir_redirect`）。
 - 从旧版本（v1.0~1.7.4，默认 exe 同级 `Save/`）升级：新版首次启动在默认位置无库（或仅有 schema_version=0 的迁移残骸）时，自动把旧位置**最新且健康**的库复制到用户目录（`lib.rs::probe_db` 三态判定 → `find_legacy_db`（仅接受健康候选）→ `migrate_legacy_db` VACUUM INTO 一致快照；历史备份 `Backups/` 随之一并复制，原位置留底不删）。真损坏（打不开/读不了 sqlite_master）的库不触发该覆盖——交 `open_or_recover` 走安全备份自愈并留存 `.corrupt-*` 现场。
 - **仅重定向 `Save/`**（应用原生数据：数据库、备份等）；`Builtin/`、`Plugins_Theme/`、`Plugins_Mods/` 仍固定 exe 同级。
-- 切换目录或导入数据后需**重启应用**生效（命令内部调用 `app.restart()`）。
+- 自动本机备份和云备份通过独立只读事务固定快照，备份期间主连接可继续写入。
+- 切换目录或导入数据后通过 `app.request_restart()` **重启应用**生效。普通退出等待目录切换或整库恢复完成。系统查询关机时暂缓重启，取消关机后继续。
 
 ### 10.2 命令
 
@@ -542,7 +543,7 @@ setShowFavorites(v)       → 清空 selectedCabinetId 和 selectedTagIds
 | `sync_clear_password` | - | () | 显式清除已存密码 |
 | `sync_test_connection` | - | String | PROPFIND 根验证凭据 → 逐级 MKCOL 确保远端目录 |
 | `sync_list_backups` | - | Vec\<RemoteBackup\> | PROPFIND Depth:1 列出远端 `taglauncher_*.db`（新到旧） |
-| `sync_backup_now` | - | String | 快照 → 剔除敏感配置 → PUT 到 `.part` 后 MOVE 为终名（不支持 MOVE 时直接 PUT，瞬时错误退避重试）→ 清理旧份（保留 10）→ 记录时间 |
+| `sync_backup_now` | - | String 或 null | 脱敏快照 PUT 到 `.part` 后 MOVE 为终名（不支持 MOVE 时直接 PUT，瞬时错误退避重试）。保留最近 10 份并记录成功时间，退出取消时返回 null。 |
 | `sync_restore` | file_name | String | GET 下载 → 校验 schema → 本地安全备份 → 覆盖（失败自动回滚）→ 回填本机凭据 |
 
 设计要点：
@@ -669,7 +670,8 @@ npm run test:migrate      # 真实 exe 的数据目录迁移与自愈场景
 - **双锁无阻塞 `SearchIndex` 与 `ArenaAccel` 倒排加速（`search/`、`services/search_index.rs`）**：快照发布锁 `state`（持锁低于 1µs）与重建锁 `rebuild_lock` 分离；重建通过主键 `items` 与 `idx_item_tags_item_position` 双游标线性归并及上一代 `id_sorted_slots` 游标直接复用未变对象的 `Arc<Record>`、`Entry`（含预计算 `fp` 指纹）、`ViewEntry`（`Arc<str>` + `Arc<[i64]>`）与 `Arc<PathLookup>`，配合自适应排序与密集 `PosIndex` 数组寻址，后台刷新期间读端零阻塞。`ArenaAccel` 以连续字节池 + 64K 双字节目录 + 6.25KB L1 位图 `CandBits` 在毫秒内完成布尔、拼音、容错与缩写候选收窄；`pin_items` 与 `registered_preview_owner` 直接命中内存快照。
 - **4 路常驻 STA COM 图标工作池与首帧零 IPC 直出（`icon_service.rs`、`itemVisualCache.ts`）**：4 个常驻 STA 线程持有预初始化的 COM + GDI+ 环境并行提取系统图标、视频首帧与 `.lnk` 目标图标（单 `.lnk` ~1.5ms，不拉起任何子进程）；提取与哈希前检测 `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` / `OFFLINE` 跳过 OneDrive 未脱机占位文件防阻塞。列表与分页返回时顺带直出磁盘已落盘的 `auto_icon_path`（基于无 `stat` 目录名集合缓存），前端 `itemVisualCache` LRU 上限扩展至 8,192 项，仅未缓存项才经最大 4 路并发队列请求 `get_item_visual`。
 - **工作台交互与侧栏虚拟化**：橡皮筋框选直接由虚拟滚动偏移与卡片网格行列几何数学反推命中区间，消除全量 DOM `querySelectorAll`；多选采用 `Set<number>` O(1) 判定；内部指针拖拽浮层由 `requestAnimationFrame` + GPU `translate3d` 直驱，拖拽帧内零 Zustand 重渲染；侧栏标签数超阈值自动启用 `@tanstack/react-virtual` 虚拟滚动，图谱支持视口裁剪与拖拽防环位图预计算。
-- **全链路退出、系统直接关机与断电原子写（`lifecycle.rs`、`fs_util.rs`）**：隐藏顶层会话守卫拦截 `WM_QUERYENDSESSION` / `WM_ENDSESSION` 并提升系统关机通知优先级，「关闭到托盘」开启时绝不阻断 Windows 关机，并在进程被终止前幂等完成窗口几何保存、最近记录清理、停止目录监听、卸载 WinEvent 钩子、排空 5 路只读连接与 `wal_checkpoint(TRUNCATE)`；全部后台休眠线程使用 `Condvar` 毫秒级即时唤醒退出；所有 JSON 配置、Mod/主题安装与脱敏导出统一经同卷 `.tmp` + `sync_all()` + `MoveFileExW(WRITE_THROUGH)` 原子替换。
+- **退出与 Windows 会话结束**（`lifecycle.rs`）在 WebView 创建前接管 Tao 消息窗的会话通知，查询期间暂停到期任务，取消后恢复。普通退出先等正在进行的整库覆盖完成凭据回填或回滚，期间 UI 继续响应。系统确认关机时直接进入限时收尾。收尾时取消快照、巡检和排队的缩略图任务，最多等待后台 2 秒，按设置清理最近使用、归并 WAL、停止目录监听并回收 STA 线程。窗口与托盘由正常事件循环收尾。
+- **原子写入**（`fs_util.rs`）通过同卷临时文件、`sync_all()` 和 `MoveFileExW(WRITE_THROUGH)` 保存 JSON 配置、Mod、主题与脱敏导出。
 
 ---
 

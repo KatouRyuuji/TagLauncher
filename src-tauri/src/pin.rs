@@ -616,6 +616,9 @@ fn hide_window(window: &WebviewWindow) {
 
 /// 显示但不抢前台
 fn show_no_activate(window: &WebviewWindow) {
+    if crate::lifecycle::is_shutting_down() {
+        return;
+    }
     crate::quick::set_intended_visible(true);
     #[cfg(windows)]
     {
@@ -700,6 +703,9 @@ fn anim_start(pw: u32, hw: u32) -> u32 {
 
 /// 收起：quick 窗口隐藏，原生把手贴边显示（见 pin_strip）
 fn show_handle(app: &AppHandle) {
+    if crate::lifecycle::is_shutting_down() {
+        return;
+    }
     if let Some((rect, _, _)) = drawer_geometry(app, false) {
         #[cfg(windows)]
         {
@@ -768,6 +774,9 @@ fn source_color(conn: &rusqlite::Connection, source: Option<PinSource>) -> Optio
 
 /// 切到钉住视图表面（搜索收起、设置变化、启动、托盘切换时调用）。未开启时隐藏窗口。
 pub fn restore(app: &AppHandle) -> Result<(), String> {
+    if crate::lifecycle::is_shutting_down() {
+        return Ok(());
+    }
     if !crate::quick::on_lifecycle_worker() {
         let handle = app.clone();
         if crate::quick::current_thread_is_ui() {
@@ -1411,6 +1420,9 @@ fn set_foreground_hook(app: &AppHandle, on: bool) {
     {
         let _ = HOOK_APP.set(app.clone());
         let install = move || {
+            if on && crate::lifecycle::is_shutting_down() {
+                return;
+            }
             use windows_sys::Win32::UI::Accessibility::SetWinEventHook;
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
@@ -1643,6 +1655,9 @@ mod caption {
         let hwnd = h.0 as isize;
         let app = window.app_handle().clone();
         let _ = app.run_on_main_thread(move || {
+            if crate::lifecycle::is_shutting_down() {
+                return;
+            }
             let hwnd = hwnd as HWND;
             // 已装在同一 HWND 上则不再 SetWindowLongPtr：无证据时每次重装会把
             // 后来的子类链拆掉或把自己接到自己后面（PREV_PROC 成环、指针失效）。

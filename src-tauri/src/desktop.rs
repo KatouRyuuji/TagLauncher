@@ -367,6 +367,9 @@ pub fn launch_mode() -> LaunchMode {
 
 /// 全局快捷键回调：按快捷键 id 查表得到动作，经「全屏忽略」闸门后分派。
 pub fn on_shortcut_pressed(app: &AppHandle, shortcut: &Shortcut) {
+    if crate::lifecycle::is_shutting_down() {
+        return;
+    }
     let t0_ms = crate::quick::now_ms();
     let Some(state) = app.try_state::<DesktopState>() else {
         return;
@@ -415,6 +418,9 @@ pub fn collect_selection(app: &AppHandle) {
             if paths.is_empty() {
                 paths = crate::shell_clipboard::read_clipboard_candidates();
                 source = "clipboard";
+            }
+            if crate::lifecycle::is_shutting_down() {
+                return;
             }
             if crate::collect::submit_now(&app, paths).is_none() {
                 log::info!("[desktop] 收纳热键：前台没有资源管理器选中项，剪贴板里也没有文件");
@@ -468,6 +474,9 @@ pub fn hide_main_to_tray(window: &tauri::WebviewWindow) {
 }
 
 pub fn show_main_window(app: &AppHandle) {
+    if crate::lifecycle::is_shutting_down() {
+        return;
+    }
     if let Some(window) = app.get_webview_window("main") {
         crate::quick::set_controller_visible(&window, true);
         let _ = window.unminimize();
@@ -482,6 +491,9 @@ pub fn show_main_window(app: &AppHandle) {
 
 /// 单实例回调：第二次启动转发来的参数（含 exe 本身）按参数路由处理。
 pub fn handle_second_instance(app: &AppHandle, args: &[String]) {
+    if crate::lifecycle::is_shutting_down() {
+        return;
+    }
     // 右键菜单 / 发送到：每项一进程转发过来，交给收纳会话合并
     if let Some(paths) = crate::collect::collect_args(args.iter().skip(1)) {
         let req = crate::menu_delivery::request_id_from_args(args.iter().skip(1));
@@ -592,12 +604,9 @@ fn create_tray(app: &AppHandle, menu: &Menu<tauri::Wry>) -> Result<(), String> {
                     }
                 });
             }
-            // 真正退出：先执行幂等优雅收尾再退出事件循环，杜绝残留在途线程或托盘幽灵图标
+            // 由 ExitRequested 统一处理正在进行的整库覆盖和退出收尾。
             MENU_QUIT => {
-                crate::lifecycle::shutdown_gracefully(
-                    app,
-                    crate::lifecycle::ShutdownReason::NormalExit,
-                );
+                crate::lifecycle::begin_shutdown();
                 app.exit(0);
             }
             _ => {}
@@ -615,10 +624,46 @@ fn create_tray(app: &AppHandle, menu: &Menu<tauri::Wry>) -> Result<(), String> {
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
-    builder
+    let _tray = builder
         .build(app)
-        .map(|_| ())
-        .map_err(|e| format!("创建托盘图标失败：{e}"))
+        .map_err(|e| format!("创建托盘图标失败：{e}"))?;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+        // with_inner_tray_icon 在托盘窗口所属的 UI 线程执行。
+        let installed = _tray.with_inner_tray_icon(|icon| unsafe {
+            SetWindowSubclass(icon.window_handle(), Some(tray_subclass), 1, 0) != 0
+        });
+        if !matches!(installed, Ok(true)) {
+            log::warn!("[desktop] 无法安装托盘窗口销毁保护");
+        }
+    }
+    Ok(())
+}
+
+// tray-icon 0.25.1 在 WM_DESTROY 中释放 Box，后继消息仍会读取 GWLP_USERDATA。
+// 由原窗口过程释放一次，随后清空槽位，供 WM_NCDESTROY 和定时器回调判空。
+#[cfg(windows)]
+unsafe extern "system" fn tray_subclass(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    id: usize,
+    _: usize,
+) -> isize {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowLongPtrW, GWLP_USERDATA, WM_DESTROY, WM_NCDESTROY,
+    };
+    if msg == WM_NCDESTROY {
+        unsafe { RemoveWindowSubclass(hwnd, Some(tray_subclass), id) };
+    }
+    let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    if msg == WM_DESTROY {
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+    }
+    result
 }
 
 /// 退出或重启前显式移除系统托盘图标，避免任务栏残留悬停才消失的幽灵图标。
@@ -630,14 +675,14 @@ pub fn shutdown_tray(app: &AppHandle) {
 
 /// 设置变化后重建托盘菜单并广播（钉住视图等模块用）
 pub fn refresh_tray(app: &AppHandle) {
-    if crate::lifecycle::is_shutting_down() {
-        return;
-    }
     sync_tray(app);
 }
 
 /// 按当前设置建立/重建/移除托盘，并广播设置变化。
 fn sync_tray(app: &AppHandle) {
+    if crate::lifecycle::is_shutting_down() {
+        return;
+    }
     if let Err(e) = try_sync_tray(app) {
         log::warn!("[desktop] {e}");
     }
@@ -647,10 +692,11 @@ fn sync_tray(app: &AppHandle) {
 }
 
 fn try_sync_tray(app: &AppHandle) -> Result<(), String> {
+    if crate::lifecycle::is_shutting_down() {
+        return Ok(());
+    }
     if !tray_needed(app) {
-        if let Some(tray) = app.remove_tray_by_id(TRAY_ID) {
-            let _ = tray.set_visible(false);
-        }
+        shutdown_tray(app);
         return Ok(());
     }
     let Some(state) = app.try_state::<DesktopState>() else {

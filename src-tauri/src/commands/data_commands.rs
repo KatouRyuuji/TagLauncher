@@ -19,7 +19,7 @@ use tauri::State;
 
 const DB_FILE_NAME: &str = "taglauncher.db";
 const BACKUPS_DIR_NAME: &str = "Backups";
-/// 自动备份文件名前缀；写入时先用 `.tmp` 后缀，完成后改名，避免半成品被自愈选中
+/// 自动备份文件名前缀，快照完成后原子落位。
 const AUTO_BACKUP_PREFIX: &str = "taglauncher_auto_";
 /// 自动备份间隔
 const AUTO_BACKUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
@@ -134,6 +134,7 @@ pub fn set_data_directory(
     std::fs::remove_file(&probe).ok();
 
     let target_db = new_dir.join(DB_FILE_NAME);
+    let mut staged = None;
     if migrate {
         if target_db.exists() {
             return Err(
@@ -150,10 +151,7 @@ pub fn set_data_directory(
             let _ = std::fs::remove_file(format!("{}{}", temp_str, suffix));
         }
         snapshot_live_db(&db, &temp_db)?;
-        if let Err(e) = std::fs::rename(&temp_db, &target_db) {
-            let _ = std::fs::remove_file(&temp_db);
-            return Err(format!("迁移失败：无法将快照落位到目标目录: {}", e));
-        }
+        staged = Some(StagedFile(temp_db));
     } else if target_db.exists() {
         // 采用目标目录已有库：先校验它是合法的 TagLauncher 库，
         // 否则重定向后下次启动会因损坏/不兼容库直接起不来。
@@ -167,7 +165,12 @@ pub fn set_data_directory(
         }
     }
 
-    // 默认目录则清除重定向文件，否则写入
+    // 只保护快照落位、重定向和冻结。前面的校验和临时快照可随退出取消。
+    let _replacement = db.begin_replacement()?;
+    if let Some(staged) = staged {
+        std::fs::rename(&staged.0, &target_db)
+            .map_err(|e| format!("迁移失败：无法将快照落位到目标目录: {e}"))?;
+    }
     let default_dir = path_service::default_save_dir(&paths.root_dir);
     let redirect = if paths_equivalent(&new_dir, &default_dir) { None } else { Some(new_dir.as_path()) };
     path_service::write_data_dir_redirect(&paths.root_dir, redirect)?;
@@ -177,10 +180,10 @@ pub fn set_data_directory(
 }
 
 /// 恢复默认数据目录（%LOCALAPPDATA%\TagLauncher\Save\）。返回后需重启生效。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reset_data_directory(app: tauri::AppHandle, db: State<Database>) -> Result<(), String> {
-    crate::db::ensure_writes_allowed()?;
     let paths = path_service::resolve_app_paths(&app)?;
+    let _replacement = db.begin_replacement()?;
     path_service::write_data_dir_redirect(&paths.root_dir, None)?;
     // 与 set_data_directory 同理：重启前对当前库的写入都会随重启丢失，冻结写入
     db.freeze_writes();
@@ -224,19 +227,17 @@ pub fn run_auto_backup(db: &Database, backups_dir: &Path) -> Result<Option<PathB
             "{AUTO_BACKUP_PREFIX}{}.db",
             utc_timestamp_compact()
         ));
-        let temp = target.with_extension("db.tmp");
-        let result = snapshot_live_db(db, &temp).and_then(|()| {
-            std::fs::rename(&temp, &target).map_err(|e| format!("自动备份落位失败: {}", e))
-        });
-        if let Err(e) = result {
-            let _ = std::fs::remove_file(&temp);
-            return Err(e);
+        if !snapshot_if_running(db, &target)? {
+            return Ok(None);
         }
         Some(target)
     } else {
         None
     };
     for (prefix, keep) in BACKUP_RETENTION {
+        if crate::lifecycle::is_shutting_down() {
+            break;
+        }
         for old in backup_files(backups_dir, prefix).into_iter().skip(keep) {
             if let Err(e) = std::fs::remove_file(&old) {
                 log::warn!("[backup] 清理旧备份 {:?} 失败: {}", old, e);
@@ -370,6 +371,7 @@ pub fn import_data(
     snapshot_live_db(&db, &safety_backup)?;
 
     // 与云恢复同一策略：导入后保留本机 AI / WebDAV 凭据，避免被来源库覆盖。
+    let _replacement = db.begin_replacement()?;
     let local_secrets = crate::commands::sync_commands::read_local_secrets(&db)?;
 
     // 用 Backup API 把来源库内容灌入"当前打开的连接"（避免 Windows 文件占用/页缓存不一致）。
@@ -466,8 +468,8 @@ fn stage_shm_sidecar(source: &Path, staged: &Path) {
     }
 }
 
-/// 暂存文件清理守卫：作用域结束即删（导入用的来源副本，含 WAL/SHM 旁文件）。
-struct StagedFile(PathBuf);
+/// 作用域结束时清理数据库暂存文件及其 WAL、SHM 旁文件。
+pub(super) struct StagedFile(pub(super) PathBuf);
 impl Drop for StagedFile {
     fn drop(&mut self) {
         let s = self.0.to_string_lossy().to_string();
@@ -480,12 +482,22 @@ impl Drop for StagedFile {
 
 /// 重启应用（数据目录切换 / 导入完成后调用）。
 #[tauri::command]
-pub fn restart_app(app: tauri::AppHandle) {
-    // 主线程上的 restart 不经过 RunEvent::Exit：
-    // shutdown_gracefully(Restart) 已按平台约定完成目录监视释放、窗口状态落盘、只读池排空、
-    // WAL 归并与单实例锁单次释放，随后直接拉起新实例。
-    crate::lifecycle::shutdown_gracefully(&app, crate::lifecycle::ShutdownReason::Restart);
-    app.restart();
+pub async fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
+    // 系统查询期间保留重启请求。等待放在阻塞线程，留出 UI 线程接收会话结果。
+    if crate::lifecycle::is_os_session_ending() {
+        let resume = tauri::async_runtime::spawn_blocking(|| {
+            crate::lifecycle::sleep_or_shutdown(std::time::Duration::ZERO)
+        })
+        .await
+        .map_err(|e| format!("等待系统会话结果失败：{e}"))?;
+        if !resume {
+            return Ok(());
+        }
+    }
+    if !crate::lifecycle::is_shutting_down() {
+        app.request_restart();
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -495,6 +507,37 @@ pub fn restart_app(app: tauri::AppHandle) {
 /// 把当前打开的库在线快照到目标文件（页级一致，不依赖 WAL checkpoint）。
 /// pub 以便集成测试验证备份/导出的整库快照原语（命令层带 State，测其内部逻辑函数）。
 pub fn snapshot_live_db(db: &Database, target: &Path) -> Result<(), String> {
+    if write_snapshot(target, |dst| copy_snapshot(&db.get_conn(), dst))? {
+        Ok(())
+    } else {
+        Err("应用正在退出，已取消快照".into())
+    }
+}
+
+/// 本机自动备份和云备份使用独立读快照。退出或数据切换时取消，目标文件保持原样。
+pub(super) fn snapshot_if_running(db: &Database, target: &Path) -> Result<bool, String> {
+    write_snapshot(target, |dst| {
+        db.with_backup_reader(|src| copy_snapshot(src, dst))
+    })
+}
+
+fn copy_snapshot(src: &Connection, dst: &mut Connection) -> Result<bool, String> {
+    use crate::lifecycle::is_shutting_down;
+    if is_shutting_down() {
+        return Ok(false);
+    }
+    let backup = Backup::new(src, dst).map_err(|e| format!("备份失败: {e}"))?;
+    run_backup_with_timeout(&backup, is_shutting_down).map_err(|e| format!("备份失败: {e}"))
+}
+
+fn write_snapshot(
+    target: &Path,
+    copy: impl FnOnce(&mut Connection) -> Result<bool, String>,
+) -> Result<bool, String> {
+    use crate::lifecycle::is_shutting_down;
+    if is_shutting_down() {
+        return Ok(false);
+    }
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -506,29 +549,32 @@ pub fn snapshot_live_db(db: &Database, target: &Path) -> Result<(), String> {
     let temp = fs_util::unique_sibling_temp_path(target);
     let temp_guard = StagedFile(temp.clone());
     {
-        let live = db.get_conn();
         let mut dst = Connection::open(&temp)
             .map_err(|e| format!("无法创建目标临时数据库 {:?}: {}", temp, e))?;
-        let backup = Backup::new(&live, &mut dst).map_err(|e| format!("备份失败: {}", e))?;
-        run_backup_with_timeout(&backup).map_err(|e| format!("备份失败: {}", e))?;
+        if !copy(&mut dst)? {
+            return Ok(false);
+        }
     }
     fs_util::sync_file_data(&temp)?;
+    if is_shutting_down() {
+        return Ok(false);
+    }
     fs_util::atomic_replace_file(&temp, target)?;
     drop(temp_guard);
-    Ok(())
+    Ok(true)
 }
 
-/// 执行 Backup 并带累计超时。
-/// rusqlite 的 run_to_completion 对 Busy/Locked 无限重试：目标文件被其它进程持久占用
-/// （另一实例打开、杀软长锁、目标在离线网络盘）时永不返回，且整个 Backup 期间持有全局
-/// DB 锁 → 所有数据命令死锁，只能杀进程。改为手写 step 循环，超时即报错并释放锁。
-fn run_backup_with_timeout(backup: &Backup) -> Result<(), String> {
+/// 每批检查取消信号，Busy/Locked 重试受累计时限约束。
+fn run_backup_with_timeout(backup: &Backup, cancel: impl Fn() -> bool) -> Result<bool, String> {
     use rusqlite::backup::StepResult;
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
     let start = std::time::Instant::now();
     loop {
+        if cancel() {
+            return Ok(false);
+        }
         match backup.step(64) {
-            Ok(StepResult::Done) => return Ok(()),
+            Ok(StepResult::Done) => return Ok(true),
             Ok(StepResult::More) => {}
             Ok(StepResult::Busy) | Ok(StepResult::Locked) => {
                 if start.elapsed() > TIMEOUT {
@@ -565,7 +611,10 @@ pub fn overwrite_live_from(db: &Database, source: &Path) -> Result<(), String> {
         .map_err(|e| format!("无法打开来源数据库: {}", e))?;
     let mut live = db.get_conn();
     let backup = Backup::new(&src_conn, &mut live).map_err(|e| format!("覆盖失败: {}", e))?;
-    run_backup_with_timeout(&backup).map_err(|e| format!("覆盖失败: {}", e))
+    // 实库覆盖与失败回滚必须完成，只有写临时文件的快照可以取消。
+    run_backup_with_timeout(&backup, || false)
+        .map(|_| ())
+        .map_err(|e| format!("覆盖失败: {}", e))
 }
 
 /// 校验待导入文件是一个完成过初始化迁移的 TagLauncher 库，返回其 schema_version。
@@ -641,6 +690,26 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_cancels_in_progress_snapshot_without_replacing_destination() {
+        let src = Connection::open_in_memory().unwrap();
+        src.execute_batch("CREATE TABLE data AS SELECT zeroblob(1048576) AS value")
+            .unwrap();
+        let mut dst = Connection::open_in_memory().unwrap();
+        dst.execute_batch("CREATE TABLE prior AS SELECT 42 AS value")
+            .unwrap();
+        {
+            let backup = Backup::new(&src, &mut dst).unwrap();
+            let completed = run_backup_with_timeout(&backup, || backup.progress().pagecount > 0);
+            assert!(!completed.unwrap());
+            assert!(backup.progress().remaining > 0);
+        }
+        let original: i32 = dst
+            .query_row("SELECT value FROM prior", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(original, 42);
+    }
 
     #[test]
     fn civil_from_days_known_dates() {
@@ -721,7 +790,50 @@ mod tests {
     }
 
     #[test]
+    fn auto_backup_preserves_view_across_concurrent_write() {
+        let _guard = crate::lifecycle::test_serial()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let live = StagedFile(fs_util::unique_sibling_temp_path(
+            &std::env::temp_dir().join("tl_backup_reader.db"),
+        ));
+        let db = Database::new(&live.0).unwrap();
+        let mut dst = Connection::open_in_memory().unwrap();
+        let completed = db
+            .with_backup_reader(|src| {
+                let backup = Backup::new(src, &mut dst).unwrap();
+                assert!(matches!(
+                    backup.step(1),
+                    Ok(rusqlite::backup::StepResult::More)
+                ));
+                assert!(
+                    db.try_write_data_version().is_some(),
+                    "备份期间写连接应可用"
+                );
+                db.get_conn()
+                    .execute("INSERT INTO tags (name) VALUES ('after-first-page')", [])
+                    .unwrap();
+                run_backup_with_timeout(&backup, || false)
+            })
+            .unwrap();
+        assert!(completed);
+        let count = |conn: &Connection| {
+            conn.query_row(
+                "SELECT count(*) FROM tags WHERE name='after-first-page'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count(&db.get_conn()), 1);
+        assert_eq!(count(&dst), 0);
+    }
+
+    #[test]
     fn auto_backup_runs_daily_and_prunes_by_kind() {
+        let _guard = crate::lifecycle::test_serial()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!("tl_auto_backup_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();

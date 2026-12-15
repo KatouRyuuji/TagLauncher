@@ -219,7 +219,7 @@ pub fn run() {
             }
         }
     }
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         // 须在单实例插件之前注册。tauri 2.12.3 `Builder::build` 先把 `self.state`
         // 交给 AppManager（app.rs:2425），再 `initialize_plugins`（app.rs:2607）。
         // 插件 initialize 里建接收窗时，try_state::<CollectState>() 已可取。
@@ -314,14 +314,10 @@ pub fn run() {
                     }
                 }
             }
-            // 主窗真正销毁（关闭行为 = 退出）：执行全量优雅收尾并明确结束进程，
-            // 杜绝隐藏快速窗、原生探头把手窗口或延迟线程把进程留在后台成为僵尸进程
+            // 隐藏快速窗仍在时也要请求退出，统一在 ExitRequested 收尾。
             if let tauri::WindowEvent::Destroyed = event {
                 if window.label() == "main" {
-                    lifecycle::shutdown_gracefully(
-                        window.app_handle(),
-                        lifecycle::ShutdownReason::MainWindowClosed,
-                    );
+                    lifecycle::begin_shutdown();
                     window.app_handle().exit(0);
                 }
                 // 完成通知接在 Builder 全局监听（窗口对外暴露前已安装）。
@@ -333,7 +329,9 @@ pub fn run() {
         })
         .setup(|app| {
             quick::note_ui_thread();
-            lifecycle::install_os_session_guard(app.handle().clone());
+            if lifecycle::is_shutting_down() {
+                return Ok(());
+            }
             #[cfg(windows)]
             crate::idle_diag::install(app.handle().clone());
             if let Some(window) = app.get_webview_window("main") {
@@ -502,6 +500,9 @@ pub fn run() {
 
             let verify_boot_db = database.skipped_boot_quick_check();
             app.manage(database);
+            if lifecycle::is_shutting_down() {
+                return Ok(());
+            }
             if verify_boot_db {
                 let verify_handle = app.handle().clone();
                 std::thread::spawn(move || {
@@ -751,27 +752,41 @@ pub fn run() {
             export_mod,
         ])
         .build(tauri::generate_context!())
-        .expect("error while running tauri application")
-        .run(|app, event| match event {
-            #[cfg(target_os = "macos")]
-            tauri::RunEvent::Reopen {
-                has_visible_windows,
-                ..
-            } => {
-                // 钉住面板或 macOS 68×148 边缘抽屉触发条常驻可见时 has_visible_windows 为 true，
-                // 但主窗可能已隐藏至菜单栏或最小化至程序坞——此时点击 Dock 图标仍须唤出主窗口。
-                let main_visible = app
-                    .get_webview_window("main")
-                    .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
-                if should_reopen_main_on_dock_click(has_visible_windows, main_visible) {
-                    desktop::show_main_window(app);
-                }
+        .expect("error while running tauri application");
+    // Tao 消息窗已存在，主 WebView 的创建和 setup 尚未开始。
+    lifecycle::install_os_session_guard(app.handle().clone());
+    app.run(|app, event| match event {
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            // 钉住面板或 macOS 68×148 边缘抽屉触发条常驻可见时 has_visible_windows 为 true，
+            // 但主窗可能已隐藏至菜单栏或最小化至程序坞——此时点击 Dock 图标仍须唤出主窗口。
+            let main_visible = app
+                .get_webview_window("main")
+                .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
+            if should_reopen_main_on_dock_click(has_visible_windows, main_visible) {
+                desktop::show_main_window(app);
             }
-            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
-                lifecycle::shutdown_gracefully(app, lifecycle::ShutdownReason::NormalExit);
-            }
-            _ => {}
-        });
+        }
+        tauri::RunEvent::ExitRequested { code, api, .. } => {
+            lifecycle::begin_shutdown();
+            let reason = if code == Some(tauri::RESTART_EXIT_CODE) {
+                lifecycle::ShutdownReason::Restart
+            } else if lifecycle::defer_exit_for_replacement(app) {
+                api.prevent_exit();
+                return;
+            } else {
+                lifecycle::ShutdownReason::NormalExit
+            };
+            lifecycle::shutdown_gracefully(app, reason);
+        }
+        tauri::RunEvent::Exit => {
+            lifecycle::shutdown_gracefully(app, lifecycle::ShutdownReason::NormalExit);
+        }
+        _ => {}
+    });
 }
 
 /// macOS 点击程序坞图标时是否应唤出主窗口：无任何可见窗口，或主窗口当前隐藏/最小化时均唤出。
@@ -784,16 +799,12 @@ pub(crate) const fn should_reopen_main_on_dock_click(
 }
 
 /// 设置「退出时清除最近使用」开启时，在正常退出或系统关机时清除。
-pub(crate) fn clear_recent_on_exit(app: &tauri::AppHandle) {
-    let Some(db) = app.try_state::<Database>() else {
-        return;
-    };
-    let conn = db.get_conn();
+pub(crate) fn clear_recent_on_exit(conn: &rusqlite::Connection) {
     let enabled =
-        settings_service::get_setting(&conn, services::item_service::CLEAR_RECENT_ON_EXIT_KEY)
+        settings_service::get_setting(conn, services::item_service::CLEAR_RECENT_ON_EXIT_KEY)
             .is_some_and(|v| v == "1");
     if enabled {
-        if let Err(e) = services::item_service::clear_recent(&conn) {
+        if let Err(e) = services::item_service::clear_recent(conn) {
             log::warn!("退出时清除最近使用失败：{e}");
         }
     }
