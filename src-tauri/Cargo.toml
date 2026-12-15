@@ -41,6 +41,8 @@ ratatui = "0.29"
 crossterm = "0.28"
 
 [dev-dependencies]
+# 通过 Tauri 的内存运行时验证退出时的命令分发。
+tauri = { version = "2", features = ["test"] }
 # 集成测试（tests/）需直接用 rusqlite 播种旧版本 schema 并做原始 SQL 断言。
 # 与主依赖同版本，Cargo 统一为同一实例（不重复编译 sqlite）；仅暴露给测试，不入库产物。
 rusqlite = { version = "0.31", features = ["bundled"] }

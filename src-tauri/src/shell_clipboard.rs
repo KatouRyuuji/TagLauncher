@@ -364,10 +364,7 @@ pub fn clipboard_collect_candidates() -> Result<Vec<String>, String> {
 /// 系统「打开方式…」：只对存在的文件（文件夹没有打开方式）
 #[tauri::command(async)]
 pub fn open_with_dialog(db: State<Database>, id: i64) -> Result<(), String> {
-    let path = {
-        let conn = db.get_conn();
-        item_service::resolve_current_path(&conn, id)?
-    };
+    let path = item_service::resolve_path_db(&db, id)?.path;
     if !std::path::Path::new(&path).is_file() {
         return Err("只有文件可以选择打开方式".into());
     }

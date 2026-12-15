@@ -1,21 +1,15 @@
 //! Windows 查询关机期间暂停到期的后台任务，取消时恢复。
-//! 确认退出时先停止后台工作并限时等待落盘。窗口与插件由正常事件循环收尾。
+//! 普通退出在后台等待必要写入，系统确认关机时限时收尾。窗口与插件由事件循环释放。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_window_state::AppHandleExt;
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static OS_SESSION_ENDING: AtomicBool = AtomicBool::new(false);
-static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 static UI_STOPPED: AtomicBool = AtomicBool::new(false);
-
-fn shutdown_waiter() -> &'static (Mutex<bool>, Condvar) {
-    static WAITER: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
-    WAITER.get_or_init(|| (Mutex::new(false), Condvar::new()))
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownReason {
@@ -40,14 +34,26 @@ pub fn should_prevent_window_close() -> bool {
     !is_shutting_down() && !is_os_session_ending()
 }
 
+/// 只在确认退出后关闭应用命令入口，避免迟到的同步 IPC 在 UI 线程等关库锁。
+pub(crate) fn guard_commands<R: tauri::Runtime>(
+    handler: impl Fn(tauri::ipc::Invoke<R>) -> bool,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool {
+    move |invoke| {
+        if is_shutting_down() {
+            invoke.resolver.reject("应用正在退出");
+            return true;
+        }
+        handler(invoke)
+    }
+}
+
 /// 标记开始退出并立即唤醒所有处于 [`sleep_or_shutdown`] 中的后台线程。
 pub fn begin_shutdown() {
     if !SHUTTING_DOWN.swap(true, Ordering::SeqCst) {
         crate::quick::cancel_on_exit();
-        let (lock, cv) = shutdown_waiter();
-        let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *flag = true;
-        cv.notify_all();
+        // 与等待者共用锁，避免在检查退出标记和进入休眠之间丢失唤醒。
+        let _guard = SHUTDOWN.lock_phase();
+        SHUTDOWN.changed.notify_all();
     }
 }
 
@@ -58,19 +64,16 @@ pub fn sleep_or_shutdown(duration: Duration) -> bool {
     if is_shutting_down() {
         return false;
     }
-    let (lock, cv) = shutdown_waiter();
-    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if *guard {
-        return false;
-    }
-    let (guard, _) = cv
-        .wait_timeout_while(guard, duration, |shutting| !*shutting)
+    let (guard, _) = SHUTDOWN
+        .changed
+        .wait_timeout_while(SHUTDOWN.lock_phase(), duration, |_| !is_shutting_down())
         .unwrap_or_else(|e| e.into_inner());
     // 仅后台线程使用。查询阶段到期的任务等到取消后继续，确认关机则直接退出。
-    let guard = cv
-        .wait_while(guard, |shutdown| !*shutdown && is_os_session_ending())
+    let _guard = SHUTDOWN
+        .changed
+        .wait_while(guard, |_| !is_shutting_down() && is_os_session_ending())
         .unwrap_or_else(|e| e.into_inner());
-    !*guard && !is_shutting_down()
+    !is_shutting_down()
 }
 
 /// 处理操作系统会话查询/结束事件（纯状态转换辅助，供 Win32 回调与单元测试共用）：
@@ -88,82 +91,176 @@ pub fn on_os_end_session(committed: bool) -> bool {
         begin_shutdown();
         true
     } else {
-        let (lock, cv) = shutdown_waiter();
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = SHUTDOWN.lock_phase();
         if !is_shutting_down() {
             OS_SESSION_ENDING.store(false, Ordering::SeqCst);
-            cv.notify_all();
+            SHUTDOWN.changed.notify_all();
         }
         false
     }
 }
 
-/// 普通退出须等整库覆盖完成凭据回填或回滚。让事件循环继续接收系统会话消息，
-/// 已经进入 WM_ENDSESSION 收尾时则按系统关机时限放行。
-pub(crate) fn defer_exit_for_replacement(app: &AppHandle) -> bool {
-    static WAITING: AtomicBool = AtomicBool::new(false);
-    if SHUTDOWN_STARTED.load(Ordering::Acquire)
-        || !app
-            .try_state::<crate::db::Database>()
-            .is_some_and(|db| db.replacement_in_progress())
-    {
-        return false;
+// 会话结束时限制全部等待，普通退出在写入等待之后保留这段收尾时间。
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Saving,
+    Cleaning,
+    Finished,
+    Released,
+}
+
+struct Shutdown {
+    phase: Mutex<Phase>,
+    changed: Condvar,
+}
+
+impl Shutdown {
+    const fn new() -> Self {
+        Self {
+            phase: Mutex::new(Phase::Idle),
+            changed: Condvar::new(),
+        }
     }
-    if !WAITING.swap(true, Ordering::AcqRel) {
+
+    fn lock_phase(&self) -> MutexGuard<'_, Phase> {
+        self.phase.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// 返回原阶段，只有从 Idle 开始的调用方启动收尾线程。
+    fn start(&self) -> Phase {
+        let mut phase = self.lock_phase();
+        let previous = *phase;
+        if previous == Phase::Idle {
+            *phase = Phase::Saving;
+        }
+        previous
+    }
+
+    fn advance(&self, next: Phase) {
+        let mut phase = self.lock_phase();
+        if *phase != Phase::Released {
+            *phase = next;
+            self.changed.notify_all();
+        }
+    }
+
+    fn wait_for_writes(&self, timeout: Duration) {
+        let (_guard, _) = self
+            .changed
+            .wait_timeout_while(self.lock_phase(), timeout, |p| *p == Phase::Saving)
+            .unwrap_or_else(|p| p.into_inner());
+    }
+
+    // 系统关机可接管正在进行的普通退出。仅首个放行者负责投递退出。
+    fn wait_and_release(&self, timeout: Duration) -> bool {
+        let (mut phase, _) = self
+            .changed
+            .wait_timeout_while(self.lock_phase(), timeout, |p| {
+                matches!(p, Phase::Saving | Phase::Cleaning)
+            })
+            .unwrap_or_else(|p| p.into_inner());
+        let previous = *phase;
+        if previous == Phase::Released {
+            return false;
+        }
+        *phase = Phase::Released;
+        self.changed.notify_all();
+        drop(phase);
+        if previous != Phase::Finished {
+            log::warn!("[exit] 收尾超时，当前阶段：{previous:?}");
+        }
+        true
+    }
+}
+
+static SHUTDOWN: Shutdown = Shutdown::new();
+
+fn finish_background(app: &AppHandle, reason: ShutdownReason) {
+    crate::data_sync::shutdown();
+    #[cfg(windows)]
+    let join_thumbnails = crate::services::shell_thumbnail::stop_workers();
+    let writes_done = || SHUTDOWN.advance(Phase::Cleaning);
+    if let Some(db) = app.try_state::<crate::db::Database>() {
+        db.shutdown_with(
+            |conn| {
+                if reason != ShutdownReason::Restart {
+                    crate::clear_recent_on_exit(conn);
+                }
+            },
+            writes_done,
+        );
+    } else {
+        writes_done();
+    }
+    if let Some(hub) = app.try_state::<crate::services::watch_runtime::FolderWatchHub>() {
+        hub.shutdown();
+    }
+    #[cfg(windows)]
+    join_thumbnails();
+}
+
+fn start_background(app: &AppHandle, reason: ShutdownReason) -> Phase {
+    begin_shutdown();
+    let previous = SHUTDOWN.start();
+    if previous == Phase::Idle {
         let app = app.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            app.state::<crate::db::Database>().wait_for_replacement();
-            WAITING.store(false, Ordering::Release);
-            app.exit(0);
-        });
+        let worker = std::thread::Builder::new()
+            .name("tl-shutdown".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    finish_background(&app, reason);
+                }));
+                SHUTDOWN.advance(Phase::Finished);
+                if result.is_err() {
+                    log::error!("[exit] 后台收尾异常中止");
+                }
+            });
+        if let Err(e) = worker {
+            log::error!("[exit] 无法启动收尾线程：{e}");
+            SHUTDOWN.advance(Phase::Finished);
+        }
+    }
+    previous
+}
+
+/// 普通退出期间保留事件循环，让系统会话消息和在途操作的 UI 回调仍能到达。
+pub fn defer_normal_exit(app: &AppHandle, code: i32) -> bool {
+    match start_background(app, ShutdownReason::NormalExit) {
+        Phase::Released => return false,
+        Phase::Idle => {
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                // begin_shutdown 已拒绝新覆盖，先保护在途恢复的凭据回填或回滚。
+                if let Some(db) = app.try_state::<crate::db::Database>() {
+                    db.wait_for_replacement();
+                }
+                // SQLite 的 busy_timeout 只管库内锁，这里也覆盖进程内写锁及文件 I/O。
+                SHUTDOWN.wait_for_writes(crate::db::connection::BUSY_TIMEOUT);
+                if SHUTDOWN.wait_and_release(SHUTDOWN_WAIT) {
+                    app.exit(code);
+                }
+            });
+        }
+        _ => {}
     }
     true
 }
 
-// 给系统处理其他窗口留出时间。限时覆盖等锁、SQLite 和底层文件系统 I/O。
-const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
-
-fn finish_background(app: &AppHandle, reason: ShutdownReason) {
-    let app = app.clone();
-    let (done, wait) = std::sync::mpsc::channel();
-    let worker = std::thread::Builder::new()
-        .name("tl-shutdown".into())
-        .spawn(move || {
-            crate::data_sync::shutdown();
-            #[cfg(windows)]
-            let join_thumbnails = crate::services::shell_thumbnail::stop_workers();
-            if let Some(db) = app.try_state::<crate::db::Database>() {
-                db.shutdown_with(|conn| {
-                    if reason != ShutdownReason::Restart {
-                        crate::clear_recent_on_exit(conn);
-                    }
-                });
-            }
-            if let Some(hub) = app.try_state::<crate::services::watch_runtime::FolderWatchHub>() {
-                hub.shutdown();
-            }
-            #[cfg(windows)]
-            join_thumbnails();
-            let _ = done.send(());
-        });
-    if let Err(e) = worker {
-        log::error!("[exit] 无法启动收尾线程：{e}");
-    } else if let Err(e) = wait.recv_timeout(SHUTDOWN_WAIT) {
-        log::warn!("[exit] 后台收尾未完成：{e}");
-    }
-}
-
-/// WM_ENDSESSION 可能在 WebView/COM 调用中重入。此时仅等待后台收尾，
-/// 用 Tauri 事件代理投递退出，窗口和插件清理留在正常事件循环中执行。
+/// 系统会话结束、重启及最终 Exit 无法延后。WM_ENDSESSION 内只等待后台工作，
+/// 窗口与插件仍由正常事件循环收尾。
 pub fn shutdown_gracefully(app: &AppHandle, reason: ShutdownReason) {
-    begin_shutdown();
-    if !SHUTDOWN_STARTED.swap(true, Ordering::SeqCst) {
-        finish_background(app, reason);
-        if reason == ShutdownReason::OsSessionEnd {
+    start_background(app, reason);
+    let released = SHUTDOWN.wait_and_release(SHUTDOWN_WAIT);
+    if reason == ShutdownReason::OsSessionEnd {
+        if released {
             app.exit(0);
         }
+        return;
     }
-    if reason == ShutdownReason::OsSessionEnd || UI_STOPPED.swap(true, Ordering::SeqCst) {
+    if UI_STOPPED.swap(true, Ordering::SeqCst) {
         return;
     }
 
@@ -188,6 +285,7 @@ pub fn install_os_session_guard(app: AppHandle) {
 mod win {
     use super::*;
     use std::sync::atomic::AtomicIsize;
+    use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{GetCurrentThreadId, SetProcessShutdownParameters};
@@ -377,16 +475,87 @@ pub(crate) fn test_serial() -> &'static Mutex<()> {
 pub(crate) fn reset_for_test() {
     SHUTTING_DOWN.store(false, Ordering::SeqCst);
     OS_SESSION_ENDING.store(false, Ordering::SeqCst);
-    SHUTDOWN_STARTED.store(false, Ordering::SeqCst);
+    *SHUTDOWN.lock_phase() = Phase::Idle;
     UI_STOPPED.store(false, Ordering::SeqCst);
-    let (lock, _) = shutdown_waiter();
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    // Tauri 的测试运行时同样依赖 Windows Common Controls v6。
+    #[cfg(all(windows, target_env = "msvc"))]
+    #[link(name = "resource", kind = "static")]
+    extern "C" {}
+
+    #[test]
+    fn commands_are_rejected_only_after_exit_is_confirmed() {
+        use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+
+        let _guard = test_serial().lock().unwrap_or_else(|p| p.into_inner());
+        reset_for_test();
+        let app = mock_builder()
+            .invoke_handler(guard_commands(tauri::generate_handler![
+                crate::commands::settings_commands::get_app_version
+            ]))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let invoke = || {
+            get_ipc_response(
+                &window,
+                tauri::webview::InvokeRequest {
+                    cmd: "get_app_version".into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: window.url().unwrap(),
+                    body: Default::default(),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.into(),
+                },
+            )
+        };
+        on_os_query_end_session();
+        assert!(invoke().is_ok());
+        on_os_end_session(false);
+        assert!(invoke().is_ok());
+        begin_shutdown();
+        let rejected = invoke();
+        reset_for_test();
+        assert_eq!(rejected.err(), Some(serde_json::json!("应用正在退出")));
+    }
+
+    #[test]
+    fn stalled_writer_cannot_keep_normal_exit_pending() {
+        let shutdown = Shutdown::new();
+        assert_eq!(shutdown.start(), Phase::Idle);
+        shutdown.wait_for_writes(Duration::ZERO);
+        assert!(shutdown.wait_and_release(Duration::ZERO));
+        shutdown.advance(Phase::Cleaning);
+        assert_eq!(shutdown.start(), Phase::Released);
+    }
+
+    #[test]
+    fn session_end_can_release_a_pending_exit_only_once() {
+        let shutdown = Shutdown::new();
+        assert_eq!(shutdown.start(), Phase::Idle);
+        assert_eq!(shutdown.start(), Phase::Saving);
+        std::thread::scope(|scope| {
+            let normal = scope.spawn(|| {
+                shutdown.wait_for_writes(SHUTDOWN_WAIT);
+                shutdown.wait_and_release(Duration::ZERO)
+            });
+            assert!(shutdown.wait_and_release(Duration::ZERO));
+            assert!(!normal.join().unwrap());
+        });
+        shutdown.advance(Phase::Cleaning);
+        shutdown.advance(Phase::Finished);
+        assert_eq!(shutdown.start(), Phase::Released);
+        assert!(!shutdown.wait_and_release(Duration::ZERO));
+    }
 
     #[test]
     fn cancelled_os_shutdown_restores_window_close_interception() {

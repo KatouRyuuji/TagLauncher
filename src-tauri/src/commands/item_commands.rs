@@ -3,17 +3,10 @@ use crate::models::{Item, ItemWithTags};
 use crate::services::{item_service, rename_service};
 use tauri::{AppHandle, State};
 
-// 拖拽导入：每个文件的 get_identity(FFI) / compute_signature(读文件) / detect_type 是重 IO，
-// 用 (async) 放到工作线程执行，避免在主线程同步跑而冻结 UI。函数体全同步（无 await），
-// DB 锁只在工作线程内的同步区间持有并随即释放，无跨 await 持锁。
+// 单条与批量导入均在工作线程上先探测文件，再取写锁落库。
 #[tauri::command(async)]
 pub fn add_item(db: State<Database>, path: String) -> Result<Item, String> {
-    // 与批量版（item_service::add_items）同一校验：空路径落库会产生无名无定位能力的垃圾行。
-    if path.trim().is_empty() {
-        return Err("路径不能为空".to_string());
-    }
-    let conn = db.get_conn();
-    item_service::add_item(&conn, &path)
+    item_service::add_item_with(|| db.get_conn(), &path)
 }
 
 // 批量拖入大量文件是重 IO 大头，同样用 (async) 放到工作线程；add_items 内部两段式：

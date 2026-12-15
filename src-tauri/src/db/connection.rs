@@ -205,8 +205,7 @@ impl Database {
         Ok(guard)
     }
 
-    /// 退出标志置位后，新覆盖会被拒绝。UI 线程只探测，等待交给后台线程。
-    pub(crate) fn replacement_in_progress(&self) -> bool {
+    fn replacement_in_progress(&self) -> bool {
         matches!(
             self.replacement.try_lock(),
             Err(std::sync::TryLockError::WouldBlock)
@@ -219,25 +218,38 @@ impl Database {
 
     /// 幂等关库，排空读连接后写入干净退出标记并归并 WAL。
     pub fn shutdown(&self) {
-        self.shutdown_with(|_| {});
+        self.shutdown_with(|_| {}, || {});
     }
 
-    /// 在同一写连接锁内完成用户退出操作和关闭，冻结后的实库只做 WAL 归并。
-    pub(crate) fn shutdown_with(&self, before_close: impl FnOnce(&Connection)) {
+    /// 先在 WAL 写连接执行退出写入，再排空独立读连接和归并 WAL。
+    pub(crate) fn shutdown_with(
+        &self,
+        before_close: impl FnOnce(&Connection),
+        writes_done: impl FnOnce(),
+    ) {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
+            writes_done();
             return;
         }
+        // 关库标记已拒绝新覆盖，在后台等当前恢复完成凭据回填或回滚。
         self.wait_for_replacement();
+        let frozen = super::writes_frozen();
+        let mut durable = false;
+        if !frozen {
+            let conn = self.get_conn();
+            durable = conn.execute_batch("PRAGMA synchronous = FULL;").is_ok();
+            before_close(&conn);
+            // 排空读连接前释放写锁，防止与读后取写锁的任务互等。期间拒绝迟到写入。
+            if let Err(e) = conn.execute_batch("PRAGMA query_only = ON;") {
+                log::warn!("[db] 退出时冻结写入失败：{e}");
+            }
+        }
+        writes_done();
         self.close_readers();
         let conn = self.get_conn();
-        if super::writes_frozen() {
-            let _ = conn.execute_batch("PRAGMA query_only = OFF;");
-            self.checkpoint_and_freeze(&conn, false);
-            return;
-        }
-        let durable = conn.execute_batch("PRAGMA synchronous = FULL;").is_ok();
-        before_close(&conn);
-        if !crate::lifecycle::is_os_session_ending() {
+        // 只在独占写锁的收尾阶段恢复写权限，checkpoint_and_freeze 会在解锁前再次冻结。
+        let _ = conn.execute_batch("PRAGMA query_only = OFF;");
+        if !frozen && !crate::lifecycle::is_os_session_ending() {
             let _ = conn.execute_batch("PRAGMA optimize;");
         }
         self.checkpoint_and_freeze(&conn, durable);
@@ -446,7 +458,7 @@ fn open_or_recover(path: &Path) -> Result<(Connection, bool), rusqlite::Error> {
     recheck.map(|_| (conn, false))
 }
 
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn is_corruption(check: &Result<String, rusqlite::Error>) -> bool {
     match check {
@@ -689,7 +701,14 @@ mod tests {
                  VALUES ('recent', 'recent.txt', 'text', CURRENT_TIMESTAMP);",
             )
             .unwrap();
-        db.shutdown_with(crate::clear_recent_on_exit);
+        db.shutdown_with(crate::clear_recent_on_exit, || {
+            // 写入已完成，读连接尚未排空，其他任务也不能再改动最近记录。
+            assert!(db.query_conn().is_err());
+            let conn = db.conn.try_lock().expect("排空读连接前已释放写锁");
+            assert!(conn
+                .execute("UPDATE items SET last_used_at = CURRENT_TIMESTAMP", [])
+                .is_err());
+        });
         assert!(
             wal_absent_or_empty(&path),
             "优雅关库后 -wal 必须被截断归零"

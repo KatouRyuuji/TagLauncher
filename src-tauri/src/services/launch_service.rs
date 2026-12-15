@@ -104,34 +104,11 @@ pub fn open_path(path: &str) -> Result<(), String> {
     shell_open(path)
 }
 
-/// 启动准备结果：在 DB 锁内完成快照与重定位后交给调用方，锁释放后再做 ShellExecute。
-pub struct LaunchPrep {
-    pub id: i64,
-    pub old_path: String,
-    pub old_name: String,
-    pub path: String,
-}
+pub use item_service::ResolvedPath as LaunchPrep;
 
-/// 记住启动前的 path/name，并按文件 ID 重定位到当前真实路径（可能持久化）。
-/// 调用方应在持锁时调用本函数，释放锁后再 `open_prepared`。
+/// CLI/TUI 在独立连接上完成定位，GUI 使用 resolve_path_db 分段获取连接。
 pub fn prepare_launch(conn: &Connection, id: i64) -> Result<LaunchPrep, String> {
-    let (old_path, old_name): (String, String) = conn
-        .query_row(
-            "SELECT path, name FROM items WHERE id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => format!("对象不存在（id {id}），可能已被删除"),
-            other => other.to_string(),
-        })?;
-    let path = item_service::resolve_current_path(conn, id)?;
-    Ok(LaunchPrep {
-        id,
-        old_path,
-        old_name,
-        path,
-    })
+    item_service::resolve_path(conn, id)
 }
 
 /// 用系统关联程序打开（Windows 走 ShellExecuteW，macOS 走 `/usr/bin/open`）。失败不更新 last_used_at。

@@ -572,7 +572,7 @@ pub fn run() {
             STARTUP_DONE.store(true, Ordering::SeqCst);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(lifecycle::guard_commands(tauri::generate_handler![
             // 桌面驻留（F18）
             get_desktop_settings,
             get_launch_mode,
@@ -750,7 +750,7 @@ pub fn run() {
             // Mod Import/Export
             import_mod,
             export_mod,
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("error while running tauri application");
     // Tao 消息窗已存在，主 WebView 的创建和 setup 尚未开始。
@@ -771,10 +771,9 @@ pub fn run() {
             }
         }
         tauri::RunEvent::ExitRequested { code, api, .. } => {
-            lifecycle::begin_shutdown();
             let reason = if code == Some(tauri::RESTART_EXIT_CODE) {
                 lifecycle::ShutdownReason::Restart
-            } else if lifecycle::defer_exit_for_replacement(app) {
+            } else if lifecycle::defer_normal_exit(app, code.unwrap_or(0)) {
                 api.prevent_exit();
                 return;
             } else {

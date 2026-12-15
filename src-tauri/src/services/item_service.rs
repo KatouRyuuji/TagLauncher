@@ -5,6 +5,7 @@ use crate::services::tag_service;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::ops::Deref;
 use std::path::Path;
 use tauri::AppHandle;
 
@@ -407,12 +408,7 @@ fn probe_import_entry(path: String) -> Result<AddFileMeta, AddItemFailure> {
     Ok(collect_add_meta(&path))
 }
 
-/// 添加项目：以文件身份(卷序列号+文件ID)为唯一键去重；取不到身份时回退按 path 去重。
-fn add_one(conn: &Connection, path: &str) -> Result<Item, String> {
-    add_one_with_meta(conn, &collect_add_meta(path)).map(|(item, _created)| item)
-}
-
-/// 用预采集的元数据落库（add_one 与批量导入共用同一去重/冲突决策逻辑）。
+/// 用预采集的元数据落库（单条与批量导入共用同一去重/冲突决策逻辑）。
 /// 返回 (item, created)：created=false 表示命中既有记录的合并/重定位（导入反馈据此区分新旧）。
 fn add_one_with_meta(conn: &Connection, meta: &AddFileMeta) -> Result<(Item, bool), String> {
     let path = meta.path.as_str();
@@ -580,15 +576,24 @@ fn add_one_with_meta(conn: &Connection, meta: &AddFileMeta) -> Result<(Item, boo
     select_item_by_id(conn, conn.last_insert_rowid()).map(|item| (item, true))
 }
 
-/// 添加项目
+/// 已持有独立连接时添加单个项目。
 pub fn add_item(conn: &Connection, path: &str) -> Result<Item, String> {
+    add_item_with(|| conn, path)
+}
+
+/// GUI 在文件探测和签名计算完成后才获取写锁。
+pub(crate) fn add_item_with<C: Deref<Target = Connection>>(
+    get_conn: impl FnOnce() -> C,
+    path: &str,
+) -> Result<Item, String> {
     crate::db::ensure_writes_allowed()?;
-    // 与 add_items 的单项校验同一口径：空路径不落库（单条命令入口此前无此防御，
-    // 空串会落成 name="" 的 exe 记录）
     if path.trim().is_empty() {
         return Err("路径不能为空".to_string());
     }
-    add_one(conn, path)
+    let meta = collect_add_meta(path);
+    let conn = get_conn();
+    crate::db::ensure_writes_allowed()?;
+    add_one_with_meta(&conn, &meta).map(|(item, _)| item)
 }
 
 #[derive(Serialize)]
@@ -1855,92 +1860,173 @@ pub fn resolve_existing_paths_batch(
     Ok((paths, missing))
 }
 
-/// 取对象当前真实路径（用于启动 / 打开所在文件夹）：
-/// 路径有效直接返回；失效则用文件ID重定位并持久化新路径；彻底找不到则标记失效并返回错误。
-pub fn resolve_current_path(conn: &Connection, id: i64) -> Result<String, String> {
-    crate::db::ensure_writes_allowed()?;
-    let (path, vol, fid, is_missing): (String, Option<i64>, Option<String>, i64) = conn
-        .query_row(
-            "SELECT path, volume_serial, file_id, is_missing FROM items WHERE id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => {
-                format!("对象不存在（id {}），可能已被删除", id)
-            }
-            other => other.to_string(),
-        })?;
+/// 启动前的路径和名称用于打开失败时回滚。
+pub struct ResolvedPath {
+    pub id: i64,
+    pub old_path: String,
+    pub old_name: String,
+    pub path: String,
+}
 
-    let identity = row_identity(vol, fid);
+struct PathSnapshot {
+    path: String,
+    name: String,
+    identity: Option<FileIdentity>,
+    missing: bool,
+}
 
-    // 路径仍存在时：无身份记录直接采信；有身份记录则校验该路径处文件确为同一对象，
-    // 防止原文件被删后同位置放入了不同文件，从而启动/打开到错误对象。
-    // 权限/其它 IO 不确定不得当成丢失，也不在此时重定位覆盖。
-    match path_presence(&path) {
+fn read_path_snapshot(conn: &Connection, id: i64) -> Result<PathSnapshot, String> {
+    conn.query_row(
+        "SELECT path, name, volume_serial, file_id, is_missing FROM items WHERE id = ?1",
+        [id],
+        |row| {
+            Ok(PathSnapshot {
+                path: row.get(0)?,
+                name: row.get(1)?,
+                identity: row_identity(row.get(2)?, row.get(3)?),
+                missing: row.get::<_, i64>(4)? != 0,
+            })
+        },
+    )
+    .map_err(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => format!("对象不存在（id {id}），可能已被删除"),
+        other => other.to_string(),
+    })
+}
+
+enum PathProbe {
+    Present(Option<i64>),
+    Indeterminate,
+    Relocated(String),
+    Unresolved { absent: bool },
+}
+
+/// 查文件属性、核验身份和跨卷定位均在数据库锁外完成。
+fn probe_current_path(target: &PathSnapshot) -> PathProbe {
+    let path = &target.path;
+    match path_presence(path) {
         PathPresence::Present => {
-            let live_id = identity.and_then(|_| file_identity::get_identity(&path));
-            let (same_file, healed_vol) = match (identity, live_id) {
-                (Some(idn), Some(found)) if found == idn => (true, None),
-                // macOS/Unix 卷重挂或旧版 st_dev 升级：同路径且 inode 一致即同一对象，顺手愈合 volume_serial
-                (Some(idn), Some(found)) if cfg!(unix) && found.file_id == idn.file_id => {
-                    (true, Some(found.volume_serial as i64))
+            let live = target
+                .identity
+                .and_then(|_| file_identity::get_identity(path));
+            match (target.identity, live) {
+                (None, _) => return PathProbe::Present(None),
+                (Some(id), Some(found)) if found == id => return PathProbe::Present(None),
+                // Unix 卷重挂后，同路径、同 inode 的文件可更新卷号。
+                (Some(id), Some(found)) if cfg!(unix) && found.file_id == id.file_id => {
+                    return PathProbe::Present(Some(found.volume_serial as i64));
                 }
-                (Some(_), _) => (false, None),
-                (None, _) => (true, None),
-            };
-            if same_file {
-                if let Some(new_vol) = healed_vol {
-                    let _ = conn.execute(
-                        "UPDATE items SET volume_serial = ?1, is_missing = 0 WHERE id = ?2 AND path = ?3",
-                        params![new_vol, id, path],
-                    );
-                } else if is_missing != 0 {
-                    let _ = conn.execute(
-                        "UPDATE items SET is_missing = 0 WHERE id = ?1 AND path = ?2",
-                        params![id, path],
-                    );
-                }
-                return Ok(path);
+                _ => {} // 原路径被其他文件占用，继续按原身份定位。
             }
-            // 路径已被其它文件占用 → 落到下方按文件ID重定位真正的对象
         }
-        PathPresence::Indeterminate => return Ok(path),
+        PathPresence::Indeterminate => return PathProbe::Indeterminate,
         PathPresence::Absent => {}
     }
-
-    if let Some(idn) = identity {
-        if let Some(found) = file_identity::resolve_path(idn, &path) {
-            if let Some(new_path) = accepted_relocate_path(&found) {
-                let n = conn
-                    .execute(
-                        "UPDATE items SET path = ?1, name = ?2, is_missing = 0 WHERE id = ?3 AND path = ?4",
-                        params![new_path, get_name(&new_path), id, path],
-                    )
-                    .map_err(|e| e.to_string())?;
-                if n == 0 {
-                    // 并发已改写：采信当前库路径，避免覆盖更新的重定位
-                    if let Ok(current) = conn.query_row(
-                        "SELECT path FROM items WHERE id = ?1",
-                        [id],
-                        |r| r.get::<_, String>(0),
-                    ) {
-                        return Ok(current);
-                    }
-                }
-                return Ok(new_path);
-            }
+    if let Some(found) = target
+        .identity
+        .and_then(|id| file_identity::resolve_path(id, path))
+    {
+        if let Some(path) = accepted_relocate_path(&found) {
+            return PathProbe::Relocated(path);
         }
     }
-
-    // 仅确定不存在才标丢失；CAS 避免覆盖并发重定位
-    if path_presence(&path) == PathPresence::Absent {
-        let _ = conn.execute(
-            "UPDATE items SET is_missing = 1 WHERE id = ?1 AND path = ?2",
-            params![id, path],
-        );
+    PathProbe::Unresolved {
+        absent: path_presence(path) == PathPresence::Absent,
     }
-    Err("对象已丢失，无法定位文件".to_string())
+}
+
+/// 探测期间若路径或文件身份被其他任务更新，释放连接后按新记录重新定位。
+fn resolve_from_snapshot<C: Deref<Target = Connection>>(
+    id: i64,
+    mut target: PathSnapshot,
+    get_conn: impl Fn() -> C,
+) -> Result<ResolvedPath, String> {
+    loop {
+        let probe = probe_current_path(&target);
+        let conn = get_conn();
+        if crate::lifecycle::is_shutting_down() {
+            return Err("应用正在退出".into());
+        }
+        crate::db::ensure_writes_allowed()?;
+        let current = read_path_snapshot(&conn, id)?;
+        if current.path != target.path || current.identity != target.identity {
+            target = current;
+            continue;
+        }
+        if let Some(result) = apply_path_probe(&conn, id, current, probe)? {
+            return Ok(result);
+        }
+        target = read_path_snapshot(&conn, id)?;
+    }
+}
+
+/// 跨进程重定位竞争时返回 None，由调用方重新读取最新路径。
+fn apply_path_probe(
+    conn: &Connection,
+    id: i64,
+    current: PathSnapshot,
+    probe: PathProbe,
+) -> Result<Option<ResolvedPath>, String> {
+    let old_path = current.path;
+    let path = match probe {
+        PathProbe::Present(healed_volume) => {
+            if let Some(volume) = healed_volume {
+                let _ = conn.execute(
+                    "UPDATE items SET volume_serial = ?1, is_missing = 0 WHERE id = ?2 AND path = ?3",
+                    params![volume, id, old_path],
+                );
+            } else if current.missing {
+                let _ = conn.execute(
+                    "UPDATE items SET is_missing = 0 WHERE id = ?1 AND path = ?2",
+                    params![id, old_path],
+                );
+            }
+            old_path.clone()
+        }
+        PathProbe::Indeterminate => old_path.clone(),
+        PathProbe::Relocated(new_path) => {
+            let changed = conn.execute(
+                "UPDATE items SET path = ?1, name = ?2, is_missing = 0 WHERE id = ?3 AND path = ?4",
+                params![new_path, get_name(&new_path), id, old_path],
+            ).map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            new_path
+        }
+        PathProbe::Unresolved { absent } => {
+            if absent {
+                let _ = conn.execute(
+                    "UPDATE items SET is_missing = 1 WHERE id = ?1 AND path = ?2",
+                    params![id, old_path],
+                );
+            }
+            return Err("对象已丢失，无法定位文件".to_string());
+        }
+    };
+    Ok(Some(ResolvedPath {
+        id,
+        old_path,
+        old_name: current.name,
+        path,
+    }))
+}
+
+/// GUI 只在读快照和确认回写时取连接，文件探测期间不占用连接池。
+pub(crate) fn resolve_path_db(db: &crate::db::Database, id: i64) -> Result<ResolvedPath, String> {
+    crate::db::ensure_writes_allowed()?;
+    let target = read_path_snapshot(db.query_conn()?.conn(), id)?;
+    resolve_from_snapshot(id, target, || db.get_conn())
+}
+
+pub(super) fn resolve_path(conn: &Connection, id: i64) -> Result<ResolvedPath, String> {
+    crate::db::ensure_writes_allowed()?;
+    let target = read_path_snapshot(conn, id)?;
+    resolve_from_snapshot(id, target, || conn)
+}
+
+pub fn resolve_current_path(conn: &Connection, id: i64) -> Result<String, String> {
+    resolve_path(conn, id).map(|resolved| resolved.path)
 }
 
 /// 启动失败后的领域收口：仅当启动目标已经不存在时才标 missing。
@@ -1953,10 +2039,21 @@ pub fn revert_launch_if_target_gone(
     old_name: &str,
     launched_path: &str,
 ) -> Result<(), String> {
+    revert_launch_with(|| conn, id, old_path, old_name, launched_path)
+}
+
+pub(crate) fn revert_launch_with<C: Deref<Target = Connection>>(
+    get_conn: impl FnOnce() -> C,
+    id: i64,
+    old_path: &str,
+    old_name: &str,
+    launched_path: &str,
+) -> Result<(), String> {
     // 仅「确定不存在」才标丢失；权限拒绝或其它 IO 错误视为不确定，不得当成丢失。
     if path_presence(launched_path) != PathPresence::Absent {
         return Ok(());
     }
+    let conn = get_conn();
     crate::db::ensure_writes_allowed()?;
     // CAS：只在当前 path 仍是本次启动所用路径时回写，避免跨进程覆盖已经完成的新重定位。
     if path_key_eq(launched_path, old_path) {
@@ -2364,6 +2461,31 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
         schema::create_tables(&conn).expect("schema");
         conn
+    }
+
+    #[test]
+    fn path_probe_cannot_overwrite_a_concurrent_rename() {
+        let _guard = crate::lifecycle::test_serial()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let conn = setup();
+        let item = add_item(&conn, "before.txt").unwrap();
+        let target = read_path_snapshot(&conn, item.id).unwrap();
+        let renamed = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        conn.execute(
+            "UPDATE items SET path = ?1, name = 'renamed', is_missing = 1 WHERE id = ?2",
+            params![renamed, item.id],
+        )
+        .unwrap();
+        let resolved = resolve_from_snapshot(item.id, target, || &conn).unwrap();
+        assert_eq!(resolved.path, renamed);
+        assert_eq!(resolved.old_name, "renamed");
+        let current = read_path_snapshot(&conn, item.id).unwrap();
+        assert_eq!(current.path, renamed);
+        assert!(!current.missing);
     }
 
     #[test]

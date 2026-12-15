@@ -670,7 +670,7 @@ npm run test:migrate      # 真实 exe 的数据目录迁移与自愈场景
 - **双锁无阻塞 `SearchIndex` 与 `ArenaAccel` 倒排加速（`search/`、`services/search_index.rs`）**：快照发布锁 `state`（持锁低于 1µs）与重建锁 `rebuild_lock` 分离；重建通过主键 `items` 与 `idx_item_tags_item_position` 双游标线性归并及上一代 `id_sorted_slots` 游标直接复用未变对象的 `Arc<Record>`、`Entry`（含预计算 `fp` 指纹）、`ViewEntry`（`Arc<str>` + `Arc<[i64]>`）与 `Arc<PathLookup>`，配合自适应排序与密集 `PosIndex` 数组寻址，后台刷新期间读端零阻塞。`ArenaAccel` 以连续字节池 + 64K 双字节目录 + 6.25KB L1 位图 `CandBits` 在毫秒内完成布尔、拼音、容错与缩写候选收窄；`pin_items` 与 `registered_preview_owner` 直接命中内存快照。
 - **4 路常驻 STA COM 图标工作池与首帧零 IPC 直出（`icon_service.rs`、`itemVisualCache.ts`）**：4 个常驻 STA 线程持有预初始化的 COM + GDI+ 环境并行提取系统图标、视频首帧与 `.lnk` 目标图标（单 `.lnk` ~1.5ms，不拉起任何子进程）；提取与哈希前检测 `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` / `OFFLINE` 跳过 OneDrive 未脱机占位文件防阻塞。列表与分页返回时顺带直出磁盘已落盘的 `auto_icon_path`（基于无 `stat` 目录名集合缓存），前端 `itemVisualCache` LRU 上限扩展至 8,192 项，仅未缓存项才经最大 4 路并发队列请求 `get_item_visual`。
 - **工作台交互与侧栏虚拟化**：橡皮筋框选直接由虚拟滚动偏移与卡片网格行列几何数学反推命中区间，消除全量 DOM `querySelectorAll`；多选采用 `Set<number>` O(1) 判定；内部指针拖拽浮层由 `requestAnimationFrame` + GPU `translate3d` 直驱，拖拽帧内零 Zustand 重渲染；侧栏标签数超阈值自动启用 `@tanstack/react-virtual` 虚拟滚动，图谱支持视口裁剪与拖拽防环位图预计算。
-- **退出与 Windows 会话结束**（`lifecycle.rs`）在 WebView 创建前接管 Tao 消息窗的会话通知，查询期间暂停到期任务，取消后恢复。普通退出先等正在进行的整库覆盖完成凭据回填或回滚，期间 UI 继续响应。系统确认关机时直接进入限时收尾。收尾时取消快照、巡检和排队的缩略图任务，最多等待后台 2 秒，按设置清理最近使用、归并 WAL、停止目录监听并回收 STA 线程。窗口与托盘由正常事件循环收尾。
+- **退出与 Windows 会话结束**（`lifecycle.rs`）在 WebView 创建前接管 Tao 消息窗的会话通知。查询期间暂停到期任务，取消后恢复。确认退出后拒绝新的应用命令，事件循环继续处理系统消息。普通退出先等待正在进行的整库恢复或目录切换完成，再按 SQLite 的等锁时长为退出写入预留 5 秒。写入完成或等待到期后，再给后台最多 2 秒收尾。Windows 确认关机时复用同一次收尾，包含写入在内最多等待后台 2 秒。窗口与托盘由事件循环释放。
 - **原子写入**（`fs_util.rs`）通过同卷临时文件、`sync_all()` 和 `MoveFileExW(WRITE_THROUGH)` 保存 JSON 配置、Mod、主题与脱敏导出。
 
 ---
