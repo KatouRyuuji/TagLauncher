@@ -1,8 +1,8 @@
 # TagLauncher 使用手册
 
-> 适用版本：v2.0.3 · 面向最终用户 · 开发者请见 [PROJECT_MANUAL.md](./PROJECT_MANUAL.md)
+> 适用版本：v2.0.4 · 面向最终用户 · 开发者请见 [PROJECT_MANUAL.md](./PROJECT_MANUAL.md)
 >
-> [2.0.3 正式版](https://github.com/KatouRyuuji/TagLauncher/releases/tag/2.0.3) 同时提供 Windows（x64 / ARM64 安装包与便携版）和 macOS（Apple Silicon `aarch64` / Intel `x64` `.dmg` 安装镜像）。
+> [2.0.4 正式版](https://github.com/KatouRyuuji/TagLauncher/releases/tag/2.0.4) 同时提供 Windows（x64 / ARM64 安装包与便携版）和 macOS（Apple Silicon `aarch64` / Intel `x64` `.dmg` 安装镜像）。
 
 TagLauncher 用「标签 + 文件柜 + 收藏 + 搜索」管理你的本地文件、文件夹、程序、脚本、图片、音视频和文档。默认只做轻量索引与启动，不移动、不复制文件；只有你明确选择「删除本地文件」时，才会把源文件送进回收站。
 
