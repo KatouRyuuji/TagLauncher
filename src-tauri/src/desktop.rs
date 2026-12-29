@@ -1260,7 +1260,7 @@ mod autostart {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("无法创建 LaunchAgents 目录：{e}"))?;
             }
-            crate::extensions::fs_util::write_atomic(&path, macos_plist_content(&exe).as_bytes())
+            crate::extensions::fs_util::atomic_write_bytes(&path, macos_plist_content(&exe).as_bytes())
                 .map_err(|e| format!("写入开机自启配置失败：{e}"))?;
         } else if let Err(e) = std::fs::remove_file(&path) {
             if e.kind() != std::io::ErrorKind::NotFound {
