@@ -53,7 +53,7 @@ function SkeletonIcons() {
       {Array.from({ length: count }, (_, index) => (
         <div
           key={index}
-          className="flex flex-col items-center rounded-[var(--radius-xl)] border border-[var(--line-hairline)] bg-[var(--surface-raised)] p-2.5 shadow-[var(--shadow-card)]"
+          className="flex flex-col items-center rounded-[var(--radius-lg)] p-2.5"
         >
           <div className="skeleton-block aspect-square w-full rounded-[var(--radius-lg)]" />
           <div className="skeleton-block mt-2 h-3 w-3/4" />
@@ -74,7 +74,7 @@ function SkeletonGrid() {
       {Array.from({ length: count }, (_, index) => (
         <div
           key={index}
-          className="flex flex-col rounded-[var(--radius-xl)] border border-[var(--line-hairline)] bg-[var(--surface-raised)] p-3 shadow-[var(--shadow-card)]"
+          className="flex flex-col rounded-[var(--radius-lg)] p-4"
         >
           <div className="flex items-start gap-3">
             <div className="skeleton-block h-11 w-11 shrink-0 rounded-[var(--radius-md)]" />

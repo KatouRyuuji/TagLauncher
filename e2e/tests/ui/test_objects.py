@@ -148,6 +148,48 @@ def test_edit_note(app, sandbox, zoo):
     dlg.wait_for(state="detached", timeout=5000)
     assert app.item("笔记.txt")["note"] == "第一行 账号提示\n第二行 独特备注词"
     app.card("笔记.txt").get_by_role("img", name="有备注").wait_for(timeout=5000)
+
+    # 顶栏「显示备注」开关与 Ctrl+Shift+N 在卡片上切换摘要展示
+    notes_toggle = app.page.get_by_role("button", name="显示备注")
+    notes_toggle.click()
+    wait_until(lambda: notes_toggle.get_attribute("aria-pressed") == "true", 3)
+    snippet = app.card("笔记.txt").locator("[data-item-note-snippet]")
+    snippet.wait_for(timeout=3000)
+    assert "第一行 账号提示" in snippet.inner_text()
+    # 点击备注徽标直接打开备注编辑弹窗（摘要条本身不拦截卡片选中/双击）
+    app.card("笔记.txt").get_by_role("img", name="有备注").click()
+    dlg_from_icon = app.dialog("编辑备注")
+    assert "独特备注词" in dlg_from_icon.get_by_label("备注内容").input_value()
+    dlg_from_icon.get_by_label("备注内容").press("Escape")
+    dlg_from_icon.wait_for(state="detached", timeout=5000)
+
+    # Ctrl+Shift+N 切换隐藏备注
+    app.card("笔记.txt").click()
+    app.page.keyboard.press("Control+Shift+N")
+    wait_until(lambda: notes_toggle.get_attribute("aria-pressed") == "false", 3)
+    wait_until(lambda: app.card("笔记.txt").locator("[data-item-note-snippet]").count() == 0, 3)
+
+    # Ctrl+N 快捷键直接打开选中项备注弹窗
+    app.card("笔记.txt").click()
+    app.page.keyboard.press("Control+n")
+    dlg2 = app.dialog("编辑备注")
+    assert "独特备注词" in dlg2.get_by_label("备注内容").input_value()
+    dlg2.get_by_label("备注内容").press("Escape")
+    dlg2.wait_for(state="detached", timeout=5000)
+
+    # 快速预览中按 Ctrl+N 叠开备注编辑弹窗，Esc 先关备注不关预览
+    app.card("笔记.txt").click()
+    app.page.keyboard.press("Space")
+    preview_dlg = app.dialog("快速预览")
+    app.page.keyboard.press("Control+n")
+    dlg3 = app.dialog("编辑备注")
+    assert "独特备注词" in dlg3.get_by_label("备注内容").input_value()
+    dlg3.get_by_label("备注内容").press("Escape")
+    dlg3.wait_for(state="detached", timeout=5000)
+    assert preview_dlg.is_visible()
+    app.page.keyboard.press("Escape")
+    preview_dlg.wait_for(state="detached", timeout=5000)
+
     search = app.page.locator("#workspace-search")
     search.fill("独特备注词")
     wait_until(lambda: app.visible_names() == ["笔记.txt"], 8, lambda: app.visible_names())

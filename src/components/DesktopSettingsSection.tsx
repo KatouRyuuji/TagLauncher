@@ -174,6 +174,29 @@ export function DesktopSettingsSection() {
     }
   };
 
+  const applyMinimizeToTray = async (enabled: boolean) => {
+    setBusy(true);
+    try {
+      setSettings(await db.setMinimizeToTray(enabled));
+    } catch (e) {
+      showToast(`保存失败：${errorText(e)}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const applyAutostart = async (enabled: boolean) => {
+    setBusy(true);
+    try {
+      setSettings(await db.setAutostart(enabled));
+      showToast(enabled ? "已开启开机自启（登录系统后将在后台驻留托盘）" : "已关闭开机自启", "success");
+    } catch (e) {
+      showToast(`设置开机自启失败：${errorText(e)}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const applyIgnoreFullscreen = async (enabled: boolean) => {
     setBusy(true);
     try {
@@ -203,7 +226,7 @@ export function DesktopSettingsSection() {
     <section className="surface-card-soft mt-6 p-5">
       <h3 className="text-lg font-semibold text-[var(--text-primary)]">桌面驻留</h3>
       <p className="mt-1 text-sm text-[var(--text-muted)]">
-        全局快捷键与关闭窗口行为。默认不占用任何按键，也不会开机自启。全局功能需要程序在后台常驻。
+        全局快捷键、开机自启与窗口驻留行为。默认不占用任何按键，也不开启自启。全局功能需要程序在后台常驻。
       </p>
       {loadError && <p role="alert" className="mt-2 text-sm text-[var(--color-danger-ink)]">{loadError}</p>}
 
@@ -256,7 +279,7 @@ export function DesktopSettingsSection() {
                   aria-checked={active}
                   disabled={busy}
                   onClick={() => void applyQuickOptions({ monitor: option.value })}
-                  className={`rounded-[var(--radius-md)] border px-3 py-2 text-left transition-colors ${
+                  className={`radio-card rounded-[var(--radius-md)] border px-3 py-2 text-left transition-colors ${
                     active
                       ? "border-[var(--accent-primary)] bg-[var(--accent-primary-bg)]"
                       : "border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]"
@@ -286,7 +309,7 @@ export function DesktopSettingsSection() {
                 aria-checked={active}
                 disabled={busy || !settings}
                 onClick={() => void applyCloseAction(option.value)}
-                className={`rounded-[var(--radius-md)] border px-3 py-2 text-left transition-colors ${
+                className={`radio-card rounded-[var(--radius-md)] border px-3 py-2 text-left transition-colors ${
                   active
                     ? "border-[var(--accent-primary)] bg-[var(--accent-primary-bg)]"
                     : "border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]"
@@ -309,6 +332,36 @@ export function DesktopSettingsSection() {
           </p>
         )}
       </div>
+
+      {settings && (
+        <div className="mt-5 space-y-3">
+          <span className="instrument-label block">后台驻留与自启</span>
+          <SettingsToggle
+            checked={settings.minimizeToTray}
+            disabled={busy}
+            onChange={(checked) => void applyMinimizeToTray(checked)}
+            title="最小化窗口时隐藏到托盘"
+            description={
+              isMacPlatform()
+                ? "最小化主窗口时收进菜单栏图标，不留在程序坞；点击菜单栏图标或使用全局快捷键唤回。"
+                : "最小化主窗口时收进系统托盘，不占用底部任务栏；点击托盘图标或使用全局快捷键唤回。"
+            }
+          />
+          {settings.autostartSupported && (
+            <SettingsToggle
+              checked={settings.autostart}
+              disabled={busy}
+              onChange={(checked) => void applyAutostart(checked)}
+              title="开机自动启动（后台静默）"
+              description={
+                isMacPlatform()
+                  ? "登录系统后自动在后台启动并驻留菜单栏，不弹出主窗口。"
+                  : "登录系统后自动在后台启动并驻留系统托盘，不弹出主窗口。"
+              }
+            />
+          )}
+        </div>
+      )}
       <ShellIntegrationSection disabled={busy} />
       {!isMacPlatform() && <Win11MenuSection disabled={busy} />}
     </section>

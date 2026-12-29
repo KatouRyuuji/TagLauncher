@@ -58,7 +58,7 @@ const RelationNavRow = memo(function RelationNavRow({
       style={{ paddingLeft: `${10 + depth * 14}px` }}
       className={`flex items-center gap-2 rounded-[var(--radius-sm)] py-1.5 pr-2.5 text-left text-sm ${
         active
-          ? "bg-[var(--accent-primary-bg-light)] font-semibold text-[var(--text-primary)]"
+          ? "bg-[var(--accent-primary-bg)] font-semibold text-[var(--text-primary)]"
           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
       }`}
     >
@@ -285,7 +285,7 @@ export function TagRelationsEditor({ tags, dataEpoch, onAddRelation, onRemoveRel
 
             {focused && (
               <div>
-              <div className="rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[color-mix(in_srgb,var(--bg-card)_70%,transparent)] p-4">
+              <div className="rounded-[var(--radius-lg)] bg-[var(--surface-recessed)] p-4">
                 <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
                   <span
                     className="h-4 w-1 rounded-full"
@@ -341,7 +341,7 @@ export function TagRelationsEditor({ tags, dataEpoch, onAddRelation, onRemoveRel
                       onCompositionEnd={filterIme.onCompositionEnd}
                       placeholder="过滤父标签"
                       aria-label="过滤父标签"
-                      className="input-frame mt-2 w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-placeholder)]"
+                      className="input-frame mt-2 w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-placeholder)] outline-none"
                     />
                   )}
                   <div className="mt-2 flex max-h-[120px] flex-wrap gap-2 overflow-y-auto">
@@ -431,7 +431,7 @@ export function TagRelationsEditor({ tags, dataEpoch, onAddRelation, onRemoveRel
                       placeholder="新建或复用同名标签"
                       aria-label="新建子标签"
                       disabled={busy}
-                      className="input-frame min-w-0 flex-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-placeholder)]"
+                      className="input-frame min-w-0 flex-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-placeholder)] outline-none"
                     />
                     <button
                       type="submit"
@@ -450,7 +450,7 @@ export function TagRelationsEditor({ tags, dataEpoch, onAddRelation, onRemoveRel
                       onCompositionEnd={childFilterIme.onCompositionEnd}
                       placeholder="搜索已有标签"
                       aria-label="搜索已有子标签"
-                      className="input-frame mt-2 w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-placeholder)]"
+                      className="input-frame mt-2 w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-placeholder)] outline-none"
                     />
                   )}
                   <div className="mt-2 flex max-h-[120px] flex-wrap gap-2 overflow-y-auto">
@@ -493,16 +493,16 @@ export function TagRelationsEditor({ tags, dataEpoch, onAddRelation, onRemoveRel
               {focusedCount === 0 ? (
                 <p className="mt-4 text-xs text-[var(--text-faint)]">关联对象 · 0 —— 还没有对象打上此标签</p>
               ) : (
-                <div className="mt-4 rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[color-mix(in_srgb,var(--bg-card)_70%,transparent)] p-4">
+                <div className="mt-4 rounded-[var(--radius-lg)] bg-[var(--surface-recessed)] p-4">
                   <div className="text-label">关联对象 · {focusedCount}</div>
                   <div className="mt-2 grid max-h-[180px] grid-cols-2 gap-2 overflow-y-auto">
                     {focusedItems.slice(0, 30).map((it) => (
                       <div
                         key={it.id}
-                        className="flex min-w-0 items-center gap-2 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-1.5"
+                        className="flex min-w-0 items-center gap-2 rounded-[var(--radius-md)] bg-[var(--bg-card)] px-2.5 py-1.5"
                         title={it.name}
                       >
-                        <div className="flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-hover)] text-[length:calc(15px*var(--ui-font-scale,1))]">
+                        <div className="flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-sm)] bg-[var(--surface-recessed)] text-[length:calc(15px*var(--ui-font-scale,1))]">
                           <ItemVisualIcon item={it} emojiClass="leading-none" imageClass="h-full w-full object-cover" />
                         </div>
                         <span className="min-w-0 flex-1 truncate text-xs text-[var(--text-secondary)]">{it.name}</span>

@@ -35,7 +35,7 @@ export function InternalDragGhost() {
         transform: `translate3d(${pos.x}px, ${pos.y}px, 0)`,
       }}
     >
-      <div className="inline-flex items-center gap-2 rounded-none px-3 py-1.5 text-xs shadow-2xl" style={{ backgroundColor: "var(--bg-elevated)", borderWidth: "var(--border-width)", borderStyle: "var(--border-style)", borderColor: "var(--border-default)", color: "var(--text-primary)" }}>
+      <div className="inline-flex items-center gap-2 rounded-[var(--radius-md)] px-3 py-1.5 text-xs" style={{ backgroundColor: "var(--bg-elevated)", borderWidth: "var(--border-width)", borderStyle: "var(--border-style)", borderColor: "var(--border-default)", color: "var(--text-primary)", boxShadow: "var(--shadow-dropdown)" }}>
         {"color" in activeInternalDrag && (
           <span
             className="h-2.5 w-2.5 rounded-full shrink-0"

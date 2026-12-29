@@ -114,7 +114,7 @@ export function TagEditor({ tag, label = "标签", folderPath, parentId, parentO
               }}
               placeholder={`${label}名称`}
               autoFocus
-              className="input-frame mt-2 w-full rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-3 text-sm text-[var(--text-primary)] placeholder-[var(--text-placeholder)] focus:outline-none"
+              className="input-frame mt-1.5 h-9 w-full rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 text-sm text-[var(--text-primary)] placeholder-[var(--text-placeholder)] focus:outline-none"
             />
           </label>
 
@@ -227,7 +227,7 @@ function LinkedFolderField({
       : "柜内容随文件夹自动同步；磁盘文件不会被移动或删除。";
 
   return (
-    <div className="mt-5">
+    <div className="mt-4">
       <div className="text-[length:calc(13px*var(--ui-font-scale,1))] font-medium text-[var(--text-primary)]">关联文件夹（可选）</div>
       <div className="mt-2 flex items-center gap-2">
         <span
@@ -269,7 +269,7 @@ function TagColorField({
   const options = colors;
 
   return (
-    <div className="mt-5">
+    <div className="mt-4">
       <div className="text-[length:calc(13px*var(--ui-font-scale,1))] font-medium text-[var(--text-primary)]">颜色</div>
       <div className="mt-2">
         <div role="radiogroup" aria-label="分类颜色" className="grid grid-cols-5 gap-2">

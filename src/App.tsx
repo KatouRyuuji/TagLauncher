@@ -331,7 +331,7 @@ function App() {
   );
 
   // 关联柜 / 库内目录：双击或 Enter 文件夹进入该层（清掉会让目录视图失效的搜索与标签筛选）；
-  // 搜索命中的隐藏对象导航到所在目录。其余对象照常启动。
+  // 普通文件（含 hide_from_all）一律直接启动。
   const handleOpenItem = useCallback(
     async (itemId: number) => {
       const state = useAppStore.getState();
@@ -350,19 +350,33 @@ function App() {
         setSelectedItemIds([]);
         return;
       }
-      // 只有文件夹与隐藏对象可能需要逐级浏览，其余直接启动（不为每次启动多一次后端查询）
-      if (item && state.selectedCabinetId === null && (item.type === "folder" || item.hide_from_all)) {
+      // 只有文件夹可能进入库内逐级浏览；普通文件一律直接启动（不再为文件额外查询 browseTarget）
+      if (item && state.selectedCabinetId === null && item.type === "folder") {
         const target = await db.browseTarget(itemId).catch(() => null);
         if (target) {
           if (state.searchQuery || state.searchInputValue) {
             state.setSearchQuery("");
             resetWorkspaceSearchInput();
           }
-          if (state.selectedTagIds.length > 0 || state.excludedTagIds.length > 0) {
-            useAppStore.setState({ selectedTagIds: [], excludedTagIds: [] });
+          if (
+            state.selectedTagIds.length > 0 ||
+            state.excludedTagIds.length > 0 ||
+            state.showFavorites ||
+            state.showRecent
+          ) {
+            useAppStore.setState({
+              selectedTagIds: [],
+              excludedTagIds: [],
+              showFavorites: false,
+              showRecent: false,
+            });
           }
-          state.setLibraryBrowseRoot(target.root);
-          state.setLibraryBrowseDir(target.dir);
+          if (state.libraryBrowseRoot && isUnderDir(item.path, state.libraryBrowseRoot)) {
+            state.setLibraryBrowseDir(target.dir ?? target.root);
+          } else {
+            state.setLibraryBrowseRoot(target.root);
+            state.setLibraryBrowseDir(target.dir);
+          }
           setSelectedItemIds([]);
           return;
         }

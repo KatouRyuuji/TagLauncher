@@ -95,10 +95,6 @@ const ACTIVE_TAG_STYLE = {
   backgroundColor: "var(--accent-primary-bg)",
 } as const;
 
-const ACTIVE_CABINET_STYLE = {
-  boxShadow: "inset 3px 0 0 var(--accent-primary)",
-} as const;
-
 interface SidebarTagRowProps {
   tag: Tag;
   depth: 0 | 1 | 2;
@@ -276,7 +272,6 @@ const SidebarCabinetRow = memo(function SidebarCabinetRow({
         data-cabinet-parent-id={cabinet.parent_id ?? ""}
         aria-pressed={active}
         aria-expanded={hasChildren ? !collapsed : undefined}
-        style={active ? ACTIVE_CABINET_STYLE : undefined}
         onPointerDown={(event) => onPointerDown(event, cabinet)}
         onClick={() => onClick(cabinet.id)}
         onContextMenu={(event) => {
@@ -304,7 +299,7 @@ const SidebarCabinetRow = memo(function SidebarCabinetRow({
         data-nest-target={nestInto ? "" : undefined}
       >
         <span
-          className="h-2.5 w-2.5 shrink-0 rounded-[2px] ring-1 ring-[color-mix(in_srgb,var(--border-strong)_42%,transparent)]"
+          className="h-[10px] w-[10px] shrink-0 rounded-[3px]"
           style={{ backgroundColor: cabinet.color }}
           aria-hidden="true"
         />
@@ -798,7 +793,7 @@ export function Sidebar({
       {activeDragKind === "item" && sidebarTab !== "cabinets" && (
         <div
           role="status"
-          className="mx-2 mt-2 flex shrink-0 items-center gap-2 border-l-2 border-[var(--accent-primary)] bg-[var(--accent-primary-bg-light)] px-2.5 py-2 text-[length:calc(13px*var(--ui-font-scale,1))] leading-4 text-[var(--accent-primary-ink)]"
+          className="mx-2 mt-2 flex shrink-0 items-center gap-2 rounded-[var(--radius-md)] bg-[var(--accent-primary-bg)] px-2.5 py-2 text-[length:calc(13px*var(--ui-font-scale,1))] leading-4 text-[var(--accent-primary-ink)]"
         >
           <Info className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} aria-hidden="true" />
           <span>项目拖拽中，已显示文件柜</span>
@@ -817,10 +812,10 @@ export function Sidebar({
                   title={hierarchyEditing ? "退出编辑层级" : "编辑层级：拖动标签调整父子关系"}
                   data-testid="tag-hierarchy-edit"
                   onClick={() => setHierarchyEditing((v) => !v)}
-                  className={`inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-sm)] border ${
+                  className={`inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-sm)] ${
                     hierarchyEditing
-                      ? "border-[var(--accent-primary)] bg-[var(--accent-primary-bg)] text-[var(--accent-primary)]"
-                      : "border-transparent text-[var(--text-muted)] hover:border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
+                      ? "bg-[var(--accent-primary-bg)] text-[var(--accent-primary-ink)]"
+                      : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
                   }`}
                 >
                   <ListTree className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden="true" />
@@ -866,7 +861,7 @@ export function Sidebar({
                   }}
                   placeholder={selectedTagIds.length > 0 ? `在「${scopeLabel}」及下级中过滤…` : "过滤标签…"}
                   aria-label="过滤标签"
-                  className="input-frame mb-1 h-7 w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 text-[length:calc(12px*var(--ui-font-scale,1))] text-[var(--text-primary)] placeholder-[var(--text-placeholder)]"
+                  className="input-frame mb-1 h-7 w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 text-[length:calc(12px*var(--ui-font-scale,1))] text-[var(--text-primary)] placeholder-[var(--text-placeholder)] outline-none"
                 />
               )}
               {tagSearch.scope !== "all" && (
@@ -974,7 +969,7 @@ export function Sidebar({
               </div>
 
               {tags.length === 0 && (
-                <div className="mt-1 border border-dashed border-[var(--border-subtle)] px-3 py-4 text-center text-[length:calc(13px*var(--ui-font-scale,1))] leading-5 text-[var(--text-muted)]">
+                <div className="mt-1 rounded-[var(--radius-md)] border border-dashed border-[var(--border-subtle)] px-3 py-4 text-center text-[length:calc(13px*var(--ui-font-scale,1))] leading-5 text-[var(--text-muted)]">
                   暂无标签
                 </div>
               )}
@@ -1025,7 +1020,7 @@ export function Sidebar({
               </div>
 
               {cabinets.length === 0 && (
-                <div className="mt-1 border border-dashed border-[var(--border-subtle)] px-3 py-4 text-center text-[length:calc(13px*var(--ui-font-scale,1))] leading-5 text-[var(--text-muted)]">
+                <div className="mt-1 rounded-[var(--radius-md)] border border-dashed border-[var(--border-subtle)] px-3 py-4 text-center text-[length:calc(13px*var(--ui-font-scale,1))] leading-5 text-[var(--text-muted)]">
                   暂无文件柜
                 </div>
               )}
@@ -1212,7 +1207,7 @@ function SidebarIconButton({
       title={label}
       aria-label={label}
       onClick={onClick}
-      className="inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-sm)] border border-transparent text-[var(--text-muted)] hover:border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)] disabled:cursor-default disabled:opacity-30 disabled:hover:border-transparent disabled:hover:bg-transparent disabled:hover:text-[var(--text-muted)]"
+      className="inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)] disabled:cursor-default disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[var(--text-muted)]"
     >
       {children}
     </button>
@@ -1289,7 +1284,6 @@ function FilterNavButton({
 }) {
   const accentStyle = accent === "favorite"
     ? {
-        borderColor: "color-mix(in srgb, var(--color-favorite) 30%, transparent)",
         backgroundColor: "color-mix(in srgb, var(--color-favorite) 12%, transparent)",
         color: "var(--color-favorite)",
       }
@@ -1330,7 +1324,7 @@ function SidebarPanelSlot({ panel }: { panel: PanelDescriptor }) {
   }, [panel.id]);
 
   return (
-    <div className="mt-1 border border-[var(--line-hairline)] bg-[color-mix(in_srgb,var(--bg-card)_72%,transparent)] p-1">
+    <div className="mt-1 rounded-[var(--radius-md)] border border-[var(--line-hairline)] bg-[color-mix(in_srgb,var(--bg-card)_72%,transparent)] p-1">
       {panel.collapsible ? (
         <button
           type="button"

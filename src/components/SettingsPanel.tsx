@@ -243,7 +243,7 @@ export function SettingsPanel({ open, onClose }: SettingsPanelProps) {
                     aria-current={selected ? "page" : undefined}
                     className={`flex min-h-9 shrink-0 items-center gap-2.5 rounded-[var(--radius-md)] px-3 text-left text-sm transition-colors sm:w-full ${
                       selected
-                        ? "bg-[var(--accent-primary-bg)] font-semibold text-[var(--accent-primary-ink)] shadow-[inset_2px_0_0_var(--accent-primary)]"
+                        ? "bg-[var(--accent-primary-bg)] font-semibold text-[var(--accent-primary-ink)]"
                         : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     }`}
                   >
@@ -368,14 +368,6 @@ export function SettingsPanel({ open, onClose }: SettingsPanelProps) {
               </div>
 
               <section id={settingsSectionDomId("mods")} hidden={activeSection !== "mods"} aria-labelledby="settings-nav-mods">
-                <div className="mb-4 flex items-center gap-3 border-b border-[var(--line-hairline)] pb-4">
-                  <div className="flex h-8 w-8 items-center justify-center rounded-[var(--radius-md)] bg-[var(--accent-primary-bg)] text-[var(--accent-primary)]">
-                    <Puzzle aria-hidden="true" size={17} strokeWidth={1.8} />
-                  </div>
-                  <div>
-                    <h3 className="text-lg font-semibold text-[var(--text-primary)]">扩展</h3>
-                  </div>
-                </div>
                 {visitedSections.has("mods") && <ModManagerPanel />}
               </section>
             </div>
@@ -449,7 +441,7 @@ function ExtensionThemeSelect({
     || modThemes.some((theme) => theme.id === currentThemeId);
 
   return (
-    <div className="mt-6 border-t border-[var(--line-hairline)] pt-5">
+    <div className="mt-5">
       <span className="instrument-label mb-2 block">自定义与扩展主题</span>
       {!hasExtensions ? (
         <div role="status" className="flex items-center gap-3 rounded-[var(--radius-lg)] border border-dashed border-[var(--border-default)] bg-[var(--bg-surface)] px-4 py-3">
@@ -556,7 +548,7 @@ function ColorModeSelect({
       <div
         role="radiogroup"
         aria-label="外观模式"
-        className="inline-flex h-10 items-center gap-1 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] p-1"
+        className="inline-flex h-10 items-center gap-1 rounded-[var(--radius-md)] bg-[var(--surface-recessed)] p-1"
       >
         {OPTIONS.map((option) => {
           const active = colorMode === option.value;
@@ -580,8 +572,8 @@ function ColorModeSelect({
               }}
               className={`h-full rounded-[calc(var(--radius-md)-2px)] px-4 text-sm transition-colors ${
                 active
-                  ? "bg-[var(--accent-primary)] font-medium text-[var(--text-invert)]"
-                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                  ? "bg-[var(--bg-card)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               }`}
             >
               {option.label}

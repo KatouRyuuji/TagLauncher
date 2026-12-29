@@ -133,29 +133,41 @@ export function ModManagerPanel() {
 
   if (mods.length === 0) {
     return (
-      <div className="surface-card-soft p-5 text-center space-y-3">
-        <p className="text-sm text-[var(--text-muted)]">暂无已安装的扩展</p>
-        <p className="text-xs leading-6 text-[var(--text-faint)]">
-          将 mod 文件夹放入应用数据目录中的 <code className="rounded bg-[var(--bg-hover)] px-1.5 py-0.5">mods/</code> 即可加载。
-        </p>
-        <button
-          type="button"
-          onClick={() => void handleImport()}
-          className="action-button action-button-primary min-h-[36px] px-4 text-xs"
-        >
-          导入 Mod
-        </button>
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h3 className="text-lg font-semibold text-[var(--text-primary)]">扩展</h3>
+            <p className="mt-1 text-sm text-[var(--text-muted)]">安装主题与脚本扩展包，扩展界面与工作流能力</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleImport()}
+            className="action-button action-button-primary min-h-9 px-4 text-xs"
+          >
+            导入 Mod
+          </button>
+        </div>
+        <div className="rounded-[var(--radius-lg)] border border-dashed border-[var(--border-default)] bg-[var(--bg-surface)] px-5 py-8 text-center">
+          <p className="text-sm font-medium text-[var(--text-primary)]">暂无已安装的扩展</p>
+          <p className="mt-1 text-xs leading-6 text-[var(--text-faint)]">
+            点击右上角导入，或将 mod 文件夹放入数据目录的 <code className="rounded bg-[var(--bg-hover)] px-1.5 py-0.5">mods/</code> 中。
+          </p>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="space-y-3">
-      <div className="flex justify-end">
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h3 className="text-lg font-semibold text-[var(--text-primary)]">扩展</h3>
+          <p className="mt-1 text-sm text-[var(--text-muted)]">安装主题与脚本扩展包，扩展界面与工作流能力</p>
+        </div>
         <button
           type="button"
           onClick={() => void handleImport()}
-          className="action-button action-button-primary min-h-[36px] px-4 text-xs"
+          className="action-button action-button-primary min-h-9 shrink-0 px-4 text-xs"
         >
           导入 Mod
         </button>
@@ -184,8 +196,7 @@ export function ModManagerPanel() {
                       已启用
                     </span>
                   ) : (
-                    /* 禁用态用描边徽章：浅色主题下 bg-hover 近白底，扫视时看不出状态 */
-                    <span className="rounded-[var(--radius-full)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] px-2 py-0.5 text-[length:calc(13px*var(--ui-font-scale,1))] font-semibold text-[var(--text-muted)]">
+                    <span className="rounded-[var(--radius-full)] bg-[var(--bg-hover)] px-2.5 py-1 text-[length:calc(13px*var(--ui-font-scale,1))] font-semibold text-[var(--text-muted)]">
                       已禁用
                     </span>
                   )}
@@ -229,12 +240,14 @@ export function ModManagerPanel() {
                 <button
                   type="button"
                   onClick={() => runQuietly(() => handleToggle(mod.id, mod.type, mod.enabled))}
-                  className={mod.enabled ? "action-button min-h-[36px] px-3 text-xs" : "action-button action-button-primary min-h-[36px] px-3 text-xs"}
+                  className="action-button min-h-[36px] px-3 text-xs"
                   style={mod.enabled ? {
                     color: "var(--color-danger-ink)",
-                    borderColor: "color-mix(in srgb, var(--color-danger) 24%, transparent)",
                     backgroundColor: "var(--color-danger-bg)",
-                  } : undefined}
+                  } : {
+                    color: "var(--accent-primary-ink)",
+                    backgroundColor: "var(--accent-primary-bg)",
+                  }}
                 >
                   {mod.enabled ? "禁用" : "启用"}
                 </button>
@@ -244,7 +257,6 @@ export function ModManagerPanel() {
                   className="action-button min-h-[36px] px-3 text-xs"
                   style={{
                     color: "var(--color-danger-ink)",
-                    borderColor: "color-mix(in srgb, var(--color-danger) 24%, transparent)",
                     backgroundColor: "var(--color-danger-bg)",
                   }}
                 >
@@ -313,7 +325,7 @@ export function ModManagerPanel() {
                 </p>
 
                 {permissions.length > 0 && (
-                  <div className="surface-card-soft mt-5 p-4">
+                  <div className="mt-5 rounded-[var(--radius-md)] bg-[var(--surface-recessed)] p-4">
                     <div className="text-sm font-medium text-[var(--text-primary)]">声明的用途</div>
                     <p className="mt-2 text-xs leading-6 text-[var(--text-muted)]">
                       以下为扩展自行声明的用途，仅供参考，并非对其能力的安全限制。
@@ -390,12 +402,7 @@ export function ModManagerPanel() {
                     type="button"
                     disabled={confirmBusy}
                     onClick={() => runQuietly(handleConfirmUninstall)}
-                    className="action-button"
-                    style={{
-                      color: "var(--color-danger-ink)",
-                      borderColor: "color-mix(in srgb, var(--color-danger) 24%, transparent)",
-                      backgroundColor: "var(--color-danger-bg)",
-                    }}
+                    className="action-button action-button-danger"
                   >
                     {confirmBusy ? "卸载中…" : "确认卸载"}
                   </button>

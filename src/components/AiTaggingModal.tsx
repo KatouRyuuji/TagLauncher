@@ -74,7 +74,7 @@ export function AiTaggingModal({ progress, onCancel, onClose, onViewResults }: A
             </div>
           </div>
 
-          <div className="px-6 py-5">
+          <div className="px-6 pt-3 pb-2">
             <div
               /* 轨道常驻可见：浅色主题下 bg-hover 近白，0% 时进度感消失——改用 10% 墨底轨道 */
               className="h-2.5 w-full overflow-hidden rounded-[var(--radius-sm)] bg-[color-mix(in_srgb,var(--text-primary)_10%,transparent)]"
@@ -141,7 +141,7 @@ export function AiTaggingModal({ progress, onCancel, onClose, onViewResults }: A
             )}
           </div>
 
-          <div className="flex justify-end gap-2 border-t border-[var(--border-subtle)] px-6 py-4">
+          <div className="flex justify-end gap-2 px-6 pt-2 pb-5">
             {progress.running ? (
               <button type="button" onClick={onCancel} className="action-button">
                 <X aria-hidden="true" size={15} strokeWidth={1.8} />
@@ -182,7 +182,7 @@ function StatBox({ label, value, tone }: { label: string; value: number; tone: "
   const color =
     tone === "success" ? "var(--color-success-ink)" : tone === "danger" ? "var(--color-danger-ink)" : "var(--text-muted)";
   return (
-    <div className="border border-[var(--line-hairline)] bg-[var(--surface-recessed)] py-2">
+    <div className="rounded-[var(--radius-md)] bg-[var(--surface-recessed)] py-2.5">
       <div className="data-readout text-lg font-semibold" style={{ color }}>
         {value}
       </div>

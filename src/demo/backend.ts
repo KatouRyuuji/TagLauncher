@@ -109,6 +109,9 @@ function seedState(): DemoState {
         { action: "collect_selection", label: "收纳资源管理器选中项", accelerator: null, error: null },
       ],
       closeAction: "exit",
+      minimizeToTray: false,
+      autostart: false,
+      autostartSupported: true,
       ignoreFullscreen: true,
       launchMode: "show",
       trayActive: false,
@@ -1038,7 +1041,12 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       return false;
     case "pin_handle_color":
     case "pin_handle_chrome":
+      return null;
     case "set_glass_dark":
+      if (typeof document !== "undefined") {
+        document.documentElement.setAttribute("data-acrylic", "");
+        document.documentElement.setAttribute("data-web-glass", "");
+      }
       return null;
     // 快速搜索窗：演示模式没有第二个窗口
     case "quick_open":
@@ -1107,7 +1115,17 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       const action = str(args.action);
       if (action !== "exit" && action !== "tray") throw new Error(`未知的关闭行为「${action}」，只能是 exit 或 tray`);
       state.desktop.closeAction = action;
-      state.desktop.trayActive = action === "tray";
+      state.desktop.trayActive = action === "tray" || state.desktop.minimizeToTray;
+      return structuredClone(state.desktop);
+    }
+    case "set_minimize_to_tray": {
+      const enabled = Boolean(args.enabled);
+      state.desktop.minimizeToTray = enabled;
+      state.desktop.trayActive = state.desktop.closeAction === "tray" || enabled;
+      return structuredClone(state.desktop);
+    }
+    case "set_autostart": {
+      state.desktop.autostart = Boolean(args.enabled);
       return structuredClone(state.desktop);
     }
     case "set_hotkey_ignore_fullscreen":

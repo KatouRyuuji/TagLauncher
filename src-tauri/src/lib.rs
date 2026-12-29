@@ -277,6 +277,22 @@ pub fn run() {
                     services::reconcile_runtime::catch_up_if_due(window.app_handle());
                 }
             }
+            // 主窗在「最小化到托盘」开启时，经标题栏按钮 / 任务栏 / Win+↓ 最小化后立即隐藏到托盘（不占任务栏）
+            if let tauri::WindowEvent::Resized(_) = event {
+                if window.label() == "main"
+                    && !lifecycle::is_shutting_down()
+                    && window
+                        .app_handle()
+                        .try_state::<desktop::DesktopState>()
+                        .is_some_and(|s| s.minimize_to_tray())
+                    && window.is_visible().unwrap_or(false)
+                    && window.is_minimized().unwrap_or(false)
+                {
+                    if let Some(w) = window.app_handle().get_webview_window("main") {
+                        desktop::hide_main_to_tray(&w);
+                    }
+                }
+            }
             // 快速搜索窗在日常使用中不真正关闭（Alt+F4 也只是收起），但进入应用退出或系统关机时必须直接放行销毁
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == quick::QUICK_LABEL {
@@ -597,6 +613,8 @@ pub fn run() {
             set_win11_menu,
             set_hotkey,
             set_close_action,
+            set_minimize_to_tray,
+            set_autostart,
             set_hotkey_ignore_fullscreen,
             set_quick_options,
             get_pin_settings,

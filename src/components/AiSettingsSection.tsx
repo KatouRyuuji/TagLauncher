@@ -318,7 +318,7 @@ function CliIntegrationBlock() {
   if (!info) return null;
 
   return (
-    <div className="mt-5 border-t border-[var(--line-hairline)] pt-4">
+    <div className="mt-5 rounded-[var(--radius-md)] bg-[var(--surface-recessed)] px-4 py-3">
       <div className="text-label">命令行</div>
       <p className="mt-2 text-sm text-[var(--text-muted)]">
         应用随附命令行 <code className="text-[var(--text-secondary)]">tl</code>，供终端脚本与 AI 客户端直接管理对象库：

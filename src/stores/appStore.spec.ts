@@ -261,6 +261,17 @@ describe("appStore", () => {
     expect(readStored()).toBe(false);
   });
 
+  it("setShowNotes 持久化到 workspace_prefs，且清空筛选时不重置", () => {
+    useAppStore.getState().setShowNotes(true);
+    const readStored = () => (JSON.parse(localStorage.getItem("taglauncher.workspace_prefs") ?? "{}") as { showNotes?: boolean }).showNotes;
+    expect(useAppStore.getState().showNotes).toBe(true);
+    expect(readStored()).toBe(true);
+    useAppStore.getState().clearWorkspaceFilters();
+    expect(useAppStore.getState().showNotes).toBe(true);
+    expect(readStored()).toBe(true);
+    useAppStore.getState().setShowNotes(false);
+  });
+
   it("setViewMode 支持大图标", () => {
     useAppStore.getState().setViewMode("icons");
     expect(useAppStore.getState().viewMode).toBe("icons");

@@ -120,14 +120,14 @@ export function browseTargetForItem(
   item: { path: string; type: string; hide_from_all?: boolean; id: number; is_missing?: boolean },
   allItems: readonly { id: number; path: string; type: string; hide_from_all?: boolean }[],
 ): { root: string; dir: string | null } | null {
-  if (item.is_missing) return null;
-  if (item.type === "folder" && hasLibraryDescendants(item.path, allItems, item.id)) {
-    return { root: normalizeDir(item.path), dir: null };
-  }
+  if (item.is_missing || item.type !== "folder") return null;
   if (isHiddenFromAll(item)) {
     const root = nearestBrowseRoot(item.path, allItems);
-    const dir = item.type === "folder" ? normalizeDir(item.path) : parentDir(item.path);
-    return { root, dir: dir.length > 0 ? dir : null };
+    const dir = normalizeDir(item.path);
+    return { root, dir: dir.length > 0 && !dirEquals(root, dir) ? dir : null };
+  }
+  if (hasLibraryDescendants(item.path, allItems, item.id)) {
+    return { root: normalizeDir(item.path), dir: null };
   }
   return null;
 }

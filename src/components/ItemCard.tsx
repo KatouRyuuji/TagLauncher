@@ -14,7 +14,7 @@ import { useInternalDragStore } from "../stores/internalDragStore";
 import { useAppStore } from "../stores/appStore";
 import { useModItemSlots } from "../hooks/useModItemSlots";
 import { SearchHighlightText } from "./SearchHighlightText";
-import { ItemNoteIcon } from "./ItemNoteIcon";
+import { ItemNoteIcon, ItemNoteSnippet } from "./ItemNoteIcon";
 import type { AddNewTagResult, Cabinet, ItemWithTags, Tag } from "../types";
 import type { ItemSlotDescriptor } from "../lib/modItemSlotRegistry";
 import type { ListDensity } from "../lib/itemQuery";
@@ -41,6 +41,7 @@ export interface ItemHostUiState {
   cardSizeScale: number;
   listDensity: ListDensity;
   showRecent: boolean;
+  showNotes: boolean;
   modSlots: ReturnType<typeof useModItemSlots>;
 }
 
@@ -103,10 +104,12 @@ function ItemOpenButton({
   item,
   onLaunch,
   compact = false,
+  inline = false,
 }: {
   item: ItemWithTags;
   onLaunch: () => void;
   compact?: boolean;
+  inline?: boolean;
 }) {
   const label = cardOpenLabel(item.type);
   const Icon = item.type === "folder" ? FolderOpen : Play;
@@ -124,10 +127,14 @@ function ItemOpenButton({
       }}
       title={label}
       aria-label={`${label} ${item.name}`}
-      className={`inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-md)] text-[var(--accent-primary)] opacity-0 hover:bg-[var(--accent-primary)] hover:text-[var(--text-invert)] focus-visible:opacity-100 group-hover:opacity-100 ${
-        compact
-          ? "bg-[color-mix(in_srgb,var(--bg-card)_88%,transparent)]"
-          : "bg-[var(--accent-primary-bg)]"
+      className={`inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-md)] text-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-[var(--text-invert)] ${
+        inline
+          ? "bg-transparent"
+          : `opacity-0 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 ${
+              compact
+                ? "bg-[color-mix(in_srgb,var(--bg-card)_88%,transparent)]"
+                : "bg-[var(--accent-primary-bg)]"
+            }`
       }`}
     >
       <Icon className="h-3 w-3" fill={item.type === "folder" ? "none" : "currentColor"} aria-hidden="true" />
@@ -193,11 +200,12 @@ function ItemCardBody({
   const handleCardBodyPointerDown = (event: React.PointerEvent<HTMLElement>) => {
     const target = event.target;
     if (!(target instanceof Element)) return;
-    if (target.closest("button,a,input,select,textarea,kbd,[role='button'],[data-tag-drag],[data-item-drag]")) return;
+    if (target.closest("button,a,input,select,textarea,kbd,[role='button'],[data-tag-drag],[data-item-drag],[data-note-action]")) return;
     handleItemHandlePointerDown(event);
   };
   const fileSuffix = getFileSuffix(item);
-  const { searchQuery, iconSizeScale, cardSizeScale, showRecent, modSlots } = ui;
+  const { searchQuery, iconSizeScale, cardSizeScale, showRecent, showNotes, modSlots } = ui;
+  const openNoteEditor = () => useAppStore.getState().setNoteEditorItemId(item.id);
   const showMetaLine = cardSizeScale >= 1.45 || showRecent;
   const lastUsedText = showMetaLine ? formatRelativeTime(item.last_used_at) : "";
   const metaLine = !showMetaLine
@@ -224,8 +232,8 @@ function ItemCardBody({
         data-selected={selected ? "true" : "false"}
         role="listitem"
         aria-label={`${itemDisplayName(item)}${selected ? "，已选择" : ""}`}
-        className={`card-hover-lift item-card-render-scope item-focus-ring group relative flex cursor-pointer flex-col rounded-[var(--radius-lg)] border ${
-          iconLayout ? "items-center p-2.5" : "p-4"
+        className={`@container card-hover-lift item-card-render-scope item-focus-ring group relative flex w-full cursor-pointer flex-col rounded-[var(--radius-lg)] border ${
+          iconLayout ? "items-center p-2.5" : "p-4 @max-[220px]:p-3"
         } ${
           tagDragOver
             ? "border-[var(--accent-primary)] bg-[var(--accent-primary-bg-light)]"
@@ -264,6 +272,11 @@ function ItemCardBody({
               <div className="absolute right-1.5 top-1.5 flex items-center gap-0.5">
                 <FavoriteStar active={item.is_favorite} onClick={onToggleFavorite} />
               </div>
+              {item.note && (
+                <div className="absolute bottom-1.5 left-1.5">
+                  <ItemNoteIcon note={item.note} compact onClick={openNoteEditor} />
+                </div>
+              )}
               <div className="absolute bottom-1.5 right-1.5 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
                 <ItemOpenButton item={item} onLaunch={onLaunch} compact />
                 <ItemDragHandle
@@ -278,6 +291,14 @@ function ItemCardBody({
             >
               <SearchHighlightText text={itemDisplayName(item)} query={searchQuery} />
             </h3>
+            {showNotes && item.note && (
+              <ItemNoteSnippet
+                note={item.note}
+                query={searchQuery}
+                lines={2}
+                className="mt-1.5"
+              />
+            )}
             {iconSizeScale >= 1.5 && (
               <div className="mt-1.5 w-full" onClick={(event) => event.stopPropagation()}>
                 <DraggableTagList item={item} searchQuery={searchQuery} onReorder={onSetTags} onRemoveTag={onRemoveTagFromItem} maxVisible={cardSizeScale < 0.9 ? 1 : undefined} onAdd={() => setShowTagEditor(true)} />
@@ -286,7 +307,7 @@ function ItemCardBody({
           </>
         ) : (
           <>
-            <div className="flex min-w-0 items-start gap-3">
+            <div className="flex min-w-0 items-start gap-3 @max-[220px]:gap-2">
               <div className="flex h-[var(--card-thumb-size)] w-[var(--card-thumb-size)] shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-md)] bg-[var(--surface-recessed)] text-[length:calc(26px*var(--ui-font-scale,1))]">
                 <ItemVisualIcon
                   item={item}
@@ -295,12 +316,12 @@ function ItemCardBody({
                 />
               </div>
 
-              <div className="min-w-0 flex-1 pr-9">
+              <div className="min-w-0 flex-1">
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <h3 className="min-w-0 flex-1 truncate text-[length:calc(15px*var(--ui-font-scale,1))] font-semibold leading-5 text-[var(--text-primary)]" title={itemNameTitle(item)}>
+                  <h3 className="min-w-0 truncate text-[length:calc(15px*var(--ui-font-scale,1))] font-semibold leading-5 text-[var(--text-primary)]" title={itemNameTitle(item)}>
                     <SearchHighlightText text={itemDisplayName(item)} query={searchQuery} />
                   </h3>
-                  <ItemNoteIcon note={item.note} />
+                  <ItemNoteIcon note={item.note} onClick={openNoteEditor} />
                   {item.is_missing && (
                     <span
                       className="inline-flex shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border border-[color-mix(in_srgb,var(--color-warning)_65%,transparent)] bg-[var(--status-warning-bg)] px-1.5 py-0.5 text-[length:calc(13px*var(--ui-font-scale,1))] font-semibold leading-none text-[var(--color-warning-ink)]"
@@ -331,19 +352,30 @@ function ItemCardBody({
                 </div>
               </div>
 
-              <div className="absolute right-2 top-2 flex items-center gap-0.5">
+              <div className="-mr-1.5 -mt-1 flex shrink-0 items-center gap-0.5">
                 {modSlots.header.length > 0 && <div ref={headerSlotRef} className="flex items-center gap-1" />}
-                <div className="flex items-center gap-0.5 rounded-[var(--radius-md)] bg-[var(--bg-card)] p-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100">
+                <div className="hidden items-center gap-0.5 group-hover:flex group-focus-within:flex">
                   {modSlots.actions.length > 0 && <div ref={actionsSlotRef} className="flex items-center gap-1" />}
-                  <ItemOpenButton item={item} onLaunch={onLaunch} compact />
+                  <ItemOpenButton item={item} onLaunch={onLaunch} inline />
                   <ItemDragHandle
                     onPointerDown={handleItemHandlePointerDown}
-                    className="h-7 w-7 opacity-100"
+                    className="h-7 w-7 opacity-100 @max-[220px]:hidden"
                   />
                 </div>
-                <FavoriteStar active={item.is_favorite} onClick={onToggleFavorite} />
+                <span className={item.is_favorite ? "inline-flex" : "hidden group-hover:inline-flex group-focus-within:inline-flex"}>
+                  <FavoriteStar active={item.is_favorite} onClick={onToggleFavorite} />
+                </span>
               </div>
             </div>
+
+            {showNotes && item.note && (
+              <ItemNoteSnippet
+                note={item.note}
+                query={searchQuery}
+                lines={2}
+                className="mt-2"
+              />
+            )}
 
             <div className="mt-2 min-h-6">
               <DraggableTagList item={item} searchQuery={searchQuery} onReorder={onSetTags} onRemoveTag={onRemoveTagFromItem} maxVisible={cardSizeScale < 0.9 ? 1 : undefined} onAdd={() => setShowTagEditor(true)} />
@@ -403,11 +435,12 @@ function ItemCardStandalone(props: ItemCardProps) {
   const cardSizeScale = useAppStore((state) => state.cardSizeScale);
   const listDensity = useAppStore((state) => state.listDensity);
   const showRecent = useAppStore((state) => state.showRecent);
+  const showNotes = useAppStore((state) => state.showNotes);
   const modSlots = useModItemSlots();
   return (
     <ItemCardBody
       {...props}
-      ui={{ searchQuery, iconSizeScale, cardSizeScale, listDensity, showRecent, modSlots }}
+      ui={{ searchQuery, iconSizeScale, cardSizeScale, listDensity, showRecent, showNotes, modSlots }}
     />
   );
 }

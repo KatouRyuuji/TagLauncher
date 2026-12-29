@@ -323,12 +323,10 @@ export function createInput(opts: UiInputOptions): HTMLInputElement {
   el.style.boxSizing = "border-box";
 
   el.addEventListener("focus", () => {
-    el.style.borderColor = getCssVar("accent-primary", "#ff5555");
-    el.style.boxShadow = `0 0 0 2px ${getCssVar("accent-primary-bg", "rgba(255,85,85,0.14)")}`;
+    el.style.borderColor = getCssVar("accent-primary", "#4f618c");
   });
   el.addEventListener("blur", () => {
     el.style.borderColor = getCssVar("border-default", "rgba(68,71,90,0.85)");
-    el.style.boxShadow = "none";
   });
 
   el.addEventListener("input", () => {

@@ -11,7 +11,7 @@ export function UiFontScaleSelect() {
       <div
         role="radiogroup"
         aria-label="界面字号"
-        className="inline-flex h-10 items-center gap-1 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] p-1"
+        className="inline-flex h-10 items-center gap-1 rounded-[var(--radius-md)] bg-[var(--surface-recessed)] p-1"
       >
         {UI_FONT_SCALES.map((option, index) => {
           const active = scale === option.value;
@@ -33,8 +33,8 @@ export function UiFontScaleSelect() {
               }}
               className={`h-full rounded-[calc(var(--radius-md)-2px)] px-4 text-sm transition-colors ${
                 active
-                  ? "bg-[var(--accent-primary)] font-medium text-[var(--text-invert)]"
-                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                  ? "bg-[var(--bg-card)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               }`}
             >
               {option.label}

@@ -61,7 +61,7 @@ const GraphNodeButton = memo(function GraphNodeButton({
       ref={(el) => onRegisterNode(tag.id, el)}
       onClick={() => onSelect(tag.id)}
       onDoubleClick={() => onApplyFilter(tag.id)}
-      className={`relative flex max-w-full shrink-0 items-center gap-2.5 rounded-[var(--radius-md)] border px-5 py-3 text-base shadow-[var(--shadow-card)]${dimmed ? " opacity-55" : ""}`}
+      className={`graph-node-btn relative flex max-w-full shrink-0 items-center gap-2.5 rounded-[var(--radius-md)] border px-5 py-3 text-base shadow-[var(--shadow-card)]${dimmed ? " opacity-55" : ""}`}
       style={{
         borderColor: active
           ? "color-mix(in srgb, var(--accent-primary) 42%, var(--border-default))"
@@ -194,7 +194,7 @@ const TagGraphDetailDrawer = memo(function TagGraphDetailDrawer({
                 className="flex min-w-0 items-center gap-2.5 rounded-[var(--radius-md)] px-2 py-1.5 hover:bg-[var(--bg-hover)]"
                 title={it.path}
               >
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-hover)] text-[length:calc(17px*var(--ui-font-scale,1))]">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-md)] bg-[var(--surface-recessed)] text-[length:calc(17px*var(--ui-font-scale,1))]">
                   <ItemVisualIcon item={it} emojiClass="leading-none" imageClass="h-full w-full object-cover" />
                 </div>
                 <span className="min-w-0 flex-1 truncate text-sm text-[var(--text-secondary)]">{it.name}</span>

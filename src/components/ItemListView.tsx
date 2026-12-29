@@ -183,10 +183,11 @@ export function ItemListView({
   const iconSizeScale = useAppStore((state) => state.iconSizeScale);
   const cardSizeScale = useAppStore((state) => state.cardSizeScale);
   const showRecent = useAppStore((state) => state.showRecent);
+  const showNotes = useAppStore((state) => state.showNotes);
   const modSlots = useModItemSlots();
   const hostUi = useMemo<ItemHostUiState>(
-    () => ({ searchQuery, iconSizeScale, cardSizeScale, listDensity, showRecent, modSlots }),
-    [searchQuery, iconSizeScale, cardSizeScale, listDensity, showRecent, modSlots],
+    () => ({ searchQuery, iconSizeScale, cardSizeScale, listDensity, showRecent, showNotes, modSlots }),
+    [searchQuery, iconSizeScale, cardSizeScale, listDensity, showRecent, showNotes, modSlots],
   );
 
   const selectedItemIdSet = useMemo(() => new Set(selectedItemIds), [selectedItemIds]);
@@ -288,7 +289,10 @@ export function ItemListView({
     },
     (start, end) => viewRef.current.ensureRange(start, end),
   );
-  const getRowKey = useCallback((index: number) => ids[index] ?? index, [ids]);
+  const getRowKey = useCallback(
+    (index: number) => (ids[index] !== undefined ? `${ids[index]}@${showNotes ? "n" : "0"}` : index),
+    [ids, showNotes],
+  );
   const [measured] = useState(createMeasuredSizes);
   const measureRow = useMemo(() => measured.wrap(measureRowElement), [measured]);
   const virtualizer = useVirtualizer({

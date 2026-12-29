@@ -211,6 +211,11 @@ export function useWorkspaceHotkeys({
             ctx.onToggleItemFavorite(previewItem.id);
             return;
           }
+          if (event.key.toLowerCase() === "n" && !event.shiftKey && previewItem) {
+            event.preventDefault();
+            useAppStore.getState().setNoteEditorItemId(previewItem.id);
+            return;
+          }
         }
         if (event.key === " " && !typing) {
           event.preventDefault();
@@ -344,6 +349,24 @@ export function useWorkspaceHotkeys({
 
       if (ctrl && event.key.toLowerCase() === "t" && !event.shiftKey) {
         if (requestEditItemTags(ctx.selectedItemIds)) event.preventDefault();
+        return;
+      }
+
+      if (ctrl && event.key.toLowerCase() === "n" && event.shiftKey) {
+        event.preventDefault();
+        const store = useAppStore.getState();
+        const next = !store.showNotes;
+        store.setShowNotes(next);
+        store.setActivityNotice(next ? "已显示备注" : "已隐藏备注");
+        return;
+      }
+
+      if (ctrl && event.key.toLowerCase() === "n" && !event.shiftKey) {
+        const id = pickSelectedId(ctx.view, ctx.selectedItemIds) ?? pickFocusedId(ctx.view);
+        if (id != null) {
+          event.preventDefault();
+          useAppStore.getState().setNoteEditorItemId(id);
+        }
         return;
       }
 

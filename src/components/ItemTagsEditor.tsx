@@ -63,7 +63,7 @@ const TagOptionRow = memo(function TagOptionRow({
         paddingLeft: `${12 + depth * 18}px`,
       }}
     >
-      <span aria-hidden="true" className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border ${selected ? "border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--text-invert)]" : "border-[var(--border-strong)]"}`}>
+      <span aria-hidden="true" className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--radius-sm)] border ${selected ? "border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--text-invert)]" : "border-[var(--border-strong)]"}`}>
         {selected && <Check size={11} strokeWidth={2.5} />}
       </span>
       <span className="tag-pill min-w-0 truncate px-2 py-0.5" style={{ "--tag-color": tag.color } as CSSProperties} title={tag.name}>{tag.name}</span>
@@ -241,7 +241,7 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
                   setSearchGlobal(true);
                 }
               }}
-              className="mb-2 w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-placeholder)]"
+              className="input-frame mb-2 w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-placeholder)] outline-none"
             />
           )}
           {tagSearch.scope !== "all" && (
@@ -306,7 +306,7 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
           )}
         </section>
 
-        <section className="mt-5 border-t border-[var(--border-subtle)] pt-4" aria-label="新建标签">
+        <section className="mt-3" aria-label="新建标签">
           <h3 className="sr-only">新建标签</h3>
           <div className="flex gap-2">
             <input
@@ -321,15 +321,15 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
                 event.preventDefault();
                 void handleAddNewTag();
               }}
-              placeholder="输入新标签名"
-              className="input-frame min-h-10 min-w-0 flex-1 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-sm text-[var(--text-primary)] placeholder-[var(--text-placeholder)] focus:outline-none"
+              placeholder="输入新标签名，按回车或点右侧创建"
+              className="input-frame h-9 min-w-0 flex-1 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 text-sm text-[var(--text-primary)] placeholder-[var(--text-placeholder)] focus:outline-none"
             />
 
             <button
               type="button"
               onClick={() => void handleAddNewTag()}
               disabled={!newTagName.trim() || disabled}
-              className="action-button action-button-primary disabled:opacity-60"
+              className="action-button shrink-0 px-3.5 text-xs disabled:opacity-45"
             >
               {creating ? "创建中…" : "创建"}
             </button>

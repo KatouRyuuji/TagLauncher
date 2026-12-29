@@ -92,6 +92,7 @@ export function MissingItemsReviewDialog({
   const selectedSet = new Set(selectedIds);
   const allChecked = ordered.length > 0 && ordered.every((item) => selectedSet.has(item.id));
   const someChecked = selectedIds.length > 0;
+  const hasCandidates = relocateCandidates.length > 0 && Boolean(onConfirmRelocations);
 
   const toggleAll = () => {
     setSelectedIds(allChecked ? [] : ordered.map((item) => item.id));
@@ -127,22 +128,22 @@ export function MissingItemsReviewDialog({
       >
         <div
           ref={trapRef}
-          className="modal-surface pointer-events-auto flex max-h-[min(720px,86vh)] w-[560px] max-w-[92vw] flex-col"
+          className="modal-surface pointer-events-auto flex max-h-[min(720px,86vh)] w-[680px] max-w-[94vw] flex-col"
           role="dialog"
           aria-modal="true"
           aria-label="失效项目"
         >
-          <div className="px-5 pt-5">
-            <DialogHeader
-              title="失效项目"
-              description="这些项目的文件当前找不到（U 盘拔出也会出现在这里）。找回会扫描全部失效项；移除只作用于已勾选，不会再删一次本地已经不在的文件。"
-              onClose={onClose}
-              icon={
-                <span className="flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] border border-[color-mix(in_srgb,var(--color-warning)_28%,transparent)] bg-[var(--status-warning-bg)] text-[var(--color-warning-ink)]">
-                  <TriangleAlert size={18} strokeWidth={1.8} aria-hidden="true" />
-                </span>
-              }
-            />
+          <DialogHeader
+            title="失效项目"
+            description="这些项目的文件当前找不到（U 盘拔出也会出现在这里）。找回会扫描全部失效项；移除只作用于已勾选，不会再删一次本地已经不在的文件。"
+            onClose={onClose}
+            icon={
+              <span className="flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] bg-[var(--status-warning-bg)] text-[var(--color-warning-ink)]">
+                <TriangleAlert size={18} strokeWidth={1.8} aria-hidden="true" />
+              </span>
+            }
+          />
+          <div className="px-6">
             {relocateCandidates.length > 0 && (
               <div
                 role="status"
@@ -160,7 +161,7 @@ export function MissingItemsReviewDialog({
                         <span className="sr-only">为失效项 {candidate.id} 选择候选路径</span>
                         <select
                           data-testid={`relocate-candidate-${candidate.id}`}
-                          className="rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs"
+                          className="input-frame rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs outline-none"
                           value={chosenPaths[candidate.id] ?? candidate.paths[0] ?? ""}
                           onChange={(event) =>
                             setChosenPaths((current) => ({ ...current, [candidate.id]: event.target.value }))
@@ -224,7 +225,7 @@ export function MissingItemsReviewDialog({
             )}
           </div>
 
-          <div className="flex items-center justify-between gap-3 border-y border-[var(--line-hairline)] px-5 py-2.5">
+          <div className="mx-6 mt-3 flex items-center justify-between gap-3 rounded-[var(--radius-md)] bg-[var(--surface-recessed)] px-3 py-1.5">
             <button
               type="button"
               onClick={toggleAll}
@@ -241,7 +242,7 @@ export function MissingItemsReviewDialog({
           </div>
 
           {/* 高度随内容自适应：条目少时对话框收缩，不留列表区死白；多到 46vh 才内滚动 */}
-          <ul className="min-h-0 max-h-[46vh] overflow-y-auto px-2 py-2" aria-label="失效项目列表">
+          <ul className="min-h-0 max-h-[46vh] overflow-y-auto px-3 py-1.5" aria-label="失效项目列表">
             {ordered.map((item) => {
               const checked = selectedSet.has(item.id);
               return (
@@ -255,7 +256,7 @@ export function MissingItemsReviewDialog({
                     }`}
                   >
                     <CheckBox checked={checked} />
-                    <span className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-md)] border border-[var(--line-hairline)] bg-[var(--surface-recessed)]">
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-md)] bg-[var(--surface-recessed)]">
                       <ItemVisualIcon item={item} emojiClass="leading-none" imageClass="h-full w-full object-cover" />
                     </span>
                     <span className="min-w-0 flex-1">
@@ -274,7 +275,7 @@ export function MissingItemsReviewDialog({
           </ul>
 
           {/* 危险居左弱化、安全居右：与批量移除确认同一套肌肉记忆 */}
-          <div className="flex flex-wrap justify-end gap-2 border-t border-[var(--line-hairline)] px-5 py-4">
+          <div className="flex flex-wrap items-center justify-end gap-2 px-6 pt-2 pb-5">
             <button
               type="button"
               className="action-button action-button-danger mr-auto"
@@ -283,40 +284,6 @@ export function MissingItemsReviewDialog({
             >
               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
               从库中移除已勾选
-            </button>
-            <button
-              type="button"
-              className="action-button action-button-primary"
-              data-testid="relocate-confirm"
-              disabled={relocating || confirming || relocateCandidates.length === 0 || !onConfirmRelocations}
-              onClick={() => {
-                void (async () => {
-                  if (!onConfirmRelocations) return;
-                  const choices = relocateCandidates
-                    .map((candidate) => ({
-                      id: candidate.id,
-                      path: chosenPaths[candidate.id] ?? candidate.paths[0] ?? "",
-                    }))
-                    .filter((choice) => choice.path);
-                  if (choices.length === 0) return;
-                  setConfirming(true);
-                  try {
-                    const recovered = await onConfirmRelocations(choices);
-                    if (recovered === 0) {
-                      showToast("确认后未能回写，候选可能已变化，请重新扫描", "warning");
-                    }
-                  } catch (error) {
-                    showToast(`确认找回失败：${error instanceof Error ? error.message : String(error)}`, "error");
-                  } finally {
-                    setConfirming(false);
-                  }
-                })();
-              }}
-            >
-              {confirming ? "正在确认…" : "确认找回所选"}
-            </button>
-            <button type="button" className="action-button" onClick={onClose}>
-              关闭
             </button>
             <button
               type="button"
@@ -329,7 +296,7 @@ export function MissingItemsReviewDialog({
             </button>
             <button
               type="button"
-              className="action-button action-button-primary"
+              className={hasCandidates ? "action-button" : "action-button action-button-primary"}
               disabled={relocating || ordered.length === 0}
               onClick={() => void onRelocate()}
             >
@@ -338,6 +305,39 @@ export function MissingItemsReviewDialog({
               )}
               {relocating ? "正在扫描…" : lastRelocateResult === 0 ? "重新扫描全部失效项" : "尝试找回全部失效项"}
             </button>
+            {hasCandidates && (
+              <button
+                type="button"
+                className="action-button action-button-primary"
+                data-testid="relocate-confirm"
+                disabled={relocating || confirming}
+                onClick={() => {
+                  void (async () => {
+                    if (!onConfirmRelocations) return;
+                    const choices = relocateCandidates
+                      .map((candidate) => ({
+                        id: candidate.id,
+                        path: chosenPaths[candidate.id] ?? candidate.paths[0] ?? "",
+                      }))
+                      .filter((choice) => choice.path);
+                    if (choices.length === 0) return;
+                    setConfirming(true);
+                    try {
+                      const recovered = await onConfirmRelocations(choices);
+                      if (recovered === 0) {
+                        showToast("确认后未能回写，候选可能已变化，请重新扫描", "warning");
+                      }
+                    } catch (error) {
+                      showToast(`确认找回失败：${error instanceof Error ? error.message : String(error)}`, "error");
+                    } finally {
+                      setConfirming(false);
+                    }
+                  })();
+                }}
+              >
+                {confirming ? "正在确认…" : "确认找回所选"}
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -347,7 +347,7 @@ export function MissingItemsReviewDialog({
 
 function CheckBox({ checked, indeterminate = false }: { checked: boolean; indeterminate?: boolean }) {
   return (
-    <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border border-[var(--border-default)] bg-[var(--bg-input)]">
+    <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)]">
       {checked && <Check aria-hidden="true" size={12} strokeWidth={2} className="text-[var(--accent-primary)]" />}
       {!checked && indeterminate && (
         <span aria-hidden="true" className="h-0.5 w-2 rounded-full bg-[var(--accent-primary)]" />

@@ -151,13 +151,13 @@ export function BatchSelectionToolbar({
 
   return (
     <div
-      className="pointer-events-none z-30 flex shrink-0 justify-center border-t border-[var(--line-hairline)] bg-[var(--bg-surface)] px-3 py-1.5"
+      className="pointer-events-none z-30 flex shrink-0 justify-center bg-transparent px-4 pb-2.5 pt-1"
       onPointerDown={(event) => event.stopPropagation()}
     >
       <div
         data-testid="batch-toolbar"
         aria-busy={busy}
-        className="surface-card pointer-events-auto flex max-w-full items-center gap-1.5 overflow-x-auto px-2 py-1.5 shadow-[var(--shadow-dropdown)] sm:max-w-[calc(100vw-var(--sidebar-width)-40px)]"
+        className="pointer-events-auto flex max-w-full items-center gap-1.5 overflow-x-auto rounded-[var(--radius-xl)] border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2.5 py-1.5 shadow-[var(--shadow-dropdown)] sm:max-w-[calc(100vw-var(--sidebar-width)-40px)]"
       >
         <div className="flex items-center gap-2 border-r border-[var(--border-subtle)] pr-3 text-sm font-semibold text-[var(--text-primary)]">
           <span className="data-readout flex h-7 min-w-7 items-center justify-center rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-2 text-xs text-[var(--text-invert)]">
@@ -346,7 +346,7 @@ function ToolbarMenuButton({
         aria-haspopup="menu"
         disabled={disabled}
         onClick={onClick}
-        className={`action-button min-h-8 shrink-0 px-2.5 text-xs ${open ? "border-[var(--accent-primary)] text-[var(--accent-primary)]" : ""}`}
+        className={`action-button min-h-8 shrink-0 px-2.5 text-xs ${open ? "bg-[var(--accent-primary-bg)] text-[var(--accent-primary-ink)]" : ""}`}
       >
         <Icon aria-hidden="true" size={14} strokeWidth={1.8} />
         {label}
@@ -429,7 +429,7 @@ function TagOwnershipMenu({
             onChange={(event) => { setFilter(event.target.value); filterIme.onChange(event.target.value); }}
             onCompositionStart={filterIme.onCompositionStart}
             onCompositionEnd={filterIme.onCompositionEnd}
-            className="w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-placeholder)]"
+            className="input-frame w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-placeholder)] outline-none"
           />
           {/* 开关独占一行：与过滤框同行时右缘会被弹层裁切 */}
           <label className="flex cursor-pointer items-center gap-1.5 px-0.5 text-[length:calc(11px*var(--ui-font-scale,1))] text-[var(--text-muted)]">

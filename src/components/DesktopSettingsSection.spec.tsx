@@ -13,6 +13,9 @@ function fresh(over: Partial<DesktopSettings> = {}, accelerator: string | null =
   return {
     hotkeys: [{ action: "toggle_main", label: "显示 / 隐藏主窗口", accelerator, error }],
     closeAction: "exit",
+    minimizeToTray: false,
+    autostart: false,
+    autostartSupported: true,
     ignoreFullscreen: true,
     launchMode: "show",
     trayActive: false,
@@ -41,7 +44,15 @@ vi.mock("../lib/db", () => ({
     return structuredClone(desktop.state);
   }),
   setCloseAction: vi.fn(async (action: "exit" | "tray") => {
-    desktop.state = { ...desktop.state, closeAction: action, trayActive: action === "tray" };
+    desktop.state = { ...desktop.state, closeAction: action, trayActive: action === "tray" || desktop.state.minimizeToTray };
+    return structuredClone(desktop.state);
+  }),
+  setMinimizeToTray: vi.fn(async (enabled: boolean) => {
+    desktop.state = { ...desktop.state, minimizeToTray: enabled, trayActive: desktop.state.closeAction === "tray" || enabled };
+    return structuredClone(desktop.state);
+  }),
+  setAutostart: vi.fn(async (enabled: boolean) => {
+    desktop.state = { ...desktop.state, autostart: enabled };
     return structuredClone(desktop.state);
   }),
   setHotkeyIgnoreFullscreen: vi.fn(async (enabled: boolean) => {
@@ -98,7 +109,22 @@ describe("桌面驻留设置", () => {
     expect(screen.getByText("显示 / 隐藏主窗口")).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: /退出程序/ })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("switch", { name: "全屏时忽略全局快捷键" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("switch", { name: "最小化窗口时隐藏到托盘" })).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByRole("switch", { name: "开机自动启动（后台静默）" })).toHaveAttribute("aria-checked", "false");
     expect(db.setHotkey).not.toHaveBeenCalled();
+  });
+
+  it("支持切换最小化到托盘与开机自启（后台静默）", async () => {
+    render(<DesktopSettingsSection />);
+    const minSwitch = await screen.findByRole("switch", { name: "最小化窗口时隐藏到托盘" });
+    const autoSwitch = screen.getByRole("switch", { name: "开机自动启动（后台静默）" });
+    await userEvent.click(minSwitch);
+    await waitFor(() => expect(minSwitch).toHaveAttribute("aria-checked", "true"));
+    expect(db.setMinimizeToTray).toHaveBeenCalledWith(true);
+
+    await userEvent.click(autoSwitch);
+    await waitFor(() => expect(autoSwitch).toHaveAttribute("aria-checked", "true"));
+    expect(db.setAutostart).toHaveBeenCalledWith(true);
   });
 
   it("收纳选中项热键带用法说明，其他动作不带", async () => {

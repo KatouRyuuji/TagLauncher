@@ -288,3 +288,37 @@ describe("useWorkspaceHotkeys · 重启遮罩、叠加弹窗与媒体控件守�
     }
   });
 });
+
+describe("useWorkspaceHotkeys · 备注快捷键", () => {
+  beforeEach(() => {
+    document.body.innerHTML = "";
+    useAppStore.setState({
+      restartOverlay: null,
+      commandPaletteOpen: false,
+      shortcutsHelpOpen: false,
+      previewItemId: null,
+      noteEditorItemId: null,
+      aliasEditorItemId: null,
+      showNotes: false,
+    });
+  });
+
+  it("Ctrl+N 打开选中项备注；Ctrl+Shift+N 切换显示备注", () => {
+    setup({ items: [previewItem(1), previewItem(2)], selectedItemIds: [2] });
+    fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    expect(useAppStore.getState().noteEditorItemId).toBe(2);
+
+    useAppStore.setState({ noteEditorItemId: null });
+    fireEvent.keyDown(window, { key: "N", ctrlKey: true, shiftKey: true });
+    expect(useAppStore.getState().showNotes).toBe(true);
+    fireEvent.keyDown(window, { key: "N", ctrlKey: true, shiftKey: true });
+    expect(useAppStore.getState().showNotes).toBe(false);
+  });
+
+  it("快速预览打开时 Ctrl+N 打开当前预览对象备注", () => {
+    useAppStore.setState({ previewItemId: 1 });
+    setup({ items: [previewItem(1), previewItem(2)] });
+    fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    expect(useAppStore.getState().noteEditorItemId).toBe(1);
+  });
+});

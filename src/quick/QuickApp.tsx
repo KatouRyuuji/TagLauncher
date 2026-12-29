@@ -620,11 +620,13 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
 
   return (
     <div className="quick-shell" data-testid="quick-root">
-      <div className="quick-search">
-        <svg className="quick-search-icon" viewBox="0 0 16 16" aria-hidden="true">
-          <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
-          <path d="M10.5 10.5L14 14" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-        </svg>
+      <div className="quick-search" hidden={Boolean(picker)}>
+        <span className="quick-search-badge" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 16 16">
+            <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.6" />
+            <path d="M10.5 10.5L14 14" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          </svg>
+        </span>
         <input
           ref={inputRef}
           data-testid="quick-input"
@@ -651,35 +653,54 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
       )}
       {picker ? (
         <div className="quick-picker" data-testid="quick-tag-picker">
-          <div className="quick-picker-title">给「{itemDisplayName(picker.item)}」打标签（Enter 或点击切换，Esc 返回）</div>
-          <input
-            ref={tagInputRef}
-            data-testid="quick-tag-input"
-            className="quick-input quick-input-small"
-            aria-label="筛选标签"
-            placeholder="筛选标签…"
-            value={picker.filter}
-            onChange={(e) => setPicker({ ...picker, filter: e.target.value, index: 0 })}
-            onKeyDown={onTagKeyDown}
-          />
+          <div className="quick-search">
+            <span className="quick-search-badge" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 16 16">
+                <path d="M2.5 8.5V3.5a1 1 0 0 1 1-1h5l5 5-5 5-6-4Z" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+                <circle cx="5.5" cy="5.5" r="1" fill="currentColor" />
+              </svg>
+            </span>
+            <input
+              ref={tagInputRef}
+              data-testid="quick-tag-input"
+              className="quick-input"
+              aria-label="筛选标签"
+              placeholder="筛选标签…"
+              value={picker.filter}
+              onChange={(e) => setPicker({ ...picker, filter: e.target.value, index: 0 })}
+              onKeyDown={onTagKeyDown}
+            />
+            <span className="quick-header-pill" title={itemDisplayName(picker.item)}>
+              {itemDisplayName(picker.item)}
+            </span>
+          </div>
           <ul ref={tagListRef} role="listbox" aria-label="标签" className="quick-list">
             {visibleChoices.length === 0 && <li className="quick-empty">没有匹配的标签（新建标签请在主窗口操作）</li>}
-            {visibleChoices.map((tag, i) => (
-              <li
-                key={tag.id}
-                role="option"
-                aria-selected={i === picker.index}
-                aria-checked={picker.activeIds.has(tag.id)}
-                data-testid="quick-tag-option"
-                className="quick-row"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => togglePickerTag(tag, i)}
-              >
-                <span className="quick-check">{picker.activeIds.has(tag.id) ? "✓" : ""}</span>
-                <span className="quick-tag-dot" style={{ background: tag.color }} />
-                <span className="quick-name">{tag.name}</span>
-              </li>
-            ))}
+            {visibleChoices.map((tag, i) => {
+              const checked = picker.activeIds.has(tag.id);
+              return (
+                <li
+                  key={tag.id}
+                  role="option"
+                  aria-selected={i === picker.index}
+                  aria-checked={checked}
+                  data-testid="quick-tag-option"
+                  className="quick-row"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => togglePickerTag(tag, i)}
+                >
+                  <span className="quick-checkbox" aria-hidden="true">
+                    {checked && (
+                      <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M2.5 6.2L5 8.7L9.5 3.5" />
+                      </svg>
+                    )}
+                  </span>
+                  <span className="quick-tag-dot" style={{ background: tag.color }} />
+                  <span className="quick-name">{tag.name}</span>
+                </li>
+              );
+            })}
           </ul>
         </div>
       ) : (
@@ -710,6 +731,12 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
         {status || dropError ? (
           <span role={status?.tone === "info" ? "status" : "alert"} data-testid="quick-status" className={status?.tone === "info" ? "" : "quick-error"}>
             {status ? status.text : `收纳失败：${dropError}`}
+          </span>
+        ) : picker ? (
+          <span className="quick-shortcuts">
+            <span className="quick-kbd"><kbd>↑↓</kbd>选择</span>
+            <span className="quick-kbd"><kbd>Enter</kbd>切换标签</span>
+            <span className="quick-kbd"><kbd>Esc</kbd>返回搜索</span>
           </span>
         ) : (
           <span className="quick-shortcuts" title={`Enter 打开 · ${modLabel}+Enter 位置 · ${modLabel}+Shift+C 复制路径 · ${altLabel}+Enter 主窗定位 · ${modLabel}+T 标签 · Esc 收起`}>

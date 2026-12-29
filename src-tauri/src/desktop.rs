@@ -20,6 +20,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut};
 
 pub const CLOSE_ACTION_KEY: &str = "desktop.close_action";
+pub const MINIMIZE_TO_TRAY_KEY: &str = "desktop.minimize_to_tray";
 pub const IGNORE_FULLSCREEN_KEY: &str = "hotkey.ignore_fullscreen";
 pub const TRAY_ID: &str = "taglauncher-tray";
 /// 设置变化后广播（设置页、托盘菜单据此同步）
@@ -288,6 +289,7 @@ static LAUNCH_MODE: OnceLock<LaunchMode> = OnceLock::new();
 #[derive(Default)]
 pub struct DesktopState {
     close_to_tray: AtomicBool,
+    minimize_to_tray: AtomicBool,
     ignore_fullscreen: AtomicBool,
     inner: Mutex<DesktopInner>,
     /// 仅串行化 set_hotkey 事务。热键回调只拿 inner，绝不获取此锁，避免
@@ -318,6 +320,12 @@ pub struct HotkeyInfo {
 pub struct DesktopSettings {
     pub hotkeys: Vec<HotkeyInfo>,
     pub close_action: CloseAction,
+    /// 最小化窗口时隐藏到系统托盘（不占任务栏，默认关）
+    pub minimize_to_tray: bool,
+    /// 是否已启用开机自启（以系统实际注册状态为准，默认关）
+    pub autostart: bool,
+    /// 当前平台是否支持开机自启（Windows / macOS）
+    pub autostart_supported: bool,
     pub ignore_fullscreen: bool,
     pub launch_mode: LaunchMode,
     /// 托盘图标当前是否存在（托盘模式或后台启动时才有）
@@ -331,6 +339,10 @@ pub struct DesktopSettings {
 impl DesktopState {
     pub fn close_to_tray(&self) -> bool {
         self.close_to_tray.load(Ordering::SeqCst)
+    }
+
+    pub fn minimize_to_tray(&self) -> bool {
+        self.minimize_to_tray.load(Ordering::SeqCst)
     }
 
     fn snapshot(&self, app: &AppHandle) -> DesktopSettings {
@@ -350,6 +362,9 @@ impl DesktopState {
             } else {
                 CloseAction::Exit
             },
+            minimize_to_tray: self.minimize_to_tray(),
+            autostart: autostart::is_enabled(),
+            autostart_supported: autostart::SUPPORTED,
             ignore_fullscreen: self.ignore_fullscreen.load(Ordering::SeqCst),
             launch_mode: launch_mode(),
             tray_active: app.tray_by_id(TRAY_ID).is_some(),
@@ -564,12 +579,12 @@ fn accelerator_of(settings: &DesktopSettings, action: HotkeyAction) -> Option<&s
         .and_then(|h| h.accelerator.as_deref())
 }
 
-/// 是否需要托盘：关闭到托盘，或后台启动（否则没有入口唤回主窗）
+/// 是否需要托盘：关闭到托盘、最小化到托盘，或后台启动（否则没有入口唤回主窗）
 fn tray_needed(app: &AppHandle) -> bool {
     launch_mode() == LaunchMode::Background
         || app
             .try_state::<DesktopState>()
-            .is_some_and(|s| s.close_to_tray())
+            .is_some_and(|s| s.close_to_tray() || s.minimize_to_tray())
 }
 
 fn build_menu(app: &AppHandle, model: &[TrayEntry]) -> tauri::Result<Menu<tauri::Wry>> {
@@ -799,7 +814,7 @@ fn swap_hotkey_registration(
 pub fn init(app: &AppHandle, mode: LaunchMode) {
     let _ = LAUNCH_MODE.set(mode);
     let state = DesktopState::default();
-    let (hotkeys, close_action, ignore_fullscreen) = {
+    let (hotkeys, close_action, minimize_to_tray, ignore_fullscreen) = {
         let db = app.state::<Database>();
         let conn = db.get_conn();
         let hotkeys: Vec<(HotkeyAction, String)> = HotkeyAction::ALL
@@ -815,6 +830,8 @@ pub fn init(app: &AppHandle, mode: LaunchMode) {
             CloseAction::from_setting(
                 settings_service::get_setting(&conn, CLOSE_ACTION_KEY).as_deref(),
             ),
+            // 默认关：只有显式 "1" 才开启最小化到托盘
+            settings_service::get_setting(&conn, MINIMIZE_TO_TRAY_KEY).as_deref() == Some("1"),
             // 默认开：只有显式 "0" 才关闭
             settings_service::get_setting(&conn, IGNORE_FULLSCREEN_KEY).as_deref() != Some("0"),
         )
@@ -829,6 +846,9 @@ pub fn init(app: &AppHandle, mode: LaunchMode) {
     state
         .close_to_tray
         .store(close_action == CloseAction::Tray, Ordering::SeqCst);
+    state
+        .minimize_to_tray
+        .store(minimize_to_tray, Ordering::SeqCst);
     state
         .ignore_fullscreen
         .store(ignore_fullscreen, Ordering::SeqCst);
@@ -1014,6 +1034,43 @@ pub fn set_close_action(app: AppHandle, action: String) -> Result<DesktopSetting
     Ok(state.snapshot(&app))
 }
 
+/// 设置最小化窗口时是否隐藏到系统托盘（不占任务栏）。
+/// 开启时随之建立托盘；建立或落库失败时回滚，保证不会出现隐藏后无托盘唤回的情况。
+#[tauri::command]
+pub fn set_minimize_to_tray(app: AppHandle, enabled: bool) -> Result<DesktopSettings, String> {
+    crate::db::ensure_writes_allowed()?;
+    let state = app.state::<DesktopState>();
+    let previous = state.minimize_to_tray();
+    state.minimize_to_tray.store(enabled, Ordering::SeqCst);
+    if let Err(e) = try_sync_tray(&app) {
+        state.minimize_to_tray.store(previous, Ordering::SeqCst);
+        let _ = try_sync_tray(&app);
+        return Err(e);
+    }
+    let saved = {
+        let db = app.state::<Database>();
+        let conn = db.get_conn();
+        settings_service::set_setting(&conn, MINIMIZE_TO_TRAY_KEY, if enabled { "1" } else { "0" })
+    };
+    if let Err(e) = saved {
+        state.minimize_to_tray.store(previous, Ordering::SeqCst);
+        sync_tray(&app);
+        return Err(format!("保存最小化行为失败：{e}"));
+    }
+    sync_tray(&app);
+    Ok(state.snapshot(&app))
+}
+
+/// 开关开机自启（以 `--background` 静默驻托盘启动，不弹出主窗口）。
+/// 状态以操作系统注册项为准（Windows HKCU Run / macOS LaunchAgents），无需管理员权限。
+#[tauri::command]
+pub fn set_autostart(app: AppHandle, enabled: bool) -> Result<DesktopSettings, String> {
+    crate::db::ensure_writes_allowed()?;
+    autostart::set_enabled(enabled)?;
+    sync_tray(&app);
+    Ok(app.state::<DesktopState>().snapshot(&app))
+}
+
 /// 前台全屏时忽略全局快捷键（默认开；2 秒内连按 3 次仍可强制）。
 #[tauri::command]
 pub fn set_hotkey_ignore_fullscreen(
@@ -1053,6 +1110,175 @@ pub fn set_quick_options(
     crate::quick::set_options(options);
     sync_tray(&app);
     Ok(app.state::<DesktopState>().snapshot(&app))
+}
+
+/// 开机自启（Windows `HKCU\...\Run` / macOS `~/Library/LaunchAgents`），以 `--background` 静默驻托盘启动。
+mod autostart {
+    pub const SUPPORTED: bool = cfg!(windows) || cfg!(target_os = "macos");
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    #[cfg_attr(not(windows), allow(dead_code))]
+    const STARTUP_APPROVED_KEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub const RUN_VALUE: &str = "TagLauncher";
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    const MAC_AGENT_LABEL: &str = "com.taglauncher.app";
+
+    /// Windows 任务管理器「启动应用」禁用标记判定：StartupApproved 首字节奇数表示已禁用。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn startup_approved_disabled(bytes: &[u8]) -> bool {
+        bytes.first().is_some_and(|b| b & 1 == 1)
+    }
+
+    /// Windows Run 注册表值：给 exe 加引号，并附 `--background` 静默启动参数。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn windows_command_line(exe: &str) -> String {
+        format!("\"{exe}\" --background")
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn xml_escape(raw: &str) -> String {
+        raw.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    /// macOS LaunchAgent plist 内容：登录后静默后台运行。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn macos_plist_content(exe: &str) -> String {
+        let escaped = xml_escape(exe);
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+  <key>Label</key>\n\
+  <string>{MAC_AGENT_LABEL}</string>\n\
+  <key>ProgramArguments</key>\n\
+  <array>\n\
+    <string>{escaped}</string>\n\
+    <string>--background</string>\n\
+  </array>\n\
+  <key>RunAtLoad</key>\n\
+  <true/>\n\
+</dict>\n\
+</plist>\n"
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn is_enabled() -> bool {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let has_run = hkcu
+            .open_subkey(RUN_KEY)
+            .ok()
+            .and_then(|k| k.get_value::<String, _>(RUN_VALUE).ok())
+            .is_some_and(|v| !v.trim().is_empty());
+        if !has_run {
+            return false;
+        }
+        // 任务管理器禁用启动项不会删 Run 值，而是写 StartupApproved\Run 奇数首字节
+        let disabled_by_os = hkcu
+            .open_subkey(STARTUP_APPROVED_KEY)
+            .ok()
+            .and_then(|k| k.get_raw_value(RUN_VALUE).ok())
+            .is_some_and(|v| startup_approved_disabled(&v.bytes));
+        !disabled_by_os
+    }
+
+    #[cfg(windows)]
+    fn clear_startup_approved(hkcu: &winreg::RegKey) {
+        use winreg::enums::KEY_SET_VALUE;
+        if let Ok(key) = hkcu.open_subkey_with_flags(STARTUP_APPROVED_KEY, KEY_SET_VALUE) {
+            let _ = key.delete_value(RUN_VALUE);
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn set_enabled(enabled: bool) -> Result<(), String> {
+        use std::io::ErrorKind;
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+        use winreg::RegKey;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("无法获取程序路径：{e}"))?
+                .to_string_lossy()
+                .to_string();
+            let (key, _) = hkcu
+                .create_subkey(RUN_KEY)
+                .map_err(|e| format!("无法打开开机启动注册表项：{e}"))?;
+            key.set_value(RUN_VALUE, &windows_command_line(&exe))
+                .map_err(|e| format!("写入开机自启失败：{e}"))?;
+            // 清除任务管理器曾留下的禁用记录，使开启操作立即生效
+            clear_startup_approved(&hkcu);
+        } else {
+            match hkcu.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE) {
+                Ok(key) => match key.delete_value(RUN_VALUE) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("关闭开机自启失败：{e}")),
+                },
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("访问开机启动注册表项失败：{e}")),
+            }
+            clear_startup_approved(&hkcu);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_plist_path() -> Result<std::path::PathBuf, String> {
+        let home = std::env::var_os("HOME").ok_or_else(|| "无法获取用户主目录（HOME）".to_string())?;
+        Ok(std::path::PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{MAC_AGENT_LABEL}.plist")))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn is_enabled() -> bool {
+        macos_plist_path().is_ok_and(|p| p.is_file())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn set_enabled(enabled: bool) -> Result<(), String> {
+        let path = macos_plist_path()?;
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("无法获取程序路径：{e}"))?
+                .to_string_lossy()
+                .to_string();
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("无法创建 LaunchAgents 目录：{e}"))?;
+            }
+            crate::extensions::fs_util::write_atomic(&path, macos_plist_content(&exe).as_bytes())
+                .map_err(|e| format!("写入开机自启配置失败：{e}"))?;
+        } else if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("关闭开机自启失败：{e}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    pub fn is_enabled() -> bool {
+        false
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    pub fn set_enabled(_enabled: bool) -> Result<(), String> {
+        Err("当前平台暂不支持开机自启".to_string())
+    }
 }
 
 #[cfg(test)]
@@ -1192,6 +1418,9 @@ mod tests {
             })
             .collect(),
             close_action: CloseAction::Tray,
+            minimize_to_tray: false,
+            autostart: false,
+            autostart_supported: true,
             ignore_fullscreen: true,
             launch_mode: LaunchMode::Show,
             tray_active: true,
@@ -1439,6 +1668,21 @@ mod tests {
         assert_eq!(seen, 1, "回调应在 register 期间读到已释放的 inner");
         updater.join().expect("更新线程 panic");
         assert_eq!(*inner.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn autostart_formats_background_launch_for_windows_and_macos() {
+        assert_eq!(
+            autostart::windows_command_line(r"C:\Program Files\TagLauncher\tag-launcher.exe"),
+            r#""C:\Program Files\TagLauncher\tag-launcher.exe" --background"#
+        );
+        let plist = autostart::macos_plist_content("/Applications/Tag & Launcher.app/Contents/MacOS/tag-launcher");
+        assert!(plist.contains("<string>/Applications/Tag &amp; Launcher.app/Contents/MacOS/tag-launcher</string>"));
+        assert!(plist.contains("<string>--background</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key>"));
+        assert!(!autostart::startup_approved_disabled(&[]));
+        assert!(!autostart::startup_approved_disabled(&[0x02, 0, 0, 0]));
+        assert!(autostart::startup_approved_disabled(&[0x03, 0, 0, 0]));
     }
 }
 

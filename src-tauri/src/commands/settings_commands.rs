@@ -250,5 +250,6 @@ mod tests {
         assert!(!is_integrity_setting_key("migration_notes"));
         assert!(is_integrity_setting_key("hotkey.toggle_main"));
         assert!(is_integrity_setting_key("desktop.close_action"));
+        assert!(is_integrity_setting_key("desktop.minimize_to_tray"));
     }
 }

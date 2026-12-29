@@ -167,10 +167,11 @@ export function ItemGrid({
   const searchQuery = useAppStore((state) => state.searchQuery);
   const listDensity = useAppStore((state) => state.listDensity);
   const showRecent = useAppStore((state) => state.showRecent);
+  const showNotes = useAppStore((state) => state.showNotes);
   const modSlots = useModItemSlots();
   const hostUi = useMemo<ItemHostUiState>(
-    () => ({ searchQuery, iconSizeScale, cardSizeScale, listDensity, showRecent, modSlots }),
-    [searchQuery, iconSizeScale, cardSizeScale, listDensity, showRecent, modSlots],
+    () => ({ searchQuery, iconSizeScale, cardSizeScale, listDensity, showRecent, showNotes, modSlots }),
+    [searchQuery, iconSizeScale, cardSizeScale, listDensity, showRecent, showNotes, modSlots],
   );
   const sizeScale = iconLayout ? iconSizeScale : cardSizeScale;
   const rowEstimate = iconLayout ? ICONS_ROW_EST : GRID_ROW_EST;
@@ -274,19 +275,16 @@ export function ItemGrid({
 
   useLayoutEffect(() => {
     computeLanes();
-  }, [computeLanes]);
-
-  useEffect(() => {
-    computeLanes();
-  }, [computeLanes, sizeScale]);
+  }, [computeLanes, loading, fewResults, sizeScale]);
 
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
+    computeLanes();
     const ro = new ResizeObserver(() => computeLanes());
     ro.observe(el);
     return () => ro.disconnect();
-  }, [computeLanes]);
+  }, [computeLanes, loading, fewResults]);
 
   useEffect(() => {
     setWorkspaceGridLanes(fewResults ? count : lanes);
@@ -323,8 +321,8 @@ export function ItemGrid({
 
   const getRowKey = useCallback((index: number) => {
     const first = ids[index * lanes];
-    return first !== undefined ? `${first}@${lanes}@${iconLayout ? "icons" : "grid"}` : index;
-  }, [ids, lanes, iconLayout]);
+    return first !== undefined ? `${first}@${lanes}@${iconLayout ? "icons" : "grid"}@${showNotes ? "n" : "0"}` : index;
+  }, [ids, lanes, iconLayout, showNotes]);
   const [measured] = useState(createMeasuredSizes);
   const measureRow = useMemo(() => measured.wrap<HTMLDivElement, HTMLElement>(measureGridRow), [measured]);
   const virtualizer = useVirtualizer({

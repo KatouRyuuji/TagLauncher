@@ -25,6 +25,7 @@
     DeleteRegKey HKCU "Software\Classes\*\shell\TagLauncher.Collect"
     DeleteRegKey HKCU "Software\Classes\Directory\shell\TagLauncher.Collect"
     DeleteRegKey HKCU "Software\Classes\Directory\Background\shell\TagLauncher.Collect"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TagLauncher"
     SetShellVarContext current
     Delete "$APPDATA\Microsoft\Windows\SendTo\*TagLauncher*.lnk"
   ${EndIf}

@@ -19,6 +19,7 @@ import {
   Search,
   Settings2,
   Star,
+  StickyNote,
   Tags,
   TriangleAlert,
   X,
@@ -102,6 +103,9 @@ function CommandPaletteDialog({
 }: CommandPaletteProps) {
   const setOpen = useAppStore((state) => state.setCommandPaletteOpen);
   const setViewMode = useAppStore((state) => state.setViewMode);
+  const showNotes = useAppStore((state) => state.showNotes);
+  const setShowNotes = useAppStore((state) => state.setShowNotes);
+  const setNoteEditorItemId = useAppStore((state) => state.setNoteEditorItemId);
   const setShowFavorites = useAppStore((state) => state.setShowFavorites);
   const showFavorites = useAppStore((state) => state.showFavorites);
   const setShowRecent = useAppStore((state) => state.setShowRecent);
@@ -214,6 +218,12 @@ function CommandPaletteDialog({
     { id: "edit-tags", title: multiSelected ? "为选中项加入标签" : "管理选中项标签", hint: isMac ? "⌘+T" : "Ctrl+T", keywords: "tag 标签 打标 批量", icon: Tags, run: () => {
       if (!requestEditItemTags(selectedIdsRef.current)) showToast("先选中要打标的对象", "info");
     } },
+    { id: "toggle-notes", title: showNotes ? "隐藏备注" : "显示备注", hint: isMac ? "⌘+Shift+N" : "Ctrl+Shift+N", keywords: "note 备注 注释 显示 隐藏", icon: StickyNote, run: () => setShowNotes(!showNotes) },
+    { id: "edit-note", title: "查看 / 编辑选中项备注", hint: isMac ? "⌘+N" : "Ctrl+N", keywords: "note 备注 注释 查看 编辑", icon: StickyNote, run: () => {
+      const id = selectedIdsRef.current[selectedIdsRef.current.length - 1];
+      if (id != null) setNoteEditorItemId(id);
+      else showToast("先选中要查看或编辑备注的对象", "info");
+    } },
     { id: "shortcuts", title: "快捷键一览", hint: "?", keywords: "shortcut 快捷键 help", icon: Keyboard, run: () => setShortcutsHelpOpen(true) },
     { id: "about", title: "关于 TagLauncher", keywords: "about 关于 欢迎", icon: Info, run: onOpenAbout },
   ], [
@@ -225,9 +235,12 @@ function CommandPaletteDialog({
     onOpenSettings,
     onRefresh,
     onUndoBatchRename,
+    setNoteEditorItemId,
     setShowFavorites,
+    setShowNotes,
     setShowRecent,
     showFavorites,
+    showNotes,
     showRecent,
     setSortMode,
     setTagGraphOpen,
@@ -433,11 +446,7 @@ function CommandPaletteDialog({
             <X aria-hidden="true" size={16} strokeWidth={1.8} />
           </button>
         </div>
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--line-hairline)] bg-[var(--surface-recessed)] px-4 py-2">
-          <span className="instrument-label">命令 / 项目</span>
-          <span className="data-readout shrink-0 text-[length:calc(13px*var(--ui-font-scale,1))] text-[var(--text-faint)]">{rows.length}</span>
-        </div>
-        <div ref={listRef} className="max-h-[min(56vh,460px)] overflow-y-auto p-2">
+        <div ref={listRef} aria-label="命令 / 项目" className="max-h-[min(58vh,460px)] overflow-y-auto p-1.5">
           {rows.length === 0 && (
             <p className="px-3 py-6 text-center text-sm text-[var(--text-muted)]">没有匹配的命令或项目</p>
           )}
@@ -455,8 +464,8 @@ function CommandPaletteDialog({
                     setActive((prev) => (prev === index ? prev : index));
                   }}
                   onClick={() => runRow(row)}
-                  className={`flex min-h-10 w-full items-center gap-3 rounded-[var(--radius-sm)] border-l-2 px-3 py-2 text-left text-sm ${
-                    selected ? "row-selected border-transparent" : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className={`flex min-h-10 w-full items-center gap-3 rounded-[var(--radius-sm)] px-3 py-2 text-left text-sm ${
+                    selected ? "row-selected" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   }`}
                 >
                   <Icon aria-hidden="true" size={16} strokeWidth={1.8} className="shrink-0" />
@@ -475,8 +484,8 @@ function CommandPaletteDialog({
                   setActive((prev) => (prev === index ? prev : index));
                 }}
                 onClick={() => runRow(row)}
-                className={`flex min-h-12 w-full items-center gap-3 rounded-[var(--radius-sm)] border-l-2 px-3 py-2 text-left text-sm ${
-                  selected ? "row-selected border-transparent" : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className={`flex min-h-12 w-full items-center gap-3 rounded-[var(--radius-sm)] px-3 py-2 text-left text-sm ${
+                  selected ? "row-selected" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
                 title={row.item.path}
               >
@@ -492,11 +501,8 @@ function CommandPaletteDialog({
             );
           })}
         </div>
-        <div className="flex min-h-9 items-center justify-between border-t border-[var(--line-hairline)] bg-[var(--bg-surface)] px-4 text-[length:calc(13px*var(--ui-font-scale,1))] text-[var(--text-faint)]">
-          <span className="flex items-center gap-2">
-            <span className="flex items-center gap-2"><span className="status-led" aria-hidden="true" />命令索引就绪</span>
-            <span className="hidden sm:inline">↑↓ 选择 · Enter 执行 · Esc 关闭</span>
-          </span>
+        <div className="flex min-h-8 items-center justify-between border-t border-[var(--line-hairline)] px-4 text-[length:calc(12px*var(--ui-font-scale,1))] text-[var(--text-faint)]">
+          <span>↑↓ 选择 · Enter 执行 · Esc 关闭</span>
           <span className="data-readout">{matchedCommands.length} 命令 · {matchedItems.length} 项目</span>
         </div>
       </div>

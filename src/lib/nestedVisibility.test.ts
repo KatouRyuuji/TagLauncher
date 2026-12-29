@@ -97,30 +97,35 @@ test("库内浏览只展示当前层，搜索时退出目录层以便命中隐�
   assert.equal(searching, null);
 });
 
-test("有库内后代的文件夹进入逐级浏览；隐藏文件导航到所在目录", () => {
-  const items = [folder, nestedDir, hidden, loose];
+test("文件夹进入逐级浏览；普通文件（含 hide_from_all）一律返回 null 直接启动", () => {
+  const nestedChild = { id: 6, name: "b.txt", path: "D:\\Lib\\Folder\\Sub\\b.txt", type: "text" as const, hide_from_all: true };
+  const standaloneFolder = { id: 7, name: "Standalone", path: "D:\\Standalone", type: "folder" as const, hide_from_all: false };
+  const items = [folder, nestedDir, nestedChild, hidden, loose, standaloneFolder];
   assert.equal(hasLibraryDescendants(folder.path, items, folder.id), true);
   assert.deepEqual(browseTargetForItem(folder, items), { root: "D:\\Lib\\Folder", dir: null });
-  assert.deepEqual(browseTargetForItem(hidden, items), {
+  assert.deepEqual(browseTargetForItem(nestedDir, items), {
     root: "D:\\Lib\\Folder",
-    dir: "D:\\Lib\\Folder",
+    dir: "D:\\Lib\\Folder\\Sub",
   });
+  assert.equal(browseTargetForItem(hidden, items), null);
+  assert.equal(browseTargetForItem(nestedChild, items), null);
   assert.equal(browseTargetForItem(loose, items), null);
+  assert.equal(browseTargetForItem(standaloneFolder, items), null);
 });
 
 test("最近可见根取最长前缀，不把其他柜的路径当根", () => {
   assert.equal(nearestBrowseRoot(hidden.path, [folder, nestedDir, loose]), "D:\\Lib\\Folder");
 });
 
-test("contents 没有可见投放根时，搜索仍能落到已入库的中间目录并逐级列出", () => {
+test("contents 没有可见投放根时，中间目录可逐级列出，其下文件直接启动", () => {
   const hiddenRoot = { id: 20, name: "Docs", path: "D:\\Lib\\Docs", type: "folder" as const, hide_from_all: true };
   const hiddenSub = { id: 21, name: "Sub", path: "D:\\Lib\\Docs\\Sub", type: "folder" as const, hide_from_all: true };
   const deepFile = { id: 22, name: "a.txt", path: "D:\\Lib\\Docs\\Sub\\a.txt", type: "text" as const, hide_from_all: true };
   const library = [hiddenRoot, hiddenSub, deepFile];
   assert.deepEqual(applyNestedVisibility(library, false).map((item) => item.id), []);
-  const target = browseTargetForItem(deepFile, library);
-  assert.ok(target);
-  assert.equal(target.dir, "D:\\Lib\\Docs\\Sub");
+  assert.equal(browseTargetForItem(deepFile, library), null);
+  const target = browseTargetForItem(hiddenSub, library);
+  assert.deepEqual(target, { root: "D:\\Lib\\Docs\\Sub", dir: null });
   const layer = itemsInDir(library, target.dir ?? target.root);
   assert.deepEqual(layer.map((item) => item.id), [22]);
   const parentLayer = itemsInDir(library, "D:\\Lib\\Docs");

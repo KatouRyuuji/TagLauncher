@@ -43,9 +43,15 @@ export interface CollectChoice {
 }
 
 export const FOLDER_MODE_LABELS: Record<FolderMode, string> = {
-  folder: "只加文件夹本身",
-  contents: "展开夹内文件（不铺满总览）",
-  both: "文件夹和夹内文件（夹内不铺满总览）",
+  folder: "只加入文件夹",
+  contents: "只加入里面的文件",
+  both: "两者都加入",
+};
+
+export const FOLDER_MODE_HINTS: Record<FolderMode, string> = {
+  folder: "只登记文件夹本身，不扫描里面的文件",
+  contents: "递归收入夹内文件，默认不铺满全部项目总览",
+  both: "文件夹与夹内文件都入库，夹内文件默认不铺满总览",
 };
 
 export function readFolderMode(storage: Pick<Storage, "getItem"> | null = safeStorage()): FolderMode {

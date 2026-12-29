@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { open as shellOpen } from "@tauri-apps/plugin-shell";
 import {
   ArrowRight,
@@ -45,10 +45,13 @@ const STEPS: FeatureEntry[] = [
 export function WelcomeModal({ open, onClose }: WelcomeModalProps) {
   const [hideNextTime, setHideNextTime] = useState(false);
   const [appVersion, setAppVersion] = useState<string>("");
-  const trapRef = useFocusTrap<HTMLElement>({ active: open });
+  const startButtonRef = useRef<HTMLButtonElement>(null);
+  const trapRef = useFocusTrap<HTMLElement>({ active: open, autoFocus: false });
 
   useEffect(() => {
-    if (open) setHideNextTime(false);
+    if (!open) return;
+    setHideNextTime(false);
+    startButtonRef.current?.focus();
   }, [open]);
 
   useEffect(() => {
@@ -115,7 +118,7 @@ export function WelcomeModal({ open, onClose }: WelcomeModalProps) {
             <button
               type="button"
               onClick={() => onClose(hideNextTime)}
-              className="flex h-8 w-8 items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-faint)] transition-colors hover:text-[var(--text-primary)]"
+              className="icon-button h-8 w-8 text-[var(--text-faint)]"
               title="关闭欢迎页"
               aria-label="关闭欢迎页"
             >
@@ -170,7 +173,7 @@ export function WelcomeModal({ open, onClose }: WelcomeModalProps) {
           </details>
         </div>
 
-        <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[var(--line-hairline)] bg-[var(--bg-surface)] px-4 py-3 sm:px-6">
+        <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 px-5 pt-1 pb-6 sm:px-8">
           <button
             type="button"
             onClick={() => setHideNextTime((value) => !value)}
@@ -183,6 +186,7 @@ export function WelcomeModal({ open, onClose }: WelcomeModalProps) {
             下次不再显示
           </button>
           <button
+            ref={startButtonRef}
             type="button"
             onClick={() => onClose(hideNextTime)}
             className="action-button action-button-primary"

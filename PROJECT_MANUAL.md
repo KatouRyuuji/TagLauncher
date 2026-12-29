@@ -325,12 +325,12 @@ items_fts (FTS5 虚拟表，自动同步 items 的 name/path)
 | `view_query` | args: ViewQueryArgs | {ids, browseDir, libraryTotal} | 主窗视图：范围（全部/收藏/最近/文件柜/标签组/目录浏览）+ 搜索 + 类型/丢失筛选 + 排序（含冻结顺序）全在 Rust，返回该视图全部有序 ID |
 | `library_stats` | tag_groups | LibraryStats | 侧栏/图谱计数：库内总数、收藏/最近/未打标、每个标签组（自身∪后代）的对象数、失效对象 ID |
 | `view_typeahead` | args, text | Option\<i64\> | 视图内名称跳转：先前缀后子串，返回第一个命中 ID |
-| `browse_target` | id | {root, dir} | 打开文件夹/隐藏对象时的逐级浏览落点 |
+| `browse_target` | id | {root, dir} | 打开文件夹时的逐级浏览落点（普通文件一律返回 null 直接启动） |
 | `quick_search` | query, mode?, hide_missing?, limit? | {total, indexed, items} | 快速窗：同一索引，只回传前 limit（默认 50）条对象 |
 | `search_warm` / `search_index_stats` | — | IndexStats | 预建索引 / 读取索引统计（条目数、构建次数与耗时、估算内存） |
-| `launch_item` | id: i64 | () | 启动项目（`ShellExecuteW` "open" 动词，不经 cmd.exe，防 shell 元字符注入） |
-| `open_in_explorer` | path: String | () | 在资源管理器中打开 |
-| `open_object_path` | path: String | () | 用默认程序打开文件夹预览中的文件（`ShellExecuteW`）；路径须位于库内文件夹对象之下，含 `.` / `..` 段一律拒绝 |
+| `launch_item` | id: i64 | () | 启动项目（Windows 在 STA COM 下经 `ShellExecuteExW` 默认动词打开，失败回退 `"open"`，不经 cmd.exe，防 shell 元字符注入） |
+| `open_in_explorer` | path: String | () | 在资源管理器中打开目录，或在所在目录中定位并选中文件（Windows 经 STA COM `SHOpenFolderAndSelectItems`） |
+| `open_object_path` | path: String | () | 用默认程序打开文件夹预览中的文件（与 `launch_item` 共用系统打开链路）；路径须位于库内文件夹对象之下，含 `.` / `..` 段一律拒绝 |
 | `read_synonyms` | - | Vec\<Vec\<String\>\> | 读取同义词字典 |
 | `get_cabinets` | - | Vec\<Cabinet\> | 获取所有文件柜；关联柜附 `folder_state`（`ok` / `offline` 所在盘不可用 / `missing` 文件夹不存在），在锁外探测 |
 | `add_cabinet` | name, color | Cabinet | 新建文件柜 |
@@ -385,7 +385,7 @@ items_fts (FTS5 虚拟表，自动同步 items 的 name/path)
 - 通知分两路：ID/代/写入变化换视图快照（工作台重渲染）；页数据到达只通知列表组件（`subscribeData`），落在可视区间外的预取到达不通知。
 - 占位与未测量行按已加载行的真实行高估算（`useLoadedRowHeight`），页到达时行高不变，避免 ResizeObserver 回调里连带挂载新行。
 - 计数不取对象：侧栏/图谱用 `library_stats`；失效对象只在审阅对话框打开时按 `missingIds` 取齐。
-- 命令面板对象结果：同一 `view_query`（面板范围）+ 前 8 条 `get_items_by_ids`；typeahead 走 `view_typeahead`；打开文件夹/隐藏对象的浏览落点走 `browse_target`。
+- 命令面板对象结果：同一 `view_query`（面板范围）+ 前 8 条 `get_items_by_ids`；typeahead 走 `view_typeahead`；打开文件夹的浏览落点走 `browse_target`。
 - 测量：E2E `E-PERF-MAIN-MEM`（`e2e/tests/ui/test_main_perf.py`）记录分进程内存、JS 堆、首屏、跳转滚动（含每次跳转的取页起点与往返），阈值依据见该文件说明。
 
 索引在首屏后 `search_warm` 预建（含后台线程构建 `ArenaAccel` 零碎片倒排加速表）；`data_sync` 检测到外部或跨连接变更时**先**调用 `refresh_if_built_db` 在锁外完成增量快照发布，**再**广播 `data-changed`，使各窗口随后的查询零等待直接命中新快照。拼音由 `pinyin.rs` 移植 pinyin-pro 的分词与多音字规则，字典 `pinyin_data.txt` 由 `scripts/search-corpus/export-pinyin-data.mjs` 从 pinyin-pro 导出；`src-tauri/tests/fixtures/search_corpus.json` 是旧 TS 实现生成的逐查询对照语料（`corpus_tests.rs`）。
@@ -656,7 +656,7 @@ npm run test:migrate      # 真实 exe 的数据目录迁移与自愈场景
 
 ### 安全
 
-- **对象启动经 `ShellExecuteW`（"open" 动词），不经 `cmd.exe`**：从根上杜绝路径中 `&` / `^` / `(` 等 shell 元字符导致的命令注入（旧实现 `cmd /C start "" <path>` 对无空格路径不加引号，会把这些字符当命令分隔符）。见 `services/launch_service.rs`。
+- **对象启动在 STA COM 下经 `ShellExecuteExW`（优先默认动词、失败回退 `"open"`），不经 `cmd.exe`**：从根上杜绝路径中 `&` / `^` / `(` 等 shell 元字符导致的命令注入，同时兼容 Windows 10/11 依赖 STA COM 或自定义默认动词的文件关联。见 `services/launch_service.rs`。
 - **AI 密钥最小暴露面**：明文密钥只存后端 `app_meta`，`ai_get_config` 不下发明文（仅回传 `hasApiKey`）；鉴权发送 `x-api-key` 与 `Authorization: Bearer`（兼容官方 Anthropic 与 AUTH_TOKEN 风格网关）；`ai.base_url` 强制 https（本机 `localhost` 除外），重定向不跟随；**导出 `export_data` 自动剔除 `ai.*` 密钥并 VACUUM 重写**，本机备份 / 迁移则保留密钥以支持完整恢复。
 - **Mod `net.fetch` SSRF 防御**：自定义 DNS 解析器（`SsrfGuardResolver`）在解析层拦截环回 / 私网 / 链路本地 / 保留地址，fail-closed，重定向每一跳重新校验；仅 http/https、默认 30s（上限 120s）超时、10MB 体积上限。见 `commands/net_commands.rs`。
 - **WebView CSP**：`tauri.conf.json` 配置 `csp` / `devCsp`（`default-src 'self'`、`connect-src` 限本机 IPC/asset、`object-src 'none'`、`frame-src 'none'` 等），收敛脚本 / 网络 / 框架来源，作为纵深防御。

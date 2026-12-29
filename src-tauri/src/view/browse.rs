@@ -166,6 +166,7 @@ pub fn browse_target(
 }
 
 /// 零克隆引用版 `browse_target`：直接在 `SearchIndex` 只读快照上完成判定。
+/// 只有未失效的文件夹才会进入库内逐级浏览；普通文件（含 `hide_from_all`）一律返回 `None` 直接启动。
 pub fn browse_target_ref<'a, I, F>(
     item: PathRef<'a>,
     is_missing: bool,
@@ -175,25 +176,21 @@ where
     I: Iterator<Item = PathRef<'a>>,
     F: Fn() -> I,
 {
-    if is_missing {
+    if is_missing || !item.is_folder {
         return None;
-    }
-    if item.is_folder && has_library_descendants_iter(item.path, Some(item.id), make_iter()) {
-        return Some(BrowseTarget {
-            root: normalize_dir(item.path),
-            dir: None,
-        });
     }
     if item.hide_from_all {
         let root = nearest_browse_root_with(item.path, &make_iter);
-        let dir = if item.is_folder {
-            normalize_dir(item.path)
-        } else {
-            parent_dir(item.path)
-        };
+        let dir = normalize_dir(item.path);
         return Some(BrowseTarget {
+            dir: (!dir.is_empty() && !dir_equals(&root, &dir)).then_some(dir),
             root,
-            dir: if dir.is_empty() { None } else { Some(dir) },
+        });
+    }
+    if has_library_descendants_iter(item.path, Some(item.id), make_iter()) {
+        return Some(BrowseTarget {
+            root: normalize_dir(item.path),
+            dir: None,
         });
     }
     None
@@ -214,16 +211,20 @@ mod tests {
 
     // 与 nestedVisibility.test.ts 的同名用例对应
     #[test]
-    fn folder_with_descendants_and_hidden_file() {
+    fn folder_enters_browse_and_files_launch_directly() {
         let hidden = e(2, "D:\\Lib\\Folder\\a.txt", false, true);
         let folder = e(1, "D:\\Lib\\Folder", true, false);
         let nested = e(3, "D:\\Lib\\Folder\\Sub", true, true);
+        let nested_child = e(4, "D:\\Lib\\Folder\\Sub\\b.txt", false, true);
         let loose = e(5, "D:\\loose.exe", false, false);
+        let standalone_folder = e(6, "D:\\Standalone", true, false);
         let items = vec![
             folder.clone(),
             nested.clone(),
+            nested_child.clone(),
             hidden.clone(),
             loose.clone(),
+            standalone_folder.clone(),
         ];
         assert!(has_library_descendants(&folder.path, &items, Some(1)));
         assert_eq!(
@@ -233,14 +234,20 @@ mod tests {
                 dir: None
             })
         );
+        // 隐藏子目录保留最近可见根，便于面包屑逐级返回
         assert_eq!(
-            browse_target(&hidden, false, &items),
+            browse_target(&nested, false, &items),
             Some(BrowseTarget {
                 root: "D:\\Lib\\Folder".into(),
-                dir: Some("D:\\Lib\\Folder".into())
+                dir: Some("D:\\Lib\\Folder\\Sub".into())
             })
         );
+        // 普通文件（即使 hide_from_all = true）不劫持为目录浏览，一律直接启动
+        assert_eq!(browse_target(&hidden, false, &items), None);
+        assert_eq!(browse_target(&nested_child, false, &items), None);
         assert_eq!(browse_target(&loose, false, &items), None);
+        // 无库内后代的普通文件夹直接用资源管理器打开
+        assert_eq!(browse_target(&standalone_folder, false, &items), None);
         assert_eq!(browse_target(&folder, true, &items), None);
         assert_eq!(
             nearest_browse_root(&hidden.path, &[folder, nested, loose]),
@@ -249,13 +256,17 @@ mod tests {
     }
 
     #[test]
-    fn hidden_root_falls_back_to_deepest_folder() {
+    fn hidden_root_folder_falls_back_to_self_and_file_launches() {
         let root = e(20, "D:\\Lib\\Docs", true, true);
         let sub = e(21, "D:\\Lib\\Docs\\Sub", true, true);
         let deep = e(22, "D:\\Lib\\Docs\\Sub\\a.txt", false, true);
-        let items = vec![root, sub, deep.clone()];
-        let t = browse_target(&deep, false, &items).unwrap();
-        assert_eq!(t.dir.as_deref(), Some("D:\\Lib\\Docs\\Sub"));
+        let items = vec![root.clone(), sub.clone(), deep.clone()];
+        assert_eq!(browse_target(&deep, false, &items), None);
+        let t = browse_target(&sub, false, &items).unwrap();
         assert_eq!(t.root, "D:\\Lib\\Docs\\Sub");
+        assert_eq!(t.dir, None);
+        let rt = browse_target(&root, false, &items).unwrap();
+        assert_eq!(rt.root, "D:\\Lib\\Docs");
+        assert_eq!(rt.dir, None);
     }
 }

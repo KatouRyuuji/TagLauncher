@@ -251,7 +251,7 @@ export function BatchRenameDialog({ items: initialItems, itemsSettled = true, it
                     disabled={busy}
                     spellCheck={false}
                     onChange={(event) => setFind(event.target.value)}
-                    className="input-frame w-full rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-sm"
+                    className="input-frame w-full rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-sm outline-none"
                   />
                   <input
                     aria-label="替换为"
@@ -260,7 +260,7 @@ export function BatchRenameDialog({ items: initialItems, itemsSettled = true, it
                     disabled={busy}
                     spellCheck={false}
                     onChange={(event) => setReplace(event.target.value)}
-                    className="input-frame w-full rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-sm"
+                    className="input-frame w-full rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-sm outline-none"
                   />
                   <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text-faint)]">
                     <input type="checkbox" checked={regex} disabled={busy} onChange={(event) => setRegex(event.target.checked)} className="h-3.5 w-3.5 accent-[var(--accent-primary)]" />
@@ -280,7 +280,7 @@ export function BatchRenameDialog({ items: initialItems, itemsSettled = true, it
                     disabled={busy}
                     spellCheck={false}
                     onChange={(event) => setTemplate(event.target.value)}
-                    className="input-frame w-full rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-sm"
+                    className="input-frame w-full rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-sm outline-none"
                   />
                   <label className="flex items-center gap-1 text-xs text-[var(--text-faint)]">
                     起始
@@ -290,7 +290,7 @@ export function BatchRenameDialog({ items: initialItems, itemsSettled = true, it
                       value={start}
                       disabled={busy}
                       onChange={(event) => setStart(Number(event.target.value))}
-                      className="input-frame w-16 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1.5 text-sm"
+                      className="input-frame w-16 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1.5 text-sm outline-none"
                     />
                   </label>
                   <label className="flex items-center gap-1 text-xs text-[var(--text-faint)]">
@@ -303,7 +303,7 @@ export function BatchRenameDialog({ items: initialItems, itemsSettled = true, it
                       value={pad}
                       disabled={busy}
                       onChange={(event) => setPad(Number(event.target.value))}
-                      className="input-frame w-16 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1.5 text-sm"
+                      className="input-frame w-16 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1.5 text-sm outline-none"
                     />
                   </label>
                   <p className="sm:col-span-3 text-xs text-[var(--text-faint)]">{"{name}"} 为原主文件名，{"{n}"} 为序号（按当前显示顺序）</p>

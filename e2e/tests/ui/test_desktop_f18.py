@@ -53,16 +53,21 @@ def test_defaults_grab_nothing(app, sandbox):
     assert [h["action"] for h in s["hotkeys"]] == ["toggle_main", "open_quick", "collect_selection"], s
     assert all(h["accelerator"] is None and h["error"] is None for h in s["hotkeys"]), s
     assert s["closeAction"] == "exit" and s["ignoreFullscreen"] is True and s["launchMode"] == "show", s
+    assert s["minimizeToTray"] is False and s["autostartSupported"] is True, s
+    assert isinstance(s["autostart"], bool), s
     assert s["trayActive"] is False, "默认不建托盘"
     assert dbh.meta(sandbox.db_path, "hotkey.toggle_main") in (None, "")
+    assert dbh.meta(sandbox.db_path, "desktop.minimize_to_tray") in (None, "")
     # 通用 set_setting 不能绕过专用通道
     for key in ("hotkey.toggle_main", "hotkey.open_quick", "hotkey.collect_selection", "desktop.close_action",
-                "hotkey.ignore_fullscreen"):
+                "desktop.minimize_to_tray", "hotkey.ignore_fullscreen"):
         assert app.invoke_error("set_setting", {"key": key, "value": "x"}), key
     assert "未知的快捷键动作" in (app.invoke_error("set_hotkey", {"action": "quick_search", "shortcut": "Ctrl+Alt+KeyQ"}) or "")
     dlg = app.open_settings("桌面驻留")
     assert dlg.get_by_test_id("hotkey-value-toggle_main").inner_text() == "未启用"
     assert dlg.get_by_role("radio", name="退出程序").get_attribute("aria-checked") == "true"
+    assert dlg.get_by_role("switch", name="最小化窗口时隐藏到托盘").get_attribute("aria-checked") == "false"
+    assert dlg.get_by_role("switch", name="开机自动启动（后台静默）").is_visible()
     assert dlg.get_by_role("switch", name="全屏时忽略全局快捷键").get_attribute("aria-checked") == "true"
     dlg.get_by_role("switch", name="全屏时忽略全局快捷键").click()
     wait_until(lambda: desktop(app)["ignoreFullscreen"] is False, 5)
@@ -138,3 +143,28 @@ def test_background_launch_keeps_main_window_hidden(app_factory, sandbox):
     hwnd = win32.main_window(app.proc.pid, timeout=10, visible=False)
     assert not win32.is_visible(hwnd), "后台启动不应显示主窗"
     assert app.proc.poll() is None
+
+
+@pytest.mark.case("E-DSK-06")
+def test_minimize_to_tray_hides_and_persists(app, sandbox):
+    """开启「最小化窗口时隐藏到托盘」：自动建托盘、重启保留、点最小化隐藏主窗不退出进程。"""
+    app.close_welcome(3000)
+    dlg = app.open_settings("桌面驻留")
+    sw = dlg.get_by_role("switch", name="最小化窗口时隐藏到托盘")
+    sw.scroll_into_view_if_needed()
+    sw.click()
+    wait_until(lambda: desktop(app)["minimizeToTray"] is True and desktop(app)["trayActive"] is True, 5)
+    assert dbh.meta(sandbox.db_path, "desktop.minimize_to_tray") == "1"
+
+    app.restart()
+    wait_until(lambda: desktop(app)["minimizeToTray"] is True and desktop(app)["trayActive"] is True, 10, lambda: desktop(app))
+    hwnd = win32.main_window(app.proc.pid)
+    app.page.get_by_role("button", name="最小化", exact=True).click()
+    wait_until(lambda: not win32.is_visible(hwnd), 8, "最小化到托盘模式应隐藏主窗而非滞留任务栏")
+    time.sleep(1.0)
+    assert app.proc.poll() is None, "最小化到托盘不应退出进程"
+
+    s = app.invoke("set_minimize_to_tray", {"enabled": False})
+    assert s["minimizeToTray"] is False and s["trayActive"] is False, s
+    assert dbh.meta(sandbox.db_path, "desktop.minimize_to_tray") == "0"
+    assert app.js_errors() == []

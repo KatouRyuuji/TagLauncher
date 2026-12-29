@@ -93,7 +93,7 @@ export function UpdateSettingsSection() {
             type="button"
             onClick={() => void handleCheck()}
             disabled={checking}
-            className="action-button action-button-primary px-4 text-xs disabled:opacity-50"
+            className={`${result?.hasUpdate ? "action-button" : "action-button action-button-primary"} px-4 text-xs disabled:opacity-50`}
           >
             {checking ? "检查中…" : "检查更新"}
           </button>

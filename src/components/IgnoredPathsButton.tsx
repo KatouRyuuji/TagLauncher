@@ -104,7 +104,7 @@ function IgnoredPathsDialog({ paths, onClose }: { paths: string[]; onClose: () =
           <p className="mt-2 text-sm leading-6 text-[var(--text-secondary)]">
             这些文件或文件夹不再自动导入。恢复追踪后，监视会把它们重新导入库里。
           </p>
-          <ul className="mt-4 max-h-[50vh] space-y-0.5 overflow-y-auto rounded-[var(--radius-md)] border border-[var(--line-hairline)] bg-[var(--surface-recessed)] p-1.5">
+          <ul className="mt-4 max-h-[50vh] space-y-0.5 overflow-y-auto rounded-[var(--radius-md)] bg-[var(--surface-recessed)] p-1.5">
             {paths.length > 1 && (
               <li>
                 <CheckRow
@@ -149,7 +149,7 @@ function CheckRow({ checked, label, title, onClick }: { checked: boolean; label:
       onClick={onClick}
       className="flex w-full min-w-0 items-center gap-2 rounded-[var(--radius-sm)] px-2 py-1 text-left text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
     >
-      <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border border-[var(--border-default)] bg-[var(--bg-input)]">
+      <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)]">
         {checked && <Check aria-hidden="true" size={12} strokeWidth={2} className="text-[var(--accent-primary)]" />}
       </span>
       <span className="truncate">{label}</span>

@@ -14,7 +14,7 @@ import { useAppStore } from "../stores/appStore";
 import { useModItemSlots } from "../hooks/useModItemSlots";
 import { useSlotContainer, type ItemCardProps, type ItemHostUiState } from "./ItemCard";
 import { SearchHighlightText } from "./SearchHighlightText";
-import { ItemNoteIcon } from "./ItemNoteIcon";
+import { ItemNoteIcon, ItemNoteSnippet } from "./ItemNoteIcon";
 
 /** 表头、数据行与骨架共同消费同一列模板，避免列宽漂移。
  *  名称列下限 160px、标签列下限 180px：长路径用中段折叠，不把标签列挤成只剩「+」。 */
@@ -55,7 +55,8 @@ function ItemRowBody({
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
   const [showTagEditor, setShowTagEditor] = useState(false);
 
-  const { searchQuery, listDensity, showRecent, modSlots } = ui;
+  const { searchQuery, listDensity, showRecent, showNotes, modSlots } = ui;
+  const openNoteEditor = () => useAppStore.getState().setNoteEditorItemId(item.id);
   const headerSlotRef = useSlotContainer(modSlots.header, item);
   const actionsSlotRef = useSlotContainer(modSlots.actions, item);
   const footerSlotRef = useSlotContainer(modSlots.footer, item);
@@ -89,7 +90,7 @@ function ItemRowBody({
   const handleRowBodyPointerDown = (event: React.PointerEvent<HTMLElement>) => {
     const target = event.target;
     if (!(target instanceof Element)) return;
-    if (target.closest("button,a,input,select,textarea,kbd,[role='button'],[data-tag-drag],[data-item-drag]")) return;
+    if (target.closest("button,a,input,select,textarea,kbd,[role='button'],[data-tag-drag],[data-item-drag],[data-note-action]")) return;
     handleItemHandlePointerDown(event);
   };
 
@@ -102,13 +103,14 @@ function ItemRowBody({
       <div
         data-drop-tag-item-id={item.id}
         data-selectable-item-id={item.id}
+        data-selected={selected ? "true" : "false"}
         role="listitem"
         style={{ minHeight: rowHeight, gridTemplateColumns: ITEM_LIST_GRID_TEMPLATE }}
         className={`item-row-render-scope item-focus-ring group grid items-center gap-3 border-b border-transparent px-4 ${compact ? "py-1.5" : "py-2"} ${
           tagDragOver
-            ? "bg-[var(--accent-primary-bg-light)] shadow-[inset_3px_0_0_var(--accent-primary)]"
+            ? "bg-[var(--accent-primary-bg-light)]"
             : selected
-            ? "bg-[var(--accent-primary-bg)] shadow-[inset_3px_0_0_var(--accent-primary)]"
+            ? "bg-[var(--accent-primary-bg)]"
             : "hover:bg-[var(--bg-hover)]"
         }`}
         onPointerDown={handleRowBodyPointerDown}
@@ -140,7 +142,7 @@ function ItemRowBody({
               <span className="truncate">
                 <SearchHighlightText text={itemDisplayName(item)} query={searchQuery} />
               </span>
-              <ItemNoteIcon note={item.note} />
+              <ItemNoteIcon note={item.note} onClick={openNoteEditor} />
               {item.is_missing && (
                 <span
                   className="inline-flex shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border border-[color-mix(in_srgb,var(--color-warning)_65%,transparent)] bg-[var(--status-warning-bg)] px-1 py-0.5 text-[length:calc(13px*var(--ui-font-scale,1))] font-semibold leading-none text-[var(--color-warning-ink)]"
@@ -161,6 +163,14 @@ function ItemRowBody({
               <p className={`mt-0.5 truncate text-[length:calc(12px*var(--ui-font-scale,1))] leading-4 ${item.is_missing && lastUsedText === "" ? "text-[var(--color-warning-ink)]" : "text-[var(--text-faint)]"}`}>
                 {lastUsedText !== "" ? `上次使用 ${lastUsedText}` : "失效 · 可找回"}
               </p>
+            )}
+            {showNotes && item.note && (
+              <ItemNoteSnippet
+                note={item.note}
+                query={searchQuery}
+                lines={1}
+                className="mt-1"
+              />
             )}
           </div>
         </div>
@@ -238,11 +248,12 @@ function ItemRowStandalone(props: ItemCardProps) {
   const cardSizeScale = useAppStore((state) => state.cardSizeScale);
   const listDensity = useAppStore((state) => state.listDensity);
   const showRecent = useAppStore((state) => state.showRecent);
+  const showNotes = useAppStore((state) => state.showNotes);
   const modSlots = useModItemSlots();
   return (
     <ItemRowBody
       {...props}
-      ui={{ searchQuery, iconSizeScale, cardSizeScale, listDensity, showRecent, modSlots }}
+      ui={{ searchQuery, iconSizeScale, cardSizeScale, listDensity, showRecent, showNotes, modSlots }}
     />
   );
 }

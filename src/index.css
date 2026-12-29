@@ -45,12 +45,12 @@
     --shadow-md: 0 2px 4px rgb(26 31 36 / 0.07), 0 12px 32px rgb(26 31 36 / 0.08);
     --shadow-lg: 0 2px 6px rgb(26 31 36 / 0.08), 0 16px 40px rgb(26 31 36 / 0.1);
     --shadow-lift: 0 2px 4px -2px color-mix(in srgb, var(--text-primary) 10%, transparent), 0 12px 28px -14px color-mix(in srgb, var(--text-primary) 16%, transparent);
-    --shadow-overlay: 0 2px 4px -2px color-mix(in srgb, var(--text-primary) 10%, transparent), 0 12px 28px -14px color-mix(in srgb, var(--text-primary) 16%, transparent), inset 0 1px 0 rgb(255 255 255 / 0.86);
-    --shadow-dropdown: 0 2px 6px rgb(26 31 36 / 0.08), 0 16px 40px rgb(26 31 36 / 0.1), inset 0 1px 0 rgb(255 255 255 / 0.86);
-    --shadow-card: 0 2px 4px -2px color-mix(in srgb, var(--text-primary) 10%, transparent), 0 12px 28px -14px color-mix(in srgb, var(--text-primary) 16%, transparent), inset 0 1px 0 rgb(255 255 255 / 0.86);
+    --shadow-overlay: 0 2px 4px -2px color-mix(in srgb, var(--text-primary) 10%, transparent), 0 12px 28px -14px color-mix(in srgb, var(--text-primary) 16%, transparent);
+    --shadow-dropdown: 0 2px 6px rgb(26 31 36 / 0.08), 0 16px 40px rgb(26 31 36 / 0.1);
+    --shadow-card: 0 2px 4px -2px color-mix(in srgb, var(--text-primary) 10%, transparent), 0 12px 28px -14px color-mix(in srgb, var(--text-primary) 16%, transparent);
     --shadow-glow: none;
-    --shadow-well: inset 0 1px 1px rgb(26 31 36 / 0.04);
-    --shadow-focus: 0 0 0 3px color-mix(in srgb, var(--accent-primary) 18%, transparent);
+    --shadow-well: none;
+    --shadow-focus: none;
 
     --spacing-unit: 4px;
     --spacing-xs: 4px;
@@ -249,12 +249,21 @@
   }
 
   button:focus-visible,
-  input:focus-visible,
-  textarea:focus-visible,
-  select:focus-visible,
-  [role="button"]:focus-visible {
-    outline: 2px solid var(--color-focus-ring);
+  [role="button"]:focus-visible,
+  summary:focus-visible {
+    outline: 1.5px solid var(--color-focus-ring);
     outline-offset: 2px;
+  }
+
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: none;
+    border-color: var(--accent-signal);
+  }
+
+  input[type="range"]:focus-visible {
+    outline: none;
   }
 
   /* 滚动条：10px 细轨 + 3px 底色描边浮起 thumb，thumb 圆角随语言令牌（A 圆润 / B 硬朗） */
@@ -310,20 +319,17 @@ html.theme-switching * {
     align-items: flex-start;
     justify-content: space-between;
     flex-shrink: 0;
-    gap: 16px;
-    padding: 20px;
-    border-bottom: 1px solid var(--border-subtle);
+    gap: 12px;
+    padding: 20px 24px 8px;
   }
-  .dialog-body { min-width: 0; min-height: 0; overflow: auto; padding: 20px; }
+  .dialog-body { min-width: 0; min-height: 0; overflow: auto; padding: 8px 24px; }
   .dialog-footer {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     flex-shrink: 0;
     gap: 8px;
-    padding: 16px 20px;
-    border-top: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
+    padding: 12px 24px 20px;
   }
 
   .settings-content > div > .surface-card-soft {
@@ -345,6 +351,13 @@ html.theme-switching * {
 
   .theme-choice:hover {
     border-color: var(--border-medium);
+  }
+
+  .theme-choice:focus-visible,
+  .settings-toggle:focus-visible,
+  .radio-card:focus-visible {
+    outline: none;
+    border-color: var(--color-focus-ring);
   }
 
   .theme-choice[aria-pressed="true"],
@@ -408,7 +421,7 @@ html.theme-switching * {
     background: var(--bg-surface);
   }
   .settings-range:focus-visible::-webkit-slider-thumb {
-    box-shadow: 0 0 0 4px var(--accent-primary-bg);
+    background: var(--accent-primary);
   }
 
   /* 状态栏尺寸滑杆：settings-range 的紧凑变体 */
@@ -434,7 +447,7 @@ html.theme-switching * {
     background: var(--bg-surface);
   }
   .zoom-range:focus-visible::-webkit-slider-thumb {
-    box-shadow: 0 0 0 3px var(--accent-primary-bg);
+    background: var(--accent-primary);
   }
 
   .surface-card {
@@ -519,17 +532,24 @@ html.theme-switching * {
     background: color-mix(in srgb, var(--bg-hover) 70%, var(--bg-input));
   }
 
+  .icon-button:focus-visible {
+    outline: none;
+    color: var(--text-primary);
+    border-color: var(--color-focus-ring);
+  }
+
   .action-button {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
-    min-height: 40px;
+    gap: 6px;
+    min-height: 36px;
     padding: 0 14px;
     border: 1px solid transparent;
     border-radius: var(--radius-md);
     background: var(--surface-recessed);
     color: var(--text-secondary);
+    font-size: calc(13.5px * var(--ui-font-scale, 1));
     cursor: pointer;
     transition:
       background-color var(--transition-fast),
@@ -544,11 +564,25 @@ html.theme-switching * {
     background: color-mix(in srgb, var(--bg-hover) 70%, var(--bg-input));
   }
 
+  .action-button:focus-visible:not(:disabled) {
+    outline: none;
+    border-color: var(--color-focus-ring);
+    color: var(--text-primary);
+  }
+
   .action-button-primary {
     border-color: var(--accent-primary);
     background: var(--accent-primary);
     color: var(--text-invert);
     font-weight: var(--font-weight-semibold);
+  }
+
+  .action-button-primary:hover:not(:disabled),
+  .action-button-primary:focus-visible:not(:disabled) {
+    outline: none;
+    border-color: var(--accent-primary-hover);
+    background: var(--accent-primary-hover);
+    color: var(--text-invert);
   }
 
   /* disabled 与品牌色彻底脱钩：去饱和为灰底灰字，不与可用态只差明度 */
@@ -620,7 +654,7 @@ html.theme-switching * {
     color: var(--text-muted);
   }
   .item-tag:hover {
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tag-color) 22%, transparent);
+    border-color: color-mix(in srgb, var(--tag-color) 24%, transparent);
   }
   /* 添加标签入口：虚线弱化胶囊，与标签同尺寸但不与真实标签争夺注意力 */
   .item-tag-add {
@@ -635,6 +669,12 @@ html.theme-switching * {
     cursor: pointer;
   }
   .item-tag-add:hover {
+    border-color: var(--accent-primary);
+    color: var(--accent-primary);
+  }
+  .item-tag-add:focus-visible {
+    outline: none;
+    border-style: solid;
     border-color: var(--accent-primary);
     color: var(--accent-primary);
   }
@@ -654,22 +694,22 @@ html.theme-switching * {
   }
 
   .tag-pill:hover {
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tag-color) 22%, transparent);
+    border-color: color-mix(in srgb, var(--tag-color) 24%, transparent);
   }
 
-  .tag-pill[aria-pressed="true"] {
+  .tag-pill[aria-pressed="true"],
+  .tag-pill[aria-checked="true"] {
     border-color: var(--tag-ink);
   }
 
-  .action-button-primary:hover:not(:disabled) {
-    background: var(--accent-primary-hover);
-    border-color: var(--accent-primary-hover);
-    color: var(--text-invert);
+  .tag-pill[aria-pressed="true"]:focus-visible,
+  .tag-pill[aria-checked="true"]:focus-visible {
+    outline: none;
   }
 
-  /* 主钮 hover（A 纸面签名）：lift 影 + 36% 白顶唇；B 机械面不叠影 */
+  /* 主钮 hover（A 纸面）：单层抬升阴影 */
   :root[data-shape="a"] .action-button-primary:hover:not(:disabled) {
-    box-shadow: var(--shadow-lift), inset 0 1px 0 color-mix(in srgb, #fff 36%, var(--accent-primary));
+    box-shadow: var(--shadow-lift);
   }
 
   /* 按压行程：A 落纸 +1px / B 仪器 +2px（lang 层位移契约） */
@@ -697,9 +737,19 @@ html.theme-switching * {
     box-shadow: var(--shadow-md);
   }
 
-  /* 危险钮 hover（A）：实心反白 + lift 影 + 36% 白顶唇（与主钮同方） */
+  /* 危险钮 hover（A）：实心反白 + 单层抬升阴影 */
   :root[data-shape="a"] .action-button-danger:hover:not(:disabled) {
-    box-shadow: var(--shadow-lift), inset 0 1px 0 color-mix(in srgb, #fff 36%, var(--color-danger));
+    box-shadow: var(--shadow-lift);
+  }
+
+  .action-button-danger:focus-visible {
+    outline: none;
+    border-color: var(--color-danger-ink);
+  }
+
+  .graph-node-btn:focus-visible {
+    outline: none;
+    border-color: var(--color-focus-ring) !important;
   }
 
   .modal-surface {
@@ -762,10 +812,10 @@ html.theme-switching * {
     color: var(--text-faint);
   }
 
-  /* 容器 Tab 停点（roving focus）：活动项未挂载时网格/列表容器获焦的外圈 */
+  /* 容器 Tab 停点（roving focus）：滚动视口自身不画贴边外框，焦点仅在具体卡片/行/控件上表达 */
+  .selection-canvas-focusable:focus,
   .selection-canvas-focusable:focus-visible {
-    outline: 2px solid var(--color-focus-ring);
-    outline-offset: -2px;
+    outline: none;
   }
 
   /* 少结果（1–3 项）与满网格同一锚点：恒左对齐、同 padding/gap，卡片不随结果数漂移 */
@@ -890,10 +940,9 @@ html.theme-switching * {
   }
 
   .workbench-panel {
-    border: 1px solid var(--border-subtle);
+    border: 1px solid transparent;
     border-radius: var(--radius-lg);
     background: var(--surface-raised);
-    box-shadow: var(--shadow-card);
   }
 
   .instrument-label {
@@ -922,7 +971,7 @@ html.theme-switching * {
   }
 
   .settings-content > * {
-    width: min(100%, 920px);
+    width: min(100%, 720px);
     margin-inline: auto;
   }
 
@@ -955,22 +1004,12 @@ html.theme-switching * {
     height: 6px;
     border-radius: 50%;
     background: var(--color-success);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-success) 15%, transparent);
   }
 
   /* ------------------------------------------------------------------
      造型语言装饰签名（A 纸面 / B 仪表）
      data-shape / data-scheme 由 lib/theme.ts applyShapeLang 写入。
-     A 的顶唇已并入 shadow-card/shadow-dropdown/shadow-overlay 令牌
-     （themes/shapeLang.ts）；B 保留丝印字距、切角、倒角高光与双线内框。
      ------------------------------------------------------------------ */
-  :root[data-shape="b"] {
-    --bevel: inset 0 1px 0 color-mix(in srgb, #fff 40%, var(--bg-surface));
-    --frame: inset 0 0 0 1px var(--bg-surface), inset 0 0 0 2px var(--border-medium);
-  }
-  :root[data-shape="b"][data-scheme="dark"] {
-    --bevel: inset 0 1px 0 color-mix(in srgb, #fff 16%, var(--bg-surface));
-  }
   :root[data-shape="b"] .instrument-label,
   :root[data-shape="b"] .data-readout {
     letter-spacing: 0.16em;
@@ -978,10 +1017,6 @@ html.theme-switching * {
   /* B 切角 = 仅左上 4px */
   :root[data-shape="b"] .item-card-render-scope {
     clip-path: polygon(4px 0, 100% 0, 100% 100%, 0 100%, 0 4px);
-  }
-  :root[data-shape="b"] [data-region="sidebar"],
-  :root[data-shape="b"] [data-region="titlebar"] {
-    box-shadow: var(--bevel), var(--frame);
   }
 
   /* 快速预览四种主体（W3-E）：只加类，不改令牌 */
@@ -1097,10 +1132,8 @@ html.theme-switching * {
     flex-direction: column;
     gap: 12px;
     padding: 14px 16px;
-    border: 1px solid var(--line-hairline);
     border-radius: var(--radius-xl);
     background: var(--surface-raised);
-    box-shadow: var(--shadow-card);
   }
 
   .preview-audio-main {
@@ -1115,7 +1148,6 @@ html.theme-switching * {
     height: 72px;
     flex-shrink: 0;
     overflow: hidden;
-    border: 1px solid var(--line-hairline);
     border-radius: var(--radius-md);
     object-fit: cover;
   }
@@ -1190,6 +1222,14 @@ html.theme-switching * {
     background: var(--bg-surface);
   }
 
+  .preview-range:focus-visible::-webkit-slider-thumb {
+    background: var(--accent-primary);
+  }
+
+  .preview-range:focus-visible::-moz-range-thumb {
+    background: var(--accent-primary);
+  }
+
   .preview-timecode {
     font-family: var(--font-family-mono);
     font-variant-numeric: tabular-nums;
@@ -1246,45 +1286,42 @@ html.theme-switching * {
     font-family: var(--font-family-body);
   }
 
-  /* 输入配方（A 纸面 / B 仪表双语言契约）：
-     A 纸面：静息纸槽影（paper-well），焦点 = 边换 primary + 底换 ctl-hover
-     + 3px 18% 软环；B 仪表：强描边深槽、焦点只换
-     signal 通道色不加环。键盘焦点另有全局 :focus-visible outline 双保险。
-     必须在 utilities 层：压过宿主上的 shadow-none/border 等工具类 */
+  /* 输入配方：聚焦仅使用单层 1px 强调色描边，不叠加外圈发光阴影环或表单行容器外环 */
   :root[data-shape="a"] .input-frame {
     background: var(--bg-input);
-    box-shadow: var(--shadow-well);
   }
   :root[data-shape="b"] .input-frame {
     border-color: var(--border-medium);
   }
+  .input-frame:focus,
+  .input-frame:focus-within,
   :root[data-shape] .input-frame:focus,
   :root[data-shape] .input-frame:focus-within {
+    outline: none;
+    box-shadow: none;
     border-color: var(--accent-signal);
     background-color: var(--bg-input-hover);
   }
-  :root[data-shape="a"] .input-frame:focus,
-  :root[data-shape="a"] .input-frame:focus-within {
-    box-shadow: var(--shadow-focus);
-  }
-  /* 表单行容器外环：lang/a.css .field:focus-within = 4px 12% */
-  :root[data-shape="a"] .settings-field:focus-within {
-    border-radius: var(--radius-md);
-    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent-primary) 12%, transparent);
-  }
 
-  /* 错误输入（forms.css 契约）：danger-ink 文 + 危险浅染底 + 40% 描边；
-     focus 保持错误语义（边收 danger-ink，不再叠主色环） */
-  :root[data-shape] .input-frame.is-error {
+  /* 错误输入：danger-ink 文 + 危险浅染底 + 40% 描边；focus 仅收单层危险色描边 */
+  :root[data-shape] .input-frame.is-error,
+  :root[data-shape] .input-frame[aria-invalid="true"] {
     color: var(--color-danger-ink);
     background: var(--color-danger-bg);
     border-color: color-mix(in srgb, var(--color-danger) 40%, var(--bg-surface));
   }
+  .input-frame.is-error:focus,
+  .input-frame.is-error:focus-within,
+  .input-frame[aria-invalid="true"]:focus,
+  .input-frame[aria-invalid="true"]:focus-within,
   :root[data-shape] .input-frame.is-error:focus,
-  :root[data-shape] .input-frame.is-error:focus-within {
+  :root[data-shape] .input-frame.is-error:focus-within,
+  :root[data-shape] .input-frame[aria-invalid="true"]:focus,
+  :root[data-shape] .input-frame[aria-invalid="true"]:focus-within {
+    outline: none;
+    box-shadow: none;
     border-color: var(--color-danger-ink);
     background: var(--color-danger-bg);
-    box-shadow: var(--shadow-well);
   }
 
   /* A 语言不丝印：mono 大写仪器标签退棚为普通 UI 标签 */
@@ -1351,11 +1388,21 @@ html.theme-switching * {
     pointer-events: none;
   }
 
-  /* 可聚焦对象卡片/行的键盘焦点环：与全局 button/input 焦点环共用同一 token 色。
-     内缩 2px 避免被虚拟化滚动容器的 overflow 裁剪（行与行、卡片与容器边缘紧邻）。 */
-  .item-focus-ring:focus-visible {
-    outline: 2px solid var(--color-focus-ring);
-    outline-offset: -2px;
+  /* 可聚焦对象卡片/行的键盘焦点：
+     - 卡片直接复用自身 1px border 表达焦点，避免选中 border 与 focus outline 双层套框；
+     - 列表行已选中时由整行底色表达单一高亮，仅未选中获焦时绘制 1px 内缩框。 */
+  .item-card-render-scope.item-focus-ring:focus-visible {
+    outline: none;
+    border-color: var(--color-focus-ring);
+  }
+
+  .item-row-render-scope.item-focus-ring:focus-visible {
+    outline: 1px solid var(--color-focus-ring);
+    outline-offset: -1px;
+  }
+
+  .item-row-render-scope[data-selected="true"].item-focus-ring:focus-visible {
+    outline: none;
   }
 
   .drag-over-highlight {
@@ -1377,9 +1424,7 @@ html.theme-switching * {
     box-shadow: none;
   }
 
-  /* 选中行配方（菜单/命令面板/下拉一致；令牌值随造型语言分叉，
-     见 themes/ryuuji.ts 的 row-selected-* 组）：
-     A = 实心 primary + on-primary 字 + 顶唇；B = 15% 浅染 + 字重 600 */
+  /* 选中行配方（菜单/命令面板/下拉一致）：单层浅染底色 + 字重 600，无内阴影与单边亮线 */
   .row-selected {
     background: var(--row-selected-bg);
     color: var(--row-selected-fg);
@@ -1391,10 +1436,10 @@ html.theme-switching * {
     color: var(--row-selected-sub-fg);
   }
 
-  /* 实心选中行内的键帽：底/边收入行色体系，避免灰底压在主色上 */
+  /* 选中行内的键帽：保持无描边轻底色，与常规行键帽语言统一 */
   :root[data-shape] .row-selected .kbd {
-    background: transparent;
-    border-color: color-mix(in srgb, var(--row-selected-fg) 30%, transparent);
+    background: color-mix(in srgb, var(--row-selected-fg) 10%, transparent);
+    border-color: transparent;
     color: var(--row-selected-fg);
     box-shadow: none;
   }

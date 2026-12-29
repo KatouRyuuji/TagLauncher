@@ -847,6 +847,16 @@ export async function setCloseAction(action: CloseAction): Promise<DesktopSettin
   return invokeCmd("set_close_action", { action });
 }
 
+/** 最小化窗口时隐藏到托盘（不占任务栏） */
+export async function setMinimizeToTray(enabled: boolean): Promise<DesktopSettings> {
+  return invokeCmd("set_minimize_to_tray", { enabled });
+}
+
+/** 开关开机自启（后台静默驻托盘） */
+export async function setAutostart(enabled: boolean): Promise<DesktopSettings> {
+  return invokeCmd("set_autostart", { enabled });
+}
+
 export async function setHotkeyIgnoreFullscreen(enabled: boolean): Promise<DesktopSettings> {
   return invokeCmd("set_hotkey_ignore_fullscreen", { enabled });
 }

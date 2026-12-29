@@ -17,6 +17,7 @@ import {
   collectableCabinets,
   collectContext,
   describeChoice,
+  FOLDER_MODE_HINTS,
   FOLDER_MODE_LABELS,
   pathName,
   planCollect,
@@ -233,32 +234,38 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
 
   const count = session.paths.length;
   const hasFolders = (folders?.length ?? 0) > 0;
+  const folderSet = useMemo(() => new Set(folders ?? []), [folders]);
   const busy = step === "running" || step === "done";
+  const showFooter = Boolean(error || outcome || step === "running");
 
   return (
     <div className="quick-shell quick-collect" data-testid="quick-collect" data-session-id={session.id} ref={rootRef} tabIndex={-1} onKeyDown={onKeyDown}>
-      <div className="quick-collect-title" data-testid="collect-summary" data-count={count} data-invocations={session.invocations}>
-        收纳 {count} 项{hasFolders ? `（含 ${folders!.length} 个文件夹）` : ""}
-        {session.invocations > 1 && <span className="quick-collect-note">合并了 {session.invocations} 次右键调用</span>}
-      </div>
-      {(session.truncated || session.invalid > 0) && (
-        <div className="quick-collect-note" data-testid="collect-warning">
-          {session.truncated && "一次最多收纳 1000 项，其余已忽略。"}
-          {session.invalid > 0 && `${session.invalid} 个路径不存在或无效，已忽略。`}
+      <div className="quick-collect-header">
+        <div className="quick-collect-title" data-testid="collect-summary" data-count={count} data-invocations={session.invocations}>
+          收纳 {count} 项{hasFolders ? `（含 ${folders!.length} 个文件夹）` : ""}
+          {session.invocations > 1 && <span className="quick-collect-note">合并了 {session.invocations} 次右键调用</span>}
         </div>
-      )}
+        {(session.truncated || session.invalid > 0) && (
+          <div className="quick-collect-note" data-testid="collect-warning">
+            {session.truncated && "一次最多收纳 1000 项，其余已忽略。"}
+            {session.invalid > 0 && `${session.invalid} 个路径不存在或无效，已忽略。`}
+          </div>
+        )}
+      </div>
       <div className="quick-collect-body">
       {count === 0 ? (
         <div className="quick-empty">
           <span>没有可收纳的有效路径。</span>
-          <button type="button" className="quick-button" onClick={cancel}>关闭</button>
+          <div className="quick-collect-subbar">
+            <button type="button" className="quick-button" onClick={cancel}>关闭</button>
+          </div>
         </div>
       ) : step === "tag" ? (
         <div className="quick-picker" data-testid="collect-tag-picker">
           <div className="quick-picker-title">选标签（Enter 勾选，{isMacPlatform() ? "⌘" : "Ctrl"}+Enter 收纳，Esc 返回）</div>
           <input
             ref={filterRef}
-            className="quick-input quick-input-small"
+            className="quick-input quick-input-box"
             aria-label="筛选标签"
             placeholder="筛选标签…"
             value={filter}
@@ -281,16 +288,27 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => { setIndex(i); togglePick(tag.id); }}
                 >
-                  <span className="quick-check">{checked ? "✓" : ""}</span>
+                  <span className="quick-checkbox" aria-hidden="true">
+                    {checked && (
+                      <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M2.5 6.2L5 8.7L9.5 3.5" />
+                      </svg>
+                    )}
+                  </span>
                   <span className="quick-tag-dot" style={{ background: tag.color }} />
                   <span className="quick-name">{tag.name}</span>
                 </li>
               );
             })}
           </ul>
-          <button type="button" className="quick-button quick-button-primary" data-testid="collect-confirm" disabled={picked.length === 0} onClick={runTag}>
-            收纳并打上 {picked.length} 个标签
-          </button>
+          <div className="quick-collect-subbar">
+            <button type="button" className="quick-button" onClick={() => setStep("choose")}>
+              返回
+            </button>
+            <button type="button" className="quick-button quick-button-primary" data-testid="collect-confirm" disabled={picked.length === 0} onClick={runTag}>
+              收纳并打上 {picked.length} 个标签
+            </button>
+          </div>
         </div>
       ) : step === "cabinet" ? (
         <div className="quick-picker" data-testid="collect-cabinet-picker">
@@ -303,16 +321,18 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
               </button>
             ))}
           </div>
-          <button type="button" className="quick-button" onClick={() => setStep("choose")}>
-            返回
-          </button>
+          <div className="quick-collect-subbar">
+            <button type="button" className="quick-button" onClick={() => setStep("choose")}>
+              返回
+            </button>
+          </div>
         </div>
       ) : (
         <>
           <ul className="quick-collect-paths" aria-label="待收纳">
             {session.paths.slice(0, 8).map((p) => (
               <li key={p} className="collect-chip" data-testid="collect-path" title={p}>
-                <span className="collect-chip-swatch" aria-hidden="true" />
+                {folderSet.has(p) ? <Folder aria-hidden="true" strokeWidth={1.8} /> : <FileText aria-hidden="true" strokeWidth={1.8} />}
                 <span className="quick-name">{pathName(p)}</span>
               </li>
             ))}
@@ -320,68 +340,66 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
           </ul>
           {hasFolders && (
             <div role="radiogroup" aria-label="文件夹导入方式" className="quick-collect-modes">
-              {(Object.keys(FOLDER_MODE_LABELS) as FolderMode[]).map((mode) => (
-                <label key={mode}>
-                  <input type="radio" name="collect-folder-mode" data-testid={`collect-folder-mode-${mode}`} checked={folderMode === mode} disabled={busy} onChange={() => setFolderMode(mode)} />
-                  {FOLDER_MODE_LABELS[mode]}
-                </label>
-              ))}
+              {(Object.keys(FOLDER_MODE_LABELS) as FolderMode[]).map((mode) => {
+                const checked = folderMode === mode;
+                return (
+                  <label key={mode} className="collect-mode-option" data-checked={checked ? "true" : "false"} title={FOLDER_MODE_HINTS[mode]}>
+                    <input type="radio" name="collect-folder-mode" data-testid={`collect-folder-mode-${mode}`} checked={checked} disabled={busy} onChange={() => setFolderMode(mode)} />
+                    {FOLDER_MODE_LABELS[mode]}
+                  </label>
+                );
+              })}
             </div>
           )}
           <div className="quick-collect-actions">
             <button type="button" className="collect-card collect-card-rec" data-testid="collect-action-tag" disabled={busy} onClick={() => { setIndex(0); setStep("tag"); }}>
-              <span className="collect-card-icon" aria-hidden="true"><FileText strokeWidth={1.75} /></span>
+              <span className="collect-card-icon" aria-hidden="true"><FileText strokeWidth={1.8} /></span>
               <span className="collect-card-body">
-                <span className="collect-card-title">打标签 <kbd>T</kbd></span>
+                <span className="collect-card-title">打标签 <kbd className="collect-kbd">T</kbd></span>
                 <span className="collect-card-desc">给文件打上标签后收入对象库</span>
               </span>
               <span className="collect-card-badge">推荐</span>
             </button>
             <button type="button" className="collect-card" data-testid="collect-action-cabinet" disabled={busy} onClick={() => { setIndex(0); setStep("cabinet"); }}>
-              <span className="collect-card-icon" aria-hidden="true"><Folder strokeWidth={1.75} /></span>
+              <span className="collect-card-icon" aria-hidden="true"><Folder strokeWidth={1.8} /></span>
               <span className="collect-card-body">
-                <span className="collect-card-title">放入文件柜 <kbd>C</kbd></span>
+                <span className="collect-card-title">放入文件柜 <kbd className="collect-kbd">C</kbd></span>
                 <span className="collect-card-desc">放到已有的普通文件柜里</span>
               </span>
             </button>
             <button type="button" className="collect-card" data-testid="collect-action-import" disabled={busy} onClick={runImport}>
-              <span className="collect-card-icon" aria-hidden="true"><FilePlus strokeWidth={1.75} /></span>
+              <span className="collect-card-icon" aria-hidden="true"><FilePlus strokeWidth={1.8} /></span>
               <span className="collect-card-body">
-                <span className="collect-card-title">仅导入 <kbd>I</kbd></span>
+                <span className="collect-card-title">仅导入 <kbd className="collect-kbd">I</kbd></span>
                 <span className="collect-card-desc">先入库，稍后再整理</span>
               </span>
             </button>
           </div>
           <label className="quick-collect-remember">
             <input type="checkbox" data-testid="collect-remember" checked={remember} disabled={busy} onChange={(e) => setRemember(e.target.checked)} />
-            记住本次选择（之后右键收纳直接执行，可在设置里改回）
+            记住本次选择，下次直接执行
           </label>
         </>
       )}
       </div>
-      <div className="quick-footer">
-        {error ? (
-          <span role="alert" className="quick-error" data-testid="collect-error">{error}</span>
-        ) : outcome ? (
-          <span role="status" data-testid="collect-result" data-created={outcome.created} data-existing={outcome.existing} data-failed={outcome.failed} data-auto={outcome.auto}>
-            {outcome.auto && !forgotten ? "按记住的选择" : ""}{outcome.text}
-            {outcome.auto && (forgotten ? "（已改为每次询问）" : (
-              <button type="button" className="quick-button quick-link" data-testid="collect-forget" onClick={() => {
-                void db.setCollectPreference(null).then(() => setForgotten(true)).catch(() => {});
-              }}>改为每次询问</button>
-            ))}
-          </span>
-        ) : step === "running" ? (
-          <span>正在收纳…</span>
-        ) : (
-          <span className="quick-shortcuts" title="T 打标签 · C 放入文件柜 · I 仅导入 · Esc 取消">
-            <span className="quick-kbd"><kbd>T</kbd>打标签</span>
-            <span className="quick-kbd"><kbd>C</kbd>放入文件柜</span>
-            <span className="quick-kbd"><kbd>I</kbd>仅导入</span>
-            <span className="quick-kbd"><kbd>Esc</kbd>取消</span>
-          </span>
-        )}
-      </div>
+      {showFooter && (
+        <div className="quick-footer">
+          {error ? (
+            <span role="alert" className="quick-error" data-testid="collect-error">{error}</span>
+          ) : outcome ? (
+            <span role="status" data-testid="collect-result" data-created={outcome.created} data-existing={outcome.existing} data-failed={outcome.failed} data-auto={outcome.auto}>
+              {outcome.auto && !forgotten ? "按记住的选择" : ""}{outcome.text}
+              {outcome.auto && (forgotten ? "（已改为每次询问）" : (
+                <button type="button" className="quick-button quick-link" data-testid="collect-forget" onClick={() => {
+                  void db.setCollectPreference(null).then(() => setForgotten(true)).catch(() => {});
+                }}>改为每次询问</button>
+              ))}
+            </span>
+          ) : (
+            <span>正在收纳…</span>
+          )}
+        </div>
+      )}
     </div>
   );
 }

@@ -107,10 +107,9 @@ export function ThemeFamilyGallery({
             >
               <span
                 aria-hidden="true"
-                className="flex h-24 overflow-hidden border p-1"
+                className="flex h-24 overflow-hidden p-1"
                 style={{
                   background: colors["bg-surface"],
-                  borderColor: colors["border-default"],
                   borderRadius: radius,
                 }}
               >

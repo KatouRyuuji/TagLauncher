@@ -185,7 +185,7 @@ function ModeCard({
       aria-label={title}
       aria-checked={active}
       onClick={onSelect}
-      className={`flex w-full items-start gap-3 rounded-[var(--radius-lg)] border px-3 py-3 text-left ${
+      className={`radio-card flex w-full items-start gap-3 rounded-[var(--radius-lg)] border px-3 py-3 text-left ${
         active
           ? "border-[var(--accent-primary)] bg-[var(--accent-primary-bg-light)]"
           : "border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--border-default)]"

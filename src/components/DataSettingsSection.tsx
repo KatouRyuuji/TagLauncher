@@ -129,21 +129,36 @@ export function DataSettingsSection() {
       <h3 className="text-lg font-semibold text-[var(--text-primary)]">数据管理</h3>
       <p className="mt-1 text-sm text-[var(--text-muted)]">自定义数据目录，导出、导入与备份应用数据</p>
 
-      <div className="mt-4 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-4 py-3">
-        <div className="flex items-center justify-between gap-3">
-          <span className="text-xs font-semibold text-[var(--text-muted)]">当前数据目录</span>
-          <span className="flex items-center gap-2">
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-4 py-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-semibold text-[var(--text-muted)]">当前数据目录</span>
             {info?.isCustom && (
-              <span className="rounded-none bg-[var(--accent-primary-bg)] px-2 py-0.5 text-[length:calc(13px*var(--ui-font-scale,1))] font-medium text-[var(--accent-primary)]">
+              <span className="rounded-[var(--radius-sm)] bg-[var(--accent-primary-bg)] px-2 py-0.5 text-[length:calc(12px*var(--ui-font-scale,1))] font-medium text-[var(--accent-primary)]">
                 自定义
               </span>
             )}
             <span className="text-xs text-[var(--text-faint)]">{info ? formatBytes(info.dbSizeBytes) : "…"}</span>
-          </span>
+          </div>
+          <p className="mt-1 break-all text-sm text-[var(--text-primary)]" title={info?.saveDir}>
+            {info?.saveDir ?? "读取中…"}
+          </p>
         </div>
-        <p className="mt-1 break-all text-sm text-[var(--text-primary)]" title={info?.saveDir}>
-          {info?.saveDir ?? "读取中…"}
-        </p>
+        <div className="flex shrink-0 items-center gap-2">
+          <button type="button" onClick={() => void handleSwitchDir()} disabled={busy !== null} className="action-button min-h-8 px-3 text-xs disabled:opacity-50" title="将当前数据复制到新位置，重启后生效">
+            {busy === "switch" ? "切换中…" : "切换目录"}
+          </button>
+          {info?.isCustom && (
+            <button
+              type="button"
+              onClick={() => void handleReset()}
+              disabled={busy !== null}
+              className="action-button min-h-8 px-3 text-xs disabled:opacity-50"
+            >
+              恢复默认
+            </button>
+          )}
+        </div>
       </div>
 
       {pendingAdoptDir && (
@@ -174,96 +189,63 @@ export function DataSettingsSection() {
         </div>
       )}
 
-      {/* 四个分区统一卡片化：与「当前数据目录」同一内嵌卡配方，不再卡片/裸排混排 */}
-      <div className="mt-4 space-y-3">
-        <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-4 py-3">
-          <h4 className="text-xs font-semibold text-[var(--text-muted)]">文件夹监视</h4>
-          <div className="mt-2">
-            <SettingsToggle
-              checked={watchMaster}
-              title="允许文件夹监视"
-              description="总闸默认开。各文件夹需在右键菜单打开「监视此文件夹」才收入新文件；关总闸暂停全部监视，勾选保留。"
-              onChange={(enabled) => {
-                void db.setFolderWatchMaster(enabled)
-                  .then((status) => {
-                    setWatchMaster(status.masterEnabled);
-                    showToast(status.masterEnabled ? "已允许文件夹监视" : "已暂停全部文件夹监视", "success");
-                  })
-                  .catch((error) => {
-                    showToast(`设置监视总闸失败：${error instanceof Error ? error.message : String(error)}`, "error");
-                  });
-              }}
-            />
-            <IgnoredPathsButton className="action-button mt-2 gap-1.5 px-3 text-xs" />
-          </div>
-        </div>
+      <div className="mt-3 space-y-2.5">
+        <SettingsToggle
+          checked={watchMaster}
+          title="允许文件夹监视"
+          description="总闸默认开。各文件夹需在右键菜单打开「监视此文件夹」才收入新文件；关总闸暂停全部监视，勾选保留。"
+          onChange={(enabled) => {
+            void db.setFolderWatchMaster(enabled)
+              .then((status) => {
+                setWatchMaster(status.masterEnabled);
+                showToast(status.masterEnabled ? "已允许文件夹监视" : "已暂停全部文件夹监视", "success");
+              })
+              .catch((error) => {
+                showToast(`设置监视总闸失败：${error instanceof Error ? error.message : String(error)}`, "error");
+              });
+          }}
+        />
+        <IgnoredPathsButton className="action-button gap-1.5 px-3 text-xs" />
 
-        <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-4 py-3">
-          <h4 className="text-xs font-semibold text-[var(--text-muted)]">最近使用</h4>
-          <div className="mt-2">
-            <SettingsToggle
-              checked={clearRecentOnExit}
-              title="退出时清除最近使用"
-              description="默认关。开启后每次退出应用都清空最近使用记录；也可在「最近使用」视图里随时手动清除。"
-              onChange={(enabled) => {
-                void db.setSetting(db.CLEAR_RECENT_ON_EXIT_KEY, enabled ? "1" : "0")
-                  .then(() => setClearRecentOnExit(enabled))
-                  .catch((error) => {
-                    showToast(`保存设置失败：${error instanceof Error ? error.message : String(error)}`, "error");
-                  });
-              }}
-            />
-          </div>
-        </div>
+        <SettingsToggle
+          checked={clearRecentOnExit}
+          title="退出时清除最近使用"
+          description="默认关。开启后每次退出应用都清空最近使用记录；也可在「最近使用」视图里随时手动清除。"
+          onChange={(enabled) => {
+            void db.setSetting(db.CLEAR_RECENT_ON_EXIT_KEY, enabled ? "1" : "0")
+              .then(() => setClearRecentOnExit(enabled))
+              .catch((error) => {
+                showToast(`保存设置失败：${error instanceof Error ? error.message : String(error)}`, "error");
+              });
+          }}
+        />
 
-        <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-4 py-3">
-          <h4 className="text-xs font-semibold text-[var(--text-muted)]">备份与导出</h4>
-          <div className="mt-2 flex flex-wrap gap-2">
-            <button type="button" onClick={() => void handleBackup()} disabled={busy !== null} className="action-button action-button-primary px-4 text-xs disabled:opacity-50">
-              {busy === "backup" ? "备份中…" : "一键备份"}
-            </button>
-            <button type="button" onClick={() => void handleExport()} disabled={busy !== null} className="action-button px-4 text-xs disabled:opacity-50">
-              导出数据
-            </button>
-            <button type="button" onClick={openBackupsDir} disabled={busy !== null} className="action-button px-4 text-xs disabled:opacity-50">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-3">
+          <div className="min-w-0 flex-1">
+            <span className="block text-sm font-medium text-[var(--text-primary)]">备份与导出</span>
+            <span className="mt-0.5 block text-xs leading-5 text-[var(--text-muted)]">备份文件保存在备份目录，导出生成独立副本，均不改动当前库。</span>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <button type="button" onClick={openBackupsDir} disabled={busy !== null} className="action-button min-h-8 px-3 text-xs disabled:opacity-50">
               打开备份目录
             </button>
+            <button type="button" onClick={() => void handleExport()} disabled={busy !== null} className="action-button min-h-8 px-3 text-xs disabled:opacity-50">
+              导出数据
+            </button>
+            <button type="button" onClick={() => void handleBackup()} disabled={busy !== null} className="action-button action-button-primary min-h-8 px-3.5 text-xs disabled:opacity-50">
+              {busy === "backup" ? "备份中…" : "一键备份"}
+            </button>
           </div>
-          <p className="mt-2 text-xs text-[var(--text-faint)]">
-            备份和导出不会改当前库；备份文件在备份目录里。
-          </p>
         </div>
 
-        <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-4 py-3">
-          <h4 className="text-xs font-semibold text-[var(--text-muted)]">位置</h4>
-          <div className="mt-2 flex flex-wrap gap-2">
-            <button type="button" onClick={() => void handleSwitchDir()} disabled={busy !== null} className="action-button px-4 text-xs disabled:opacity-50">
-              {busy === "switch" ? "切换中…" : "切换目录"}
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleReset()}
-              disabled={busy !== null || !info?.isCustom}
-              className="action-button px-4 text-xs disabled:opacity-50"
-            >
-              恢复默认
-            </button>
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-3">
+          <div className="min-w-0 flex-1">
+            <span className="block text-sm font-medium text-[var(--text-primary)]">导入数据</span>
+            <span className="mt-0.5 block text-xs leading-5 text-[var(--text-muted)]">导入外部副本并覆盖当前数据（覆盖前自动备份），完成后重启生效。</span>
           </div>
-          <p className="mt-2 text-xs text-[var(--text-faint)]">
-            切换目录会把当前数据复制到新位置，完成后重启生效。
-          </p>
-        </div>
-
-        <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-4 py-3">
-          <h4 className="text-xs font-semibold text-[var(--text-muted)]">危险</h4>
-          <div className="mt-2 flex flex-wrap gap-2">
-            <button type="button" onClick={() => void handleImport()} disabled={busy !== null} className="action-button action-button-danger px-4 text-xs disabled:opacity-50">
-              导入数据
-            </button>
-          </div>
-          <p className="mt-2 text-xs text-[var(--text-faint)]">
-            导入会覆盖当前数据（导入前自动备份），完成后重启生效。
-          </p>
+          <button type="button" onClick={() => void handleImport()} disabled={busy !== null} className="action-button action-button-danger min-h-8 shrink-0 px-3.5 text-xs disabled:opacity-50">
+            导入数据
+          </button>
         </div>
       </div>
     </section>

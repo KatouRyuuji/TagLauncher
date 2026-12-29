@@ -100,7 +100,7 @@ export function QuickPreview({ item: loadedItem, gone, onLaunch, onAddItems }: Q
 
         <div className={previewContentClassName(item)}>
           {item.is_missing ? (
-            <div role="alert" className="flex items-start gap-3 border border-[color-mix(in_srgb,var(--color-warning)_28%,transparent)] bg-[var(--status-warning-bg)] p-4 text-sm text-[var(--color-warning-ink)]">
+            <div role="alert" className="flex items-start gap-3 rounded-[var(--radius-md)] border border-[color-mix(in_srgb,var(--color-warning)_28%,transparent)] bg-[var(--status-warning-bg)] p-4 text-sm text-[var(--color-warning-ink)]">
               <TriangleAlert aria-hidden="true" size={18} strokeWidth={1.8} className="mt-0.5 shrink-0" />
               <div>
                 <p>项目已失效，无法预览当前文件。归类仍保留，文件恢复后会自动关联。</p>
@@ -128,19 +128,17 @@ export function QuickPreview({ item: loadedItem, gone, onLaunch, onAddItems }: Q
           )}
         </div>
 
-        <section aria-label="备注" className="flex items-start gap-3 border-t border-[var(--line-hairline)] px-4 py-2.5 sm:px-5">
-          <StickyNote aria-hidden="true" size={15} strokeWidth={1.8} className="mt-0.5 shrink-0 text-[var(--text-faint)]" />
-          <p className={`max-h-24 min-w-0 flex-1 overflow-y-auto whitespace-pre-wrap break-words text-[length:calc(13px*var(--ui-font-scale,1))] leading-5 ${item.note ? "text-[var(--text-secondary)]" : "text-[var(--text-faint)]"}`}>
-            {item.note || "暂无备注"}
-          </p>
-          <button type="button" className="action-button shrink-0" onClick={() => useAppStore.getState().setNoteEditorItemId(item.id)}>
-            {item.note ? "编辑" : "添加备注"}
-          </button>
-        </section>
-
-        <footer className="flex min-h-[56px] flex-wrap items-center justify-between gap-2 border-t border-[var(--line-hairline)] bg-[var(--bg-surface)] px-4 py-2.5 sm:px-5">
-          <p className="flex items-center gap-2 text-[length:calc(13px*var(--ui-font-scale,1))] text-[var(--text-faint)]"><span className="status-led" aria-hidden="true" />本地预览</p>
-          <div className="flex items-center gap-2">
+        <footer className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
+          <div aria-label="备注" className="flex min-w-0 flex-1 items-center gap-2">
+            <StickyNote aria-hidden="true" size={15} strokeWidth={1.8} className="shrink-0 text-[var(--text-faint)]" />
+            <p className={`max-h-12 min-w-0 flex-1 overflow-y-auto whitespace-pre-wrap break-words text-[length:calc(13px*var(--ui-font-scale,1))] leading-5 ${item.note ? "text-[var(--text-secondary)]" : "text-[var(--text-faint)]"}`}>
+              {item.note || "暂无备注"}
+            </p>
+            <button type="button" className="action-button min-h-8 shrink-0 px-2.5 text-xs" onClick={() => useAppStore.getState().setNoteEditorItemId(item.id)}>
+              {item.note ? "编辑备注" : "添加备注"}
+            </button>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
             <button type="button" className="action-button" onClick={() => void copyText(item.path, "已复制路径")}>
               <Copy aria-hidden="true" size={15} strokeWidth={1.8} />
               复制路径

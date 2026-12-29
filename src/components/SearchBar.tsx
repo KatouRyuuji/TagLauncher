@@ -14,9 +14,11 @@ import {
   RefreshCw,
   Search,
   Settings,
+  StickyNote,
   X,
 } from "lucide-react";
 import { useSearch } from "../hooks/useSearch";
+import { isMacPlatform } from "../lib/platform";
 import { notifySearchInput } from "../lib/modApi";
 import { useAppStore, type SearchMode } from "../stores/appStore";
 import { pickFilesToAdd, pickFoldersToAdd } from "../lib/importDialogs";
@@ -64,6 +66,8 @@ export function SearchBar({ onAddItems, onRefresh, onOpenAbout, onOpenSettings, 
   const setTypeFilter = useAppStore((state) => state.setTypeFilter);
   const hideMissing = useAppStore((state) => state.hideMissing);
   const setHideMissing = useAppStore((state) => state.setHideMissing);
+  const showNotes = useAppStore((state) => state.showNotes);
+  const setShowNotes = useAppStore((state) => state.setShowNotes);
   const workspaceFiltersOpen = useAppStore((state) => state.workspaceFiltersOpen);
   const setWorkspaceFiltersOpen = useAppStore((state) => state.setWorkspaceFiltersOpen);
   const [inputValue, setInputValue] = useState("");
@@ -206,7 +210,7 @@ export function SearchBar({ onAddItems, onRefresh, onOpenAbout, onOpenSettings, 
               type="button"
               data-testid="search-mode-badge"
               onClick={() => setSearchMode("all")}
-              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border border-[color-mix(in_srgb,var(--accent-primary)_36%,transparent)] bg-[var(--accent-primary-bg)] px-1.5 text-[length:calc(13px*var(--ui-font-scale,1))] font-semibold text-[var(--accent-primary)] hover:border-[var(--accent-primary)]"
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[var(--radius-sm)] bg-[var(--accent-primary-bg)] px-1.5 text-[length:calc(13px*var(--ui-font-scale,1))] font-semibold text-[var(--accent-primary-ink)] hover:bg-[color-mix(in_srgb,var(--accent-primary)_18%,transparent)]"
               title={`退出「仅${MODES.find((mode) => mode.value === searchMode)?.label}」模式，恢复搜索全部范围（保留当前关键词）`}
               aria-label="退出搜索模式，恢复搜索全部范围"
             >
@@ -218,7 +222,7 @@ export function SearchBar({ onAddItems, onRefresh, onOpenAbout, onOpenSettings, 
           {queryKind === "pinyin" && (
             <span
               data-testid="search-kind-pinyin"
-              className="inline-flex h-6 shrink-0 items-center rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-1.5 text-[length:calc(12px*var(--ui-font-scale,1))] font-medium text-[var(--text-secondary)]"
+              className="inline-flex h-6 shrink-0 items-center rounded-[var(--radius-sm)] bg-[var(--bg-hover)] px-1.5 text-[length:calc(12px*var(--ui-font-scale,1))] font-medium text-[var(--text-secondary)]"
               title="按拼音或英文缩写匹配名称与标签"
             >
               拼音
@@ -227,7 +231,7 @@ export function SearchBar({ onAddItems, onRefresh, onOpenAbout, onOpenSettings, 
           {queryKind === "expression" && (
             <span
               data-testid="search-kind-expression"
-              className="inline-flex h-6 shrink-0 items-center rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-1.5 text-[length:calc(12px*var(--ui-font-scale,1))] font-medium text-[var(--text-secondary)]"
+              className="inline-flex h-6 shrink-0 items-center rounded-[var(--radius-sm)] bg-[var(--bg-hover)] px-1.5 text-[length:calc(12px*var(--ui-font-scale,1))] font-medium text-[var(--text-secondary)]"
               title="表达式：&& 同时满足，|| 任一满足，!! 排除"
             >
               表达式
@@ -251,7 +255,7 @@ export function SearchBar({ onAddItems, onRefresh, onOpenAbout, onOpenSettings, 
             <button
               type="button"
               onClick={() => setCommandPaletteOpen(true)}
-              className="kbd inline-flex h-6 shrink-0 items-center @max-[1280px]:hidden hover:border-[var(--border-default)] hover:text-[var(--text-secondary)]"
+              className="kbd inline-flex h-6 shrink-0 items-center @max-[1280px]:hidden hover:text-[var(--text-secondary)]"
               title="命令面板（Ctrl+K）"
               aria-label="打开命令面板（Ctrl+K）"
             >
@@ -298,6 +302,20 @@ export function SearchBar({ onAddItems, onRefresh, onOpenAbout, onOpenSettings, 
             <List className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden="true" />
           </button>
         </div>
+
+        <button
+          type="button"
+          onClick={() => setShowNotes(!showNotes)}
+          className={`control-chip h-8 min-h-8 shrink-0 gap-1.5 rounded-[var(--radius-md)] border-0 px-2.5 text-[length:calc(13px*var(--ui-font-scale,1))] @max-[1280px]:w-8 @max-[1280px]:px-0 ${
+            showNotes ? "control-chip-active" : ""
+          }`}
+          title={`${showNotes ? "隐藏备注" : "显示备注"}（${isMacPlatform() ? "⌘+Shift+N" : "Ctrl+Shift+N"}）`}
+          aria-label="显示备注"
+          aria-pressed={showNotes}
+        >
+          <StickyNote className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} aria-hidden="true" />
+          <span className="@max-[1280px]:hidden">备注</span>
+        </button>
 
         <div
           className="flex h-8 min-w-0 shrink items-center gap-1.5 rounded-[var(--radius-md)] px-2 text-[length:calc(13px*var(--ui-font-scale,1))] text-[var(--text-secondary)] [&>div]:min-w-0"

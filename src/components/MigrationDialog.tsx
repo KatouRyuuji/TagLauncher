@@ -41,7 +41,7 @@ export function MigrationDialog({
           aria-modal="true"
           aria-labelledby="migration-dialog-title"
         >
-          <header className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--line-hairline)] px-4 py-4 sm:px-5">
+          <header className="flex shrink-0 items-center justify-between gap-4 px-5 pt-5 pb-2">
             <div className="flex min-w-0 items-center gap-3">
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-md)] bg-[var(--accent-primary-bg)] text-[var(--accent-primary)]">
                 <CircleCheckBig aria-hidden="true" size={19} strokeWidth={1.8} />
@@ -58,8 +58,8 @@ export function MigrationDialog({
             </button>
           </header>
 
-          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5">
-            <div className="flex items-center gap-2 border-y border-[var(--line-hairline)] bg-[var(--surface-recessed)] px-3 py-2.5">
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-2">
+            <div className="flex items-center gap-2 rounded-[var(--radius-md)] bg-[var(--surface-recessed)] px-3 py-2.5">
               <span className="data-readout text-sm font-semibold text-[var(--text-primary)]">v{fromVersion}</span>
               <ArrowRight aria-hidden="true" size={15} strokeWidth={1.8} className="text-[var(--text-faint)]" />
               <span className="data-readout text-sm font-semibold text-[var(--accent-primary)]">v{toVersion}</span>
@@ -71,7 +71,7 @@ export function MigrationDialog({
 
             {appliedMigrations.length > 0 && (
               <section className="mt-4" aria-labelledby="migration-notes-title">
-                <div className="flex items-center justify-between gap-3 border-b border-[var(--line-hairline)] pb-2">
+                <div className="flex items-center justify-between gap-3 pb-1.5">
                   <h3 id="migration-notes-title" className="instrument-label text-[var(--text-secondary)]">
                     本次迁移
                   </h3>
@@ -79,11 +79,11 @@ export function MigrationDialog({
                     {String(appliedMigrations.length).padStart(2, "0")} ITEMS
                   </span>
                 </div>
-                <ul>
+                <ul className="space-y-1.5 rounded-[var(--radius-md)] bg-[var(--surface-recessed)] px-3 py-2.5">
                   {appliedMigrations.map((migration, index) => (
                     <li
                       key={`${migration}-${index}`}
-                      className="flex items-start gap-2.5 border-b border-[var(--line-hairline)] py-2.5 text-sm leading-5 text-[var(--text-secondary)] last:border-b-0"
+                      className="flex items-start gap-2.5 text-sm leading-5 text-[var(--text-secondary)]"
                     >
                       <Check aria-hidden="true" className="mt-0.5 shrink-0 text-[var(--color-success-ink)]" size={15} strokeWidth={2} />
                       <span>{migration}</span>
@@ -94,8 +94,7 @@ export function MigrationDialog({
             )}
           </div>
 
-          <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-[var(--line-hairline)] bg-[var(--bg-surface)] px-4 py-3 sm:px-5">
-            <span className="text-xs text-[var(--text-faint)]">数据结构已就绪</span>
+          <footer className="flex shrink-0 items-center justify-end gap-2 px-5 pt-3 pb-5">
             <button type="button" onClick={onClose} className="action-button action-button-primary">
               <Check aria-hidden="true" size={16} strokeWidth={1.9} />
               我知道了

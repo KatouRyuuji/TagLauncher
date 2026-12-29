@@ -55,6 +55,8 @@ function getShortcutGroups(mac: boolean): { title: string; icon: LucideIcon; not
         { keys: "Shift+F10 / 菜单键", action: "打开选中项菜单" },
         { keys: "F2", action: "重命名选中项（磁盘与库内同步）" },
         { keys: `${mod}+T`, action: "单选管理标签；多选加入标签（不覆盖原标签）" },
+        { keys: `${mod}+N`, action: "查看 / 编辑选中项备注" },
+        { keys: `${mod}+Shift+N`, action: "切换显示备注" },
         { keys: mac ? ["⌘+Backspace", "Delete"] : "Delete", action: "从库中移除（可改删本地文件）" },
         { keys: `${mod}+C`, action: "复制选中路径（多项换行）" },
         { keys: `${mod}+D`, action: "收藏 / 取消收藏" },
@@ -72,6 +74,7 @@ function getShortcutGroups(mac: boolean): { title: string; icon: LucideIcon; not
         { keys: "Enter", action: "打开预览项目" },
         { keys: `${mod}+C`, action: "复制预览项目路径" },
         { keys: `${mod}+D`, action: "收藏 / 取消收藏预览项目" },
+        { keys: `${mod}+N`, action: "查看 / 编辑预览项目备注" },
       ],
     },
     {
@@ -192,29 +195,26 @@ export function ShortcutsHelp() {
           </button>
         </header>
 
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3 sm:px-5">
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pt-3 pb-4 sm:px-5">
           {visibleGroups.length === 0 ? (
             <p className="py-8 text-center text-sm text-[var(--text-muted)]">没有匹配的快捷键</p>
           ) : (
-            <div className="grid gap-x-6 gap-y-3 sm:grid-cols-2">
+            <div className="grid gap-x-7 gap-y-4 sm:grid-cols-2">
               {visibleGroups.map((group) => {
                 const Icon = group.icon;
                 return (
                   <section key={group.title}>
-                    <div className="flex items-center gap-1.5 border-b border-[var(--line-hairline)] pb-1">
+                    <div className="mb-1.5 flex items-center gap-1.5">
                       <Icon aria-hidden="true" size={14} strokeWidth={1.8} className="text-[var(--accent-primary)]" />
                       <h3 className="instrument-label text-[var(--text-secondary)]">{group.title}</h3>
-                      <span className="data-readout ml-auto text-[length:calc(12px*var(--ui-font-scale,1))] text-[var(--text-faint)]">
-                        {group.items.length} 条
-                      </span>
                     </div>
-                    <ul>
+                    <ul className="space-y-0.5">
                       {group.items.map((item) => {
                         const chips = Array.isArray(item.keys) ? item.keys : [item.keys];
                         return (
                           <li
                             key={item.action}
-                            className="flex min-h-7 items-start justify-between gap-3 border-b border-[var(--line-hairline)] py-1 text-sm leading-4 last:border-b-0"
+                            className="flex min-h-7 items-center justify-between gap-3 py-0.5 text-sm leading-5"
                           >
                             <span className="min-w-0 text-[var(--text-secondary)]">{item.action}</span>
                             {/* 多行条目芯片顶对齐：不与折行后的第二行文字相碰 */}
@@ -241,13 +241,6 @@ export function ShortcutsHelp() {
             </div>
           )}
         </div>
-
-        <footer className="flex shrink-0 items-center gap-3 border-t border-[var(--line-hairline)] bg-[var(--bg-surface)] px-4 py-2.5 sm:px-5">
-          {/* 关闭出口 = 右上 X + Esc，底栏不再重复按钮 */}
-          <span className="text-xs text-[var(--text-faint)]">
-            按 <kbd className="kbd mx-1">Esc</kbd> 关闭
-          </span>
-        </footer>
       </div>
     </div>,
     document.body,

@@ -130,7 +130,9 @@ export function SidebarThemeSwitcher() {
               tabIndex={swatch.id === tabbableFamilyId ? 0 : -1}
               onClick={() => void setTheme(swatch.themeId)}
               onKeyDown={(event) => onFamilyKeyDown(event, index)}
-              className="flex h-7 w-7 items-center justify-center rounded-full focus-visible:z-10"
+              className={`flex h-7 w-7 items-center justify-center rounded-full focus-visible:z-10 ${
+                selected ? "focus-visible:outline-none" : ""
+              }`}
             >
               <span
                 aria-hidden="true"

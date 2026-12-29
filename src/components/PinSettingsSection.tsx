@@ -35,7 +35,7 @@ export function parseSourceValue(value: string): PinSource | null {
 }
 
 function radioClass(active: boolean): string {
-  return `rounded-[var(--radius-md)] border px-3 py-2 text-left transition-colors ${
+  return `radio-card rounded-[var(--radius-md)] border px-3 py-2 text-left transition-colors ${
     active ? "border-[var(--accent-primary)] bg-[var(--accent-primary-bg)]" : "border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]"
   }`;
 }

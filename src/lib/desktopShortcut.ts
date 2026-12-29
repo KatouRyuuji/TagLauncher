@@ -25,6 +25,12 @@ export interface HotkeyInfo {
 export interface DesktopSettings {
   hotkeys: HotkeyInfo[];
   closeAction: CloseAction;
+  /** 最小化窗口时隐藏到系统托盘（不占任务栏，默认关） */
+  minimizeToTray: boolean;
+  /** 开机自启（后台静默驻托盘，以系统实际状态为准） */
+  autostart: boolean;
+  /** 当前平台是否支持开机自启（Windows / macOS） */
+  autostartSupported: boolean;
   /** 前台全屏时忽略全局快捷键（默认开，2 秒内连按 3 次强制） */
   ignoreFullscreen: boolean;
   launchMode: LaunchMode;

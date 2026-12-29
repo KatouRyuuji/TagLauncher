@@ -99,7 +99,7 @@ export function RemoveFromAppConfirmDialog({
           </div>
 
           {previewItems.length > 0 && (
-            <ul className="mt-4 space-y-1.5 rounded-[var(--radius-md)] border border-[var(--line-hairline)] bg-[var(--surface-recessed)] px-3 py-2">
+            <ul className="mt-4 space-y-1.5 rounded-[var(--radius-md)] bg-[var(--surface-recessed)] px-3 py-2">
               {previewItems.map((item) => (
                 <li key={`${item.path}-${item.name}`} className="min-w-0">
                   <p className="flex min-w-0 items-center gap-1.5">
@@ -125,7 +125,7 @@ export function RemoveFromAppConfirmDialog({
             aria-pressed={skipNextTime}
             className="mt-5 inline-flex items-center gap-2 text-sm text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
           >
-            <span className="inline-flex h-4 w-4 items-center justify-center rounded-[4px] border border-[var(--border-default)] bg-[var(--bg-input)]">
+            <span className="inline-flex h-4 w-4 items-center justify-center rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)]">
               {skipNextTime && (
                 <Check aria-hidden="true" size={12} strokeWidth={2} className="text-[var(--accent-primary)]" />
               )}

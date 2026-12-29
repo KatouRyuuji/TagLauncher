@@ -54,10 +54,8 @@ const LANG_TOKENS: Record<ShapeLang, Record<string, string>> = {
     "radius-xl": "16px",
     "radius-2xl": "20px",
     "radius-3xl": "24px",
-    // 输入静息纸槽影（paper-well；B 机械面无槽影）
-    "shadow-well": "inset 0 1px 1px rgb(26 31 36 / 0.04)",
-    // 输入焦点环：tokens.css --sys-shadow-focus（控件本体）；容器外环 4px/12% 见 index.css .field
-    "shadow-focus": "0 0 0 3px color-mix(in srgb, var(--accent-primary) 18%, transparent)",
+    "shadow-well": "none",
+    "shadow-focus": "none",
     "transition-fast": `180ms ${EASE_A}`,
     "transition-normal": `240ms ${EASE_A}`,
     "transition-slow": `400ms ${EASE_A}`,
@@ -141,32 +139,26 @@ const SHADOW_TOKENS: Record<ShapeLang, Record<ShapeScheme, Record<string, string
   },
 };
 
-/** 毛玻璃材质：快速窗与钉住浮动窗 / 抽屉共用。
- *  Win11 用系统瞬态背景（DWMSBT_TRANSIENTWINDOW）提供亮度、着色与噪点；本层只铺明亮 tint
- *  和 1px 内高光，不是旧亚克力、也不是 Mica。不支持时 --glass-bg-strong 作干净实底回退。 */
+/** 毛玻璃与浮层材质：快速窗、快速收纳窗与钉住面板共用。
+ *  Win11 启用系统瞬态亚克力（DWMSBT_TRANSIENTWINDOW）负责底层桌面模糊，本层铺均衡通透的主题色温 Tint（亮 44% / 暗 54%）；
+ *  Web 演示或非 DWM 预览环境配合 --glass-blur 提供同规格磨砂折射；Win10 / 系统关闭透明时由 --glass-bg-strong 干净实底回退。 */
 const GLASS_TOKENS: Record<ShapeScheme, Record<string, string>> = {
   light: {
-    // 内容层：纯白 36%，不掺强调色。系统瞬态背景已经提供磨砂、亮度和噪点；再铺 56% 近白
-    // 加上覆盖上半窗的乳状渐变，浅色主窗上会合成一块均匀约 234 的灰卡，背景色相透不出来。
-    // 36% 让模糊后的内容能隐约透出。次要文字在系统浅色亚克力底（约 214–234）上仍 ≥ 4.5:1。
-    "glass-bg": "color-mix(in srgb, #ffffff 36%, transparent)",
-    // 输入框 / 不支持系统背景时的干净实底（约 92%），仍是明亮近白，不是灰泥。
-    "glass-bg-strong": "color-mix(in srgb, #ffffff 92%, transparent)",
-    "glass-blur": "none",
-    // 外沿一根干净的深色发丝（不再掺 border-medium 的灰），内沿一圈亮边 + 顶部 1px 镜面线：玻璃的边。
-    "glass-border": "color-mix(in srgb, var(--text-primary) 20%, transparent)",
-    // 顶部 1px 镜面线、底部 1px 暗沿（玻璃的厚度）、一圈 70% 亮内边；与外沿深色发丝组成「暗外亮内」的玻璃边。
-    "glass-highlight": "inset 0 1px 0 color-mix(in srgb, #ffffff 95%, transparent), inset 0 -1px 0 color-mix(in srgb, var(--text-primary) 8%, transparent), inset 0 0 0 1px color-mix(in srgb, #ffffff 70%, transparent)",
-    "glass-shadow": "0 1px 2px rgb(20 28 44 / 0.05), 0 8px 24px rgb(20 28 44 / 0.10), 0 22px 48px rgb(20 28 44 / 0.09)",
+    "glass-bg": "color-mix(in srgb, var(--bg-elevated) 44%, transparent)",
+    "glass-bg-strong": "var(--bg-elevated)",
+    "glass-blur": "blur(28px) saturate(165%)",
+    "glass-border": "color-mix(in srgb, var(--text-primary) 13%, transparent)",
+    "glass-highlight": "none",
+    "glass-shadow": "0 16px 44px rgb(20 28 44 / 0.16), 0 2px 10px rgb(20 28 44 / 0.06)",
     "glass-accent-bar": "3px",
   },
   dark: {
-    "glass-bg": "color-mix(in srgb, #1c1c20 62%, transparent)",
-    "glass-bg-strong": "color-mix(in srgb, #1c1c20 92%, transparent)",
-    "glass-blur": "none",
-    "glass-border": "color-mix(in srgb, var(--text-primary) 28%, transparent)",
-    "glass-highlight": "inset 0 1px 0 color-mix(in srgb, var(--text-primary) 36%, transparent), inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 14%, transparent)",
-    "glass-shadow": "0 1px 2px rgb(0 0 0 / 0.32), 0 16px 40px rgb(0 0 0 / 0.48), 0 40px 80px rgb(0 0 0 / 0.32)",
+    "glass-bg": "color-mix(in srgb, var(--bg-elevated) 54%, transparent)",
+    "glass-bg-strong": "var(--bg-elevated)",
+    "glass-blur": "blur(28px) saturate(165%)",
+    "glass-border": "color-mix(in srgb, var(--text-primary) 16%, transparent)",
+    "glass-highlight": "none",
+    "glass-shadow": "0 20px 52px rgb(0 0 0 / 0.48), 0 2px 12px rgb(0 0 0 / 0.24)",
     "glass-accent-bar": "3px",
   },
 };

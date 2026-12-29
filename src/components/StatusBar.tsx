@@ -210,7 +210,7 @@ export function StatusBar({
             type="button"
             onClick={() => setReviewOpen(true)}
             aria-label={`${missingCount} 个失效项目，打开待处理`}
-            className="inline-flex h-6 min-h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--radius-sm)] border border-[color-mix(in_srgb,var(--color-warning)_65%,transparent)] bg-[var(--status-warning-bg)] px-1.5 font-medium text-[var(--color-warning-ink)] hover:border-[var(--color-warning)]"
+            className="inline-flex h-6 min-h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--radius-sm)] border border-[color-mix(in_srgb,var(--color-warning)_65%,transparent)] bg-[var(--status-warning-bg)] px-1.5 font-medium text-[var(--color-warning-ink)] hover:border-[var(--color-warning)] focus-visible:outline-none focus-visible:border-[var(--color-warning-ink)]"
             title="查看失效项目：可尝试找回全部，或勾选后从库中移除。"
           >
             <TriangleAlert className="h-3 w-3" strokeWidth={2} aria-hidden="true" />

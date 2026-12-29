@@ -223,7 +223,6 @@ export function PinView({ view }: { view: PinViewState }) {
         </button>
       )}
       <div className="pin-chrome" data-tauri-drag-region data-testid="pin-header">
-      <div className="pin-stripe" aria-hidden="true" />
       <div className="pin-header" data-tauri-drag-region>
         <span className="pin-title" data-tauri-drag-region data-testid="pin-title" title={missing ? "来源已删除" : (data?.title ?? undefined)}>
           {missing ? "来源已删除" : data?.title ?? "正在加载…"}
@@ -239,9 +238,9 @@ export function PinView({ view }: { view: PinViewState }) {
         <>
           <input
             data-testid="pin-filter"
-            className="quick-input quick-input-small"
+            className="quick-input quick-input-box"
             aria-label="筛选钉住视图"
-            placeholder="筛选…"
+            placeholder="筛选对象…"
             value={filter}
             spellCheck={false}
             autoComplete="off"
@@ -280,9 +279,6 @@ export function PinView({ view }: { view: PinViewState }) {
       )}
       {current && !missing && (
         <div className="pin-preview" data-testid="pin-preview">
-          <span className="quick-icon">
-            <ItemTypeIcon item={current} emojiClass="" />
-          </span>
           <div className="pin-preview-meta">
             <div className="pin-preview-name" title={itemDisplayName(current)}>{itemDisplayName(current)}</div>
             <div className="pin-preview-path" title={current.path}>{current.path}</div>
@@ -292,16 +288,17 @@ export function PinView({ view }: { view: PinViewState }) {
           </button>
         </div>
       )}
-      <div className="quick-footer">
-        {error ? (
-          <span role="alert" className="quick-error" data-testid="pin-error">{error}</span>
-        ) : (
-          <span data-testid="pin-footer">
-            {data && !missing ? pinCountText(data.total, items.length, shown.length, filter) : ""}
-            {data && !missing ? " · 双击或 Enter 打开" : ""}
-          </span>
-        )}
-      </div>
+      {(error || (data && !missing && (Boolean(filter.trim()) || data.total > items.length))) && (
+        <div className="pin-status">
+          {error ? (
+            <span role="alert" className="quick-error" data-testid="pin-error">{error}</span>
+          ) : (
+            <span data-testid="pin-footer">
+              {data ? pinCountText(data.total, items.length, shown.length, filter) : ""}
+            </span>
+          )}
+        </div>
+      )}
     </div>
   );
 }

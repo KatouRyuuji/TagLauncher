@@ -7,6 +7,7 @@ import pytest
 
 from harness import files
 from harness.app import wait_until
+from tests.ui.conftest import add_via_menu, folder_dialog_confirm
 
 
 @pytest.mark.case("E-LCH-04")
@@ -20,6 +21,56 @@ def test_double_click_folder_launches_by_id(app, sandbox):
     calls = app.wait_ipc("launch_item")
     assert [c["args"].get("id") for c in calls] == [iid], calls
     assert app.page.get_by_role("dialog").count() == 0
+
+
+@pytest.mark.case("E-LCH-09")
+def test_nested_folder_browses_and_inner_file_launches(app, sandbox):
+    """递归导入的夹内文件（hide_from_all）在库内浏览与搜索中，双击/Enter/启动按钮均直接启动而非卡在目录浏览。"""
+    root = sandbox.files / "递归项目"
+    files.write(root / "顶层文档.txt", "hello")
+    files.write(root / "子目录" / "深层文档.txt", "world")
+    add_via_menu(app, "添加文件夹…", [root])
+    folder_dialog_confirm(app, "两者都加入")
+    wait_until(lambda: len(app.items()) == 4, 8)
+    assert app.item("顶层文档.txt")["hide_from_all"] is True
+    assert app.item("深层文档.txt")["hide_from_all"] is True
+
+    app.stub("launch_item", None)
+    # 根文件夹双击进入库内目录浏览，不触发外部启动
+    app.card("递归项目").dblclick()
+    wait_until(lambda: set(app.visible_names()) == {"顶层文档.txt", "子目录"}, 5, lambda: app.visible_names())
+    assert app.calls("launch_item") == []
+
+    # 夹内文件：双击、Enter、卡片启动按钮均触发 launch_item
+    top_id = app.item("顶层文档.txt")["id"]
+    app.card("顶层文档.txt").dblclick()
+    wait_until(lambda: [c["args"].get("id") for c in app.calls("launch_item")] == [top_id], 5)
+
+    time.sleep(0.35)
+    app.card("顶层文档.txt").click()
+    app.page.keyboard.press("Enter")
+    wait_until(lambda: [c["args"].get("id") for c in app.calls("launch_item")] == [top_id, top_id], 5)
+
+    time.sleep(0.35)
+    app.card("顶层文档.txt").get_by_role("button", name="打开 顶层文档.txt").click(force=True)
+    wait_until(lambda: [c["args"].get("id") for c in app.calls("launch_item")] == [top_id, top_id, top_id], 5)
+
+    # 子文件夹继续进入下一层浏览，且其内文件同样直接启动
+    app.card("子目录").dblclick()
+    wait_until(lambda: app.visible_names() == ["深层文档.txt"], 5, lambda: app.visible_names())
+    deep_id = app.item("深层文档.txt")["id"]
+    app.card("深层文档.txt").dblclick()
+    wait_until(lambda: [c["args"].get("id") for c in app.calls("launch_item")][-1:] == [deep_id], 5)
+
+    # 搜索命中 hide_from_all 文件同样直接启动，而不是跳转目录浏览
+    search = app.page.locator("#workspace-search")
+    search.fill("深层文档")
+    wait_until(lambda: app.visible_names() == ["深层文档.txt"], 8, lambda: app.visible_names())
+    time.sleep(0.35)
+    before_len = len(app.calls("launch_item"))
+    app.card("深层文档.txt").dblclick()
+    wait_until(lambda: len(app.calls("launch_item")) == before_len + 1, 5)
+    assert app.calls("launch_item")[-1]["args"].get("id") == deep_id
 
 
 @pytest.mark.case("E-LCH-07")

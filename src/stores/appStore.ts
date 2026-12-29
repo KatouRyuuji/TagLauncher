@@ -114,6 +114,7 @@ interface WorkspacePrefs {
   sortMode?: SortMode;
   typeFilter?: TypeFilter;
   hideMissing?: boolean;
+  showNotes?: boolean;
   showNestedContents?: boolean;
   workspaceFiltersOpen?: boolean;
   cardSizeScale?: number;
@@ -144,6 +145,7 @@ export function loadWorkspacePrefs(): WorkspacePrefs {
       sortMode: isSortMode(parsed.sortMode) ? parsed.sortMode : undefined,
       typeFilter: isTypeFilter(parsed.typeFilter) ? parsed.typeFilter : undefined,
       hideMissing: typeof parsed.hideMissing === "boolean" ? parsed.hideMissing : undefined,
+      showNotes: typeof parsed.showNotes === "boolean" ? parsed.showNotes : undefined,
       showNestedContents: typeof parsed.showNestedContents === "boolean" ? parsed.showNestedContents : undefined,
       workspaceFiltersOpen: typeof parsed.workspaceFiltersOpen === "boolean"
         ? parsed.workspaceFiltersOpen
@@ -236,6 +238,8 @@ interface AppState {
   typeFilter: TypeFilter;
   /** 隐藏失效对象（持久化）：只影响主区列表，失效计数与复核入口不受影响 */
   hideMissing: boolean;
+  /** 在主视图卡片/列表/大图标中直接显示备注摘要（持久化，默认关闭） */
+  showNotes: boolean;
   /** 卡片视图尺寸缩放（1 = 默认 256px 列宽） */
   cardSizeScale: number;
   /** 大图标视图尺寸缩放（1 = 默认 168px 列宽） */
@@ -300,6 +304,7 @@ interface AppState {
   setSortMode: (mode: SortMode) => void;
   setTypeFilter: (filter: TypeFilter) => void;
   setHideMissing: (hide: boolean) => void;
+  setShowNotes: (show: boolean) => void;
   setShowNestedContents: (show: boolean) => void;
   setLibraryBrowseRoot: (root: string | null) => void;
   setLibraryBrowseDir: (dir: string | null) => void;
@@ -342,6 +347,7 @@ export const useAppStore = create<AppState>((set, get) => {
       sortMode: state.sortMode,
       typeFilter: state.typeFilter,
       hideMissing: state.hideMissing,
+      showNotes: state.showNotes,
       showNestedContents: state.showNestedContents,
       workspaceFiltersOpen: state.workspaceFiltersOpen,
       cardSizeScale: state.cardSizeScale,
@@ -380,6 +386,7 @@ export const useAppStore = create<AppState>((set, get) => {
   sortMode: initialPrefs.sortMode ?? "smart",
   typeFilter: initialPrefs.typeFilter ?? "all",
   hideMissing: initialPrefs.hideMissing ?? false,
+  showNotes: initialPrefs.showNotes ?? false,
   cardSizeScale: initialPrefs.cardSizeScale ?? 1,
   iconSizeScale: initialPrefs.iconSizeScale ?? 1,
   workspaceFiltersOpen: initialPrefs.workspaceFiltersOpen ?? false,
@@ -531,6 +538,11 @@ export const useAppStore = create<AppState>((set, get) => {
   setHideMissing: (hide) => {
     if (get().hideMissing === hide) return;
     set({ hideMissing: hide });
+    persistNow();
+  },
+  setShowNotes: (show) => {
+    if (get().showNotes === show) return;
+    set({ showNotes: show });
     persistNow();
   },
   setShowNestedContents: (show) => {

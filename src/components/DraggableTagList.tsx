@@ -164,7 +164,7 @@ export function DraggableTagList({
           onDoubleClick={(event) => event.stopPropagation()}
           className={`item-tag cursor-grab active:cursor-grabbing group/tag ${
             dragIdx === idx ? "opacity-40" : ""
-          } ${highlightIdx === idx ? "ring-1 ring-[var(--accent-primary)]" : ""}`}
+          } ${highlightIdx === idx ? "!border-[var(--accent-primary)]" : ""}`}
           style={{ "--tag-color": tag.color } as CSSProperties}
           title={`标签：${tag.name}。拖动可调整顺序`}
         >
