@@ -13,8 +13,14 @@ import { useCallback, useEffect, useRef, useState, type DragEvent } from "react"
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import { useInternalDragStore } from "../stores/internalDragStore";
+import { useAppStore } from "../stores/appStore";
+import { isWorkspaceOverlayOpen } from "../lib/workspaceChrome";
 import { hasPotentialExternalFileDrag, extractDroppedPaths } from "../lib/dropPaths";
 import { showToast } from "../lib/toast";
+
+function isDropBlocked(): boolean {
+  return useAppStore.getState().restartOverlay !== null || isWorkspaceOverlayOpen();
+}
 
 export interface ExternalFileDropHandlers {
   onDragEnter: (e: DragEvent<HTMLElement>) => void;
@@ -96,8 +102,9 @@ export function useExternalFileDrop(
     const handleNativeDragDropEvent = (event: { payload: DragDropEvent }) => {
       const eventType = event.payload.type;
 
-      if (hasActiveInternalDragRef.current) {
+      if (hasActiveInternalDragRef.current || isDropBlocked()) {
         if (eventType === "leave" || eventType === "drop") {
+          externalDragDepthRef.current = 0;
           setDragOver(false);
         }
         return;
@@ -159,7 +166,7 @@ export function useExternalFileDrop(
   }, []);
 
   const onDragEnter = useCallback((e: DragEvent<HTMLElement>) => {
-    if (hasActiveInternalDrag) return;
+    if (hasActiveInternalDrag || isDropBlocked()) return;
     if (!hasPotentialExternalFileDrag(e.dataTransfer)) return;
     e.preventDefault();
     externalDragDepthRef.current += 1;
@@ -167,7 +174,7 @@ export function useExternalFileDrop(
   }, [hasActiveInternalDrag]);
 
   const onDragOver = useCallback((e: DragEvent<HTMLElement>) => {
-    if (hasActiveInternalDrag) return;
+    if (hasActiveInternalDrag || isDropBlocked()) return;
     if (!hasPotentialExternalFileDrag(e.dataTransfer)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
@@ -175,7 +182,7 @@ export function useExternalFileDrop(
   }, [hasActiveInternalDrag]);
 
   const onDragLeave = useCallback((e: DragEvent<HTMLElement>) => {
-    if (hasActiveInternalDrag) return;
+    if (hasActiveInternalDrag || isDropBlocked()) return;
     if (!hasPotentialExternalFileDrag(e.dataTransfer)) return;
     e.preventDefault();
     externalDragDepthRef.current = Math.max(0, externalDragDepthRef.current - 1);
@@ -185,7 +192,7 @@ export function useExternalFileDrop(
   }, [hasActiveInternalDrag]);
 
   const onDrop = useCallback((e: DragEvent<HTMLElement>) => {
-    if (hasActiveInternalDrag) return;
+    if (hasActiveInternalDrag || isDropBlocked()) return;
     if (!hasPotentialExternalFileDrag(e.dataTransfer)) return;
     e.preventDefault();
     externalDragDepthRef.current = 0;

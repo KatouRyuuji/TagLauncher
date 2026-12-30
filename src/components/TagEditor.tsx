@@ -143,7 +143,7 @@ export function TagEditor({ tag, label = "标签", folderPath, parentId, parentO
             <LinkedFolderField initial={folderPath} editing={tag !== null} value={folder} onChange={setFolder} />
           ))}
           <div className="mt-4 flex items-center gap-3 text-[length:calc(12px*var(--ui-font-scale,1))] text-[var(--text-muted)]">
-            <span>标签预览</span>
+            <span>{label}预览</span>
             <span className="tag-pill px-2 py-1" style={{ "--tag-color": color } as CSSProperties}>{name.trim() || `${label}名称`}</span>
           </div>
           </fieldset>

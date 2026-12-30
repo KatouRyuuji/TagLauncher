@@ -71,7 +71,7 @@ export function BatchSelectionToolbar({
   onRemoveFromApp: () => Promise<void>;
   /** 批量收藏按钮文案："收藏"（选中含未收藏项）或"取消收藏"（已全部收藏）。 */
   favoriteLabel: string;
-  onToggleFavorite: () => void;
+  onToggleFavorite: () => void | Promise<void>;
   /** 选中 1 项打开单个重命名，2 项及以上打开批量重命名。 */
   onRename: () => void;
   onCopyPaths: () => void;
@@ -88,19 +88,19 @@ export function BatchSelectionToolbar({
 
   useEffect(() => {
     if (!batchAddTagOpen) return;
-    if (selectedCount === 0 || suppressed) {
+    if (selectedCount === 0 || suppressed || contextMenuOpen) {
       useAppStore.getState().setBatchAddTagOpen(false);
       return;
     }
     setOpenMenu("add-tag");
     useAppStore.getState().setBatchAddTagOpen(false);
-  }, [batchAddTagOpen, selectedCount, suppressed]);
+  }, [batchAddTagOpen, selectedCount, suppressed, contextMenuOpen]);
 
   useEscapeKey(() => setOpenMenu(null), openMenu !== null);
 
   useEffect(() => {
-    if ((selectedCount === 0 || suppressed) && openMenu !== null) setOpenMenu(null);
-  }, [selectedCount, suppressed, openMenu]);
+    if ((selectedCount === 0 || suppressed || contextMenuOpen) && openMenu !== null) setOpenMenu(null);
+  }, [selectedCount, suppressed, contextMenuOpen, openMenu]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -238,7 +238,10 @@ export function BatchSelectionToolbar({
         {selectedCount < totalCount && (
           <button
             type="button"
-            onClick={onSelectAll}
+            onClick={() => {
+              setOpenMenu(null);
+              onSelectAll();
+            }}
             disabled={busy}
             className="action-button min-h-8 shrink-0 px-2.5 text-xs"
             title="选中当前筛选结果的全部项目（含虚拟化未渲染的条目）"
@@ -249,7 +252,7 @@ export function BatchSelectionToolbar({
         )}
         <button
           type="button"
-          onClick={onToggleFavorite}
+          onClick={() => runAction(() => Promise.resolve(onToggleFavorite()))}
           disabled={busy}
           className="action-button min-h-8 shrink-0 px-2.5 text-xs"
           title={`${favoriteLabel}选中项目（Ctrl+D）`}
@@ -259,7 +262,10 @@ export function BatchSelectionToolbar({
         </button>
         <button
           type="button"
-          onClick={onRename}
+          onClick={() => {
+            setOpenMenu(null);
+            onRename();
+          }}
           disabled={busy}
           className="action-button min-h-8 shrink-0 px-2.5 text-xs"
           title="重命名选中项目（F2）"
@@ -269,7 +275,10 @@ export function BatchSelectionToolbar({
         </button>
         <button
           type="button"
-          onClick={onCopyPaths}
+          onClick={() => {
+            setOpenMenu(null);
+            onCopyPaths();
+          }}
           disabled={busy}
           className="action-button min-h-8 shrink-0 px-2.5 text-xs"
           title="复制选中路径（Ctrl+C，多项换行）"

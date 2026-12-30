@@ -1,4 +1,5 @@
 import { beginInternalPointerDrag, findClosestNumberDataAttribute } from "../lib/internalPointerDrag";
+import { itemDisplayName } from "../lib/itemDisplay";
 import { showToast } from "../lib/toast";
 import { useAppStore } from "../stores/appStore";
 import type { Cabinet, ItemWithTags } from "../types";
@@ -48,9 +49,10 @@ export function useItemDragStart({
     const resolved = getDragItemIds ? getDragItemIds(item.id) : dragItemIds;
     const itemIds = resolved && resolved.length > 0 ? resolved : [item.id];
 
+    const displayName = itemDisplayName(item);
     beginInternalPointerDrag({
       event,
-      payload: { kind: "item", itemId: item.id, label: item.name, itemIds },
+      payload: { kind: "item", itemId: item.id, label: displayName, itemIds },
       findHoverTarget: (pointerEvent) => {
         const favoriteTarget = findClosestNumberDataAttribute(
           pointerEvent.clientX,
@@ -94,9 +96,9 @@ export function useItemDragStart({
           // 已收藏时拖到收藏区不再静默无效
           if (!item.is_favorite) {
             await onToggleFavorite();
-            showToast(`已收藏「${item.name}」`, "success");
+            showToast(`已收藏「${displayName}」`, "success");
           } else {
-            showToast(`「${item.name}」已在收藏中`, "info");
+            showToast(`「${displayName}」已在收藏中`, "info");
           }
           return;
         }
@@ -107,7 +109,7 @@ export function useItemDragStart({
           }
           // 前端可确定的重复（单拖到当前所在柜）直接提示，不发请求
           if (itemIds.length === 1 && target.cabinetId === currentCabinetId) {
-            showToast(`「${item.name}」已在此文件柜中`, "info");
+            showToast(`「${displayName}」已在此文件柜中`, "info");
             return;
           }
           if (itemIds.length > 1 && onAddItemsToCabinet) {

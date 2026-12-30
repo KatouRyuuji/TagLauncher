@@ -99,4 +99,31 @@ describe("useFocusTrap", () => {
     await userEvent.tab();
     expect(screen.getByTestId("loading-panel")).toHaveFocus();
   });
+
+  it("保留 React autoFocus 输入框焦点不被关闭按钮抢走，关闭后恢复焦点到触发按钮", () => {
+    function AutoFocusDemo({ active }: { active: boolean }) {
+      const ref = useFocusTrap<HTMLDivElement>({ active });
+      return (
+        <div>
+          <button data-testid="opener">打开弹层</button>
+          {active && (
+            <div ref={ref}>
+              <button data-testid="close-btn">关闭</button>
+              <input data-testid="name-input" autoFocus />
+            </div>
+          )}
+        </div>
+      );
+    }
+    const { rerender } = render(<AutoFocusDemo active={false} />);
+    const opener = screen.getByTestId("opener");
+    opener.focus();
+    expect(opener).toHaveFocus();
+
+    rerender(<AutoFocusDemo active={true} />);
+    expect(screen.getByTestId("name-input")).toHaveFocus();
+
+    rerender(<AutoFocusDemo active={false} />);
+    expect(opener).toHaveFocus();
+  });
 });

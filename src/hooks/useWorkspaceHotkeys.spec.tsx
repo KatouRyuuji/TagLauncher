@@ -8,7 +8,7 @@
 // ============================================================================
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { renderHook } from "@testing-library/react";
+import { renderHook, waitFor } from "@testing-library/react";
 import { fireEvent } from "@testing-library/react";
 import { useWorkspaceHotkeys } from "./useWorkspaceHotkeys";
 import { WORKSPACE_SEARCH_ID } from "../lib/workspaceChrome";
@@ -142,6 +142,46 @@ describe("useWorkspaceHotkeys · F2 重命名", () => {
     fireEvent.keyDown(window, { key: "F2" });
     expect(useAppStore.getState().renameItemId).toBeNull();
     expect(showToast).toHaveBeenCalledWith("失效对象不能重命名", "warning");
+  });
+
+  it("未缓存的失效对象按 F2 异步加载后拦截，不打开重命名弹窗", async () => {
+    const view = {
+      ids: [9],
+      length: 1,
+      indexOf: (id: number) => (id === 9 ? 0 : -1),
+      get: () => undefined,
+    } as unknown as ReturnType<typeof staticView>;
+    const loadItems = vi.fn(async () => [{ ...previewItem(9), is_missing: true }]);
+    renderHook(() =>
+      useWorkspaceHotkeys({
+        blocked: false,
+        view,
+        selectedItems: [],
+        previewItem: undefined,
+        typeahead: async () => null,
+        loadItems,
+        selectedItemIds: [9],
+        setSelectedItemIds: () => {},
+        onLaunch: () => {},
+        onRemoveSelected: () => {},
+        onToggleSelectedFavorite: () => {},
+        onToggleItemFavorite: () => {},
+        onOpenSettings: () => {},
+      }),
+    );
+    fireEvent.keyDown(window, { key: "F2" });
+    await waitFor(() => expect(showToast).toHaveBeenCalledWith("失效对象不能重命名", "warning"));
+    expect(useAppStore.getState().renameItemId).toBeNull();
+  });
+
+  it("快速预览中的失效对象按 Enter 不启动并给出提示", () => {
+    useAppStore.setState({ previewItemId: 1 });
+    const onLaunch = vi.fn();
+    setup({ items: [{ ...previewItem(1), is_missing: true }], onLaunch });
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(onLaunch).not.toHaveBeenCalled();
+    expect(useAppStore.getState().previewItemId).toBe(1);
+    expect(showToast).toHaveBeenCalledWith("对象已失效，请先重新绑定或找回", "warning");
   });
 });
 

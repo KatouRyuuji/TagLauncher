@@ -221,7 +221,8 @@ fn plan_one(
         has_case_colliding_sibling(parent, current, new_name)
     };
     let is_folder = item_type == "folder";
-    let was_dir_on_disk = std::fs::symlink_metadata(&old_path)
+    // 跟随符号链接/NTFS 目录联接判定目标是否为目录，避免重命名目录联接时被误改写为 exe
+    let was_dir_on_disk = std::fs::metadata(&old_path)
         .map(|m| m.is_dir())
         .unwrap_or(is_folder);
     let new_type = if was_dir_on_disk && !item_service::is_app_bundle_name_or_path(Path::new(new_name)) {
@@ -358,7 +359,7 @@ fn write_rename(conn: &mut rusqlite::Connection, p: &Planned) -> Result<(), Stri
         return Err("对象记录已变化".to_string());
     }
     if p.is_folder {
-        // 前缀后必须紧跟分隔符，避免误改 D:\ab 这类同名前缀的兄弟目录；同时兼容混合斜杠（/ 与 \）。
+        // 前缀后必须紧跟分隔符，避免误改 D:\ab 这类同名前缀的兄弟目录；只替换前缀，保留子路径原有分隔符。
         let old_norm = p.old_path.replace('/', "\\");
         let old_len = old_norm.chars().count() as i64;
         tx.execute(
@@ -368,20 +369,13 @@ fn write_rename(conn: &mut rusqlite::Connection, p: &Planned) -> Result<(), Stri
             params![p.new_path, old_len, p.id, old_norm],
         )
         .map_err(|e| e.to_string())?;
-        // 同步更新关联到该文件夹或其子目录的文件柜 folder_path，避免改名后整柜变 missing。
-        tx.execute(
-            "UPDATE cabinets SET folder_path = CASE \
-                WHEN lower(rtrim(replace(folder_path, '/', '\\'), '\\')) = lower(?4) THEN ?1 \
-                ELSE ?1 || substr(folder_path, ?2 + 1) \
-             END \
-             WHERE folder_path IS NOT NULL AND ( \
-                lower(rtrim(replace(folder_path, '/', '\\'), '\\')) = lower(?4) OR \
-                (lower(substr(replace(folder_path, '/', '\\'), 1, ?2)) = lower(?4) \
-                 AND substr(replace(folder_path, '/', '\\'), ?2 + 1, 1) = '\\') \
-             )",
-            params![p.new_path, old_len, p.id, old_norm],
-        )
-        .map_err(|e| e.to_string())?;
+        // 复用统一口径同步关联文件夹柜的 folder_path 与已忽略路径前缀
+        item_service::sync_linked_cabinets_for_moved_folder(&tx, &p.old_path, &p.new_path)?;
+        let _ = crate::services::watch_service::migrate_ignored_paths_prefix(
+            &tx,
+            &p.old_path,
+            &p.new_path,
+        );
     }
     tx.commit().map_err(|e| e.to_string())
 }
@@ -422,18 +416,22 @@ fn execute_one(db: &Database, p: &Planned) -> Result<(), String> {
     }
 }
 
+fn norm_cmp_key(path: &str) -> String {
+    path.replace('/', "\\").to_lowercase()
+}
+
 /// 目标被占用的对象：占用者是同批可执行对象时记下依赖（占用者须先改走），否则判为已存在。
 /// 判为已存在会让依赖它的对象失去依赖，因此反复解析直到稳定。
 fn resolve_dependencies(mut planned: Vec<Planned>, report: &mut RenameReport) -> (Vec<Planned>, Vec<Option<usize>>) {
     loop {
         let sources: HashMap<String, usize> =
-            planned.iter().enumerate().map(|(i, p)| (p.old_path.to_lowercase(), i)).collect();
+            planned.iter().enumerate().map(|(i, p)| (norm_cmp_key(&p.old_path), i)).collect();
         let deps: Vec<Option<usize>> = planned
             .iter()
             .enumerate()
             .map(|(i, p)| {
                 p.target_occupied
-                    .then(|| sources.get(&p.new_path.to_lowercase()).copied().filter(|&j| j != i))
+                    .then(|| sources.get(&norm_cmp_key(&p.new_path)).copied().filter(|&j| j != i))
                     .flatten()
             })
             .collect();
@@ -632,7 +630,7 @@ pub fn rename_items(db: &Database, renames: Vec<RenameRequest>, dry_run: bool) -
         };
         match plan_one(req.id, &path, &item_type, is_missing != 0, &req.new_name) {
             Ok(Some(p)) => {
-                if !targets.insert(p.new_path.to_lowercase()) {
+                if !targets.insert(norm_cmp_key(&p.new_path)) {
                     report.failed.push(RenameFailure { id: req.id, error: format!("与同批其他对象重名：「{}」", p.new_name) });
                 } else {
                     planned.push(p);

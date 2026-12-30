@@ -723,28 +723,99 @@ fn show_handle(app: &AppHandle) {
     }
 }
 
-/// 从当前钉住来源取标题、数量、前三项名称和来源色，交给原生探头绘制。
+/// 原生边缘探头专用轻量查询：只取标题、总数和前 3 条显示名（别名优先），不做 500 行宽表水合与标签查询。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn load_peek_summary(
+    conn: &rusqlite::Connection,
+    source: Option<PinSource>,
+) -> Result<(Option<String>, usize, Vec<String>), String> {
+    use crate::services::{cabinet_service, tag_service};
+    let Some(src) = source else {
+        return Ok((None, 0, Vec::new()));
+    };
+    let pick_display = |name: String, alias: Option<String>| -> String {
+        alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_string)
+            .unwrap_or(name)
+    };
+    match src {
+        PinSource::Cabinet(id) => {
+            let cabinets = cabinet_service::get_cabinets(conn)?;
+            if !cabinets.iter().any(|c| c.id == id) {
+                return Ok((None, 0, Vec::new()));
+            }
+            let title = cabinet_path(&cabinets, id);
+            let (total, items) = cabinet_service::get_cabinet_items_limited(conn, id, true, 3)?;
+            let names = items
+                .into_iter()
+                .map(|i| pick_display(i.item.name, i.item.alias))
+                .collect();
+            Ok((Some(title), total, names))
+        }
+        PinSource::Tag(id) => {
+            let name: Option<String> = conn
+                .query_row("SELECT name FROM tags WHERE id = ?1", [id], |r| r.get(0))
+                .ok();
+            let Some(name) = name else {
+                return Ok((None, 0, Vec::new()));
+            };
+            let tags = tag_service::expand_with_descendants(conn, &[id])?;
+            let placeholders = tags.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let params: Vec<&dyn rusqlite::ToSql> =
+                tags.iter().map(|t| t as &dyn rusqlite::ToSql).collect();
+            let sql = format!(
+                "WITH matched(id) AS MATERIALIZED (
+                     SELECT DISTINCT item_id FROM item_tags WHERE tag_id IN ({placeholders})
+                 )
+                 SELECT COUNT(*) OVER(), i.name, i.alias
+                 FROM matched m
+                 JOIN items i ON i.id = m.id
+                 ORDER BY i.is_favorite DESC, i.last_used_at DESC NULLS LAST, i.name
+                 LIMIT 3"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let mut total = 0usize;
+            let mut names = Vec::with_capacity(3);
+            let rows = stmt
+                .query_map(params.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (cnt, item_name, alias) = row.map_err(|e| e.to_string())?;
+                total = cnt.max(0) as usize;
+                names.push(pick_display(item_name, alias));
+            }
+            Ok((Some(name), total, names))
+        }
+    }
+}
+
+/// 从当前钉住来源取标题、数量、前三项显示名（别名优先）和来源色，交给原生探头绘制。
+/// 优先使用只读查询池，避免在数据同步线程或主窗写事务期间抢占 SQLite 写锁。
 #[cfg_attr(not(windows), allow(dead_code))]
 fn refresh_peek(app: &AppHandle) {
     let source = settings().source;
+    let load_with = |conn: &rusqlite::Connection| match load_peek_summary(conn, source) {
+        Ok((title_opt, total, names)) => {
+            let title = title_opt.unwrap_or_else(|| "来源已删除".to_string());
+            let stripe = source_color(conn, source)
+                .and_then(|c| crate::pin_strip::parse_css_color(&c));
+            (title, total, names, stripe)
+        }
+        Err(_) => ("钉住视图".to_string(), 0, Vec::new(), None),
+    };
     let (title, count, names, stripe) = if let Some(db) = app.try_state::<Database>() {
-        let conn = db.get_conn();
-        match load_items(&conn, source) {
-            Ok(items) => {
-                let title = items
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| "来源已删除".to_string());
-                let names: Vec<String> = items
-                    .items
-                    .iter()
-                    .take(3)
-                    .map(|i| i.item.name.clone())
-                    .collect();
-                let stripe = source_color(&conn, source).and_then(|c| crate::pin_strip::parse_css_color(&c));
-                (title, items.total, names, stripe)
-            }
-            Err(_) => ("钉住视图".to_string(), 0, Vec::new(), None),
+        match db.query_conn() {
+            Ok(ro) => load_with(ro.conn()),
+            Err(_) => return,
         }
     } else {
         ("钉住视图".to_string(), 0, Vec::new(), None)
@@ -758,6 +829,24 @@ fn refresh_peek(app: &AppHandle) {
             stripe,
         },
     );
+}
+
+/// 数据变更后，若当前为收起态的原生边缘探头（Windows），同步刷新探头计数与预览名。
+pub(crate) fn refresh_peek_if_collapsed(app: &AppHandle) {
+    #[cfg(windows)]
+    {
+        let collapsed = {
+            let r = rt();
+            r.surface == Surface::Pin
+                && r.settings.mode == PinMode::Drawer
+                && r.drawer == DrawerState::Collapsed
+        };
+        if collapsed {
+            refresh_peek(app);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = app;
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1703,7 +1792,7 @@ pub struct PinItems {
 
 /// 钉住视图内容：柜含全部子柜（F16 默认口径）、标签含全部子标签；排序同文件柜视图。
 /// 直接在 SQLite 层下推 `ORDER BY ... LIMIT 500` 与去重计数，免除为 15k~30k 对象全量分块水合后再丢弃。
-#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(dead_code)]
 pub fn load_items(
     conn: &rusqlite::Connection,
     source: Option<PinSource>,

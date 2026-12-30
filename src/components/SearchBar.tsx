@@ -105,6 +105,7 @@ export function SearchBar({ onAddItems, onRefresh, onOpenAbout, onOpenSettings, 
       setMoreMenuOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.key === "Process") return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -256,10 +257,10 @@ export function SearchBar({ onAddItems, onRefresh, onOpenAbout, onOpenSettings, 
               type="button"
               onClick={() => setCommandPaletteOpen(true)}
               className="kbd inline-flex h-6 shrink-0 items-center @max-[1280px]:hidden hover:text-[var(--text-secondary)]"
-              title="命令面板（Ctrl+K）"
-              aria-label="打开命令面板（Ctrl+K）"
+              title={`命令面板（${isMacPlatform() ? "⌘+K" : "Ctrl+K"}）`}
+              aria-label={`打开命令面板（${isMacPlatform() ? "⌘+K" : "Ctrl+K"}）`}
             >
-              Ctrl+K
+              {isMacPlatform() ? "⌘+K" : "Ctrl+K"}
             </button>
           )}
         </div>
@@ -355,6 +356,7 @@ export function SearchBar({ onAddItems, onRefresh, onOpenAbout, onOpenSettings, 
           {addMenuOpen && (
             <div
               role="menu"
+              data-floating-menu=""
               aria-label="添加"
               className="absolute right-0 top-full z-[var(--z-select-menu)] mt-1 w-48 overflow-hidden rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-elevated)] py-1 shadow-[var(--shadow-overlay)]"
             >
@@ -445,7 +447,7 @@ export function SearchBar({ onAddItems, onRefresh, onOpenAbout, onOpenSettings, 
                 onOpenSettings();
               }}
               className="control-chip h-9 gap-1.5 border-0 px-2.5 text-[length:calc(13px*var(--ui-font-scale,1))]"
-              title="设置（Ctrl+,）"
+              title={`设置（${isMacPlatform() ? "⌘+," : "Ctrl+,"}）`}
               aria-label="设置"
             >
               <Settings className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
@@ -470,6 +472,7 @@ export function SearchBar({ onAddItems, onRefresh, onOpenAbout, onOpenSettings, 
             {moreMenuOpen && (
               <div
                 role="menu"
+                data-floating-menu=""
                 aria-label="更多操作"
                 className="absolute right-0 top-full z-[var(--z-select-menu)] mt-1 w-44 overflow-hidden rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-elevated)] py-1 shadow-[var(--shadow-overlay)]"
               >
@@ -481,10 +484,20 @@ export function SearchBar({ onAddItems, onRefresh, onOpenAbout, onOpenSettings, 
                     setMoreMenuOpen(false);
                     setRefreshing(true);
                     useAppStore.getState().setActivityNotice("正在刷新");
-                    void Promise.resolve(onRefresh()).finally(() => {
-                      setRefreshing(false);
-                      useAppStore.getState().setActivityNotice("列表已是最新");
-                    });
+                    void Promise.resolve(onRefresh())
+                      .then(
+                        () => {
+                          useAppStore.getState().setActivityNotice("列表已是最新");
+                        },
+                        () => {
+                          if (useAppStore.getState().activityNotice === "正在刷新") {
+                            useAppStore.getState().setActivityNotice(null);
+                          }
+                        },
+                      )
+                      .finally(() => {
+                        setRefreshing(false);
+                      });
                   }}
                   className="flex w-full items-center gap-2 px-3 py-2 text-left text-[length:calc(13px*var(--ui-font-scale,1))] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                 >

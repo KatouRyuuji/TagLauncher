@@ -37,9 +37,13 @@ interface WorkspaceHotkeysOptions {
   previewItem: ItemWithTags | undefined;
   /** 视图内名称跳转（后端在同一视图里找前缀/子串命中） */
   typeahead: (text: string) => Promise<number | null>;
+  /** 按 ID 异步加载尚未进入前端分页缓存的对象（F2 重命名失效守卫用） */
+  loadItems?: (ids: readonly number[]) => Promise<ItemWithTags[]>;
   selectedItemIds: number[];
   setSelectedItemIds: (ids: number[]) => void;
   onLaunch: (id: number) => void;
+  /** 快速预览内按 Enter 的打开动作；缺省回退 onLaunch（供 App 与预览底栏主按钮保持一致） */
+  onPreviewLaunch?: (id: number) => void;
   onRemoveSelected: () => void;
   onToggleSelectedFavorite: () => void;
   onToggleItemFavorite: (id: number) => void;
@@ -55,9 +59,11 @@ export function useWorkspaceHotkeys({
   selectedItems,
   previewItem,
   typeahead,
+  loadItems,
   selectedItemIds,
   setSelectedItemIds,
   onLaunch,
+  onPreviewLaunch,
   onRemoveSelected,
   onToggleItemFavorite,
   onToggleSelectedFavorite,
@@ -85,7 +91,9 @@ export function useWorkspaceHotkeys({
     selectedItems,
     previewItem,
     typeahead,
+    loadItems,
     onLaunch,
+    onPreviewLaunch,
     onNavigateUp,
     onOpenSettings,
     onRemoveSelected,
@@ -114,7 +122,9 @@ export function useWorkspaceHotkeys({
       selectedItems,
       previewItem,
       typeahead,
+      loadItems,
       onLaunch,
+      onPreviewLaunch,
       onNavigateUp,
       onOpenSettings,
       onRemoveSelected,
@@ -242,8 +252,14 @@ export function useWorkspaceHotkeys({
         }
         if (event.key === "Enter") {
           event.preventDefault();
+          const currentPreview =
+            ctx.previewItem?.id === ctx.previewItemId ? ctx.previewItem : ctx.view.get(ctx.previewItemId);
+          if (currentPreview?.is_missing) {
+            showToast("对象已失效，请先重新绑定或找回", "warning");
+            return;
+          }
           ctx.setPreviewItemId(null);
-          ctx.onLaunch(ctx.previewItemId);
+          (ctx.onPreviewLaunch ?? ctx.onLaunch)(ctx.previewItemId);
           return;
         }
         return;
@@ -342,8 +358,24 @@ export function useWorkspaceHotkeys({
         if (id == null) return;
         event.preventDefault();
         const item = ctx.view.get(id) ?? ctx.selectedItems.find((entry) => entry.id === id);
-        if (item?.is_missing) showToast("失效对象不能重命名", "warning");
-        else useAppStore.getState().setRenameItemId(id);
+        if (item) {
+          if (item.is_missing) showToast("失效对象不能重命名", "warning");
+          else useAppStore.getState().setRenameItemId(id);
+          return;
+        }
+        if (ctx.loadItems) {
+          void ctx.loadItems([id])
+            .then(([loaded]) => {
+              if (!loaded) return;
+              if (loaded.is_missing) showToast("失效对象不能重命名", "warning");
+              else useAppStore.getState().setRenameItemId(loaded.id);
+            })
+            .catch(() => {
+              useAppStore.getState().setRenameItemId(id);
+            });
+        } else {
+          useAppStore.getState().setRenameItemId(id);
+        }
         return;
       }
 

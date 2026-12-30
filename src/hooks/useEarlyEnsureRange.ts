@@ -8,12 +8,14 @@ export function useEarlyEnsureRange(
   scrollRef: RefObject<HTMLElement | null>,
   getItemRange: () => { start: number; end: number } | null,
   ensureRange: (start: number, end: number) => void,
+  ready = true,
 ): void {
   const getRef = useRef(getItemRange);
   const ensureRef = useRef(ensureRange);
   getRef.current = getItemRange;
   ensureRef.current = ensureRange;
   useEffect(() => {
+    if (!ready) return;
     const el = scrollRef.current;
     if (!el) return;
     const onScroll = () => {
@@ -23,5 +25,5 @@ export function useEarlyEnsureRange(
     };
     el.addEventListener("scroll", onScroll, { passive: true, capture: true });
     return () => el.removeEventListener("scroll", onScroll, { capture: true });
-  }, [scrollRef]);
+  }, [scrollRef, ready]);
 }

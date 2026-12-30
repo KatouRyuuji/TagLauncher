@@ -10,6 +10,7 @@
 
 import { useState, useRef, useCallback } from "react";
 import * as db from "../lib/db";
+import { itemDisplayName } from "../lib/itemDisplay";
 import type { ItemWithTags } from "../types";
 
 const CONCURRENCY = 3;
@@ -109,7 +110,7 @@ export function useAiTagging() {
           if (cancelRef.current) break;
           const item = queue.shift();
           if (!item) break;
-          setState((s) => ({ ...s, currentName: item.name }));
+          setState((s) => ({ ...s, currentName: itemDisplayName(item) }));
 
           try {
             const names = await db.aiSuggestTags(
@@ -164,7 +165,7 @@ export function useAiTagging() {
               taggedIds: [...s.taggedIds, item.id],
             }));
           } catch (e) {
-            const failure = { name: item.name, error: errorMessage(e) };
+            const failure = { name: itemDisplayName(item), error: errorMessage(e) };
             failedCount += 1;
             failures.push(failure);
             setState((s) => ({

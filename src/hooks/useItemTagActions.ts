@@ -9,6 +9,7 @@
 
 import { useCallback } from "react";
 import { useAppStore } from "../stores/appStore";
+import { itemDisplayName } from "../lib/itemDisplay";
 import { pickRandomTagColor } from "../lib/tagColors";
 import { showToast } from "../lib/toast";
 import type { ItemWithTags, Tag } from "../types";
@@ -52,7 +53,7 @@ export function useItemTagActions({
       if (existing.includes(tagId)) {
         // 拖到已有该标签的对象：原本静默无效，给出 info 反馈
         const tagName = useAppStore.getState().tags.find((t) => t.id === tagId)?.name;
-        showToast(tagName ? `「${item.name}」已有「${tagName}」标签` : "该对象已有此标签", "info");
+        showToast(tagName ? `「${itemDisplayName(item)}」已有「${tagName}」标签` : "该对象已有此标签", "info");
         return;
       }
 

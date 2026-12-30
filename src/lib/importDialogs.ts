@@ -34,3 +34,13 @@ export async function pickFolderToLink(): Promise<string | null> {
   const selected = await open({ directory: true, multiple: false });
   return typeof selected === "string" ? selected : null;
 }
+
+/** 重新绑定单个对象的目标文件或文件夹（单选）。 */
+export async function pickRebindTarget(isFolder: boolean): Promise<string | null> {
+  const selected = await open({
+    title: isFolder ? "选择要重新绑定的文件夹" : "选择要重新绑定的文件",
+    directory: isFolder,
+    multiple: false,
+  });
+  return typeof selected === "string" ? selected : null;
+}

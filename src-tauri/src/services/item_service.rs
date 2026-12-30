@@ -179,6 +179,174 @@ pub fn normalize_user_path(path: &str) -> String {
     }
 }
 
+/// 入库/重定位/重绑的统一路径规范化：
+/// - 剥离 `\\?\` / `\\?\UNC\` 扩展前缀并去首尾空白；
+/// - 去掉多余末尾分隔符（保留盘根 `X:\`、UNC 共享根 `\\srv\share\` 与 POSIX `/`），
+///   保留内部既有分隔符形态以兼容既有子路径前缀替换契约；去重与比较层统一做斜杠与大小写无关匹配。
+pub fn normalize_ingest_path(path: &str) -> String {
+    let p = normalize_user_path(path);
+    if p.is_empty() {
+        return p;
+    }
+    let trimmed = p.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return if p.starts_with('/') {
+            "/".to_string()
+        } else if p.starts_with('\\') {
+            "\\".to_string()
+        } else {
+            String::new()
+        };
+    }
+    let tb = trimmed.as_bytes();
+    // 裸盘根 X:\ 或 X:/ 保留根分隔符；不带根分隔符的裸盘符 "X:" 按盘符相对路径保持原样由绝对路径校验拒绝
+    if tb.len() == 2 && tb[0].is_ascii_alphabetic() && tb[1] == b':' {
+        if let Some(&sep_byte) = p.as_bytes().get(2) {
+            if sep_byte == b'/' || sep_byte == b'\\' {
+                let sep = if sep_byte == b'/' { '/' } else { '\\' };
+                return format!("{trimmed}{sep}");
+            }
+        }
+        return trimmed.to_string();
+    }
+    // UNC 共享根 \\server\share\ 原带尾分隔符时保留
+    if let Some(rest) = trimmed.strip_prefix(r"\\") {
+        let segs = rest.split(['\\', '/']).filter(|s| !s.is_empty()).count();
+        if segs <= 2 && p.ends_with(['\\', '/']) {
+            return format!("{trimmed}\\");
+        }
+    }
+    trimmed.to_string()
+}
+
+/// 磁盘条目在语义上是否为普通文件夹（macOS `.app` 应用包虽是目录但归属 `exe`）。
+#[inline]
+fn is_folder_on_disk(path: &str, is_dir: bool) -> bool {
+    is_dir && !is_app_bundle_name_or_path(Path::new(path))
+}
+
+/// 既有记录类型与磁盘大类（普通文件夹 vs 文件/应用包）是否兼容：禁止跨大类静默自愈。
+#[inline]
+fn same_entry_kind(stored_type: &str, disk_is_folder: bool) -> bool {
+    (stored_type == "folder") == disk_is_folder
+}
+
+/// 按路径查既有记录：优先命中未失效记录（`is_missing ASC, id ASC`），兼容大小写与历史库内混合正反斜杠写法差异。
+fn find_existing_by_path(
+    conn: &Connection,
+    path: &str,
+) -> Result<Option<(i64, String, Option<String>)>, String> {
+    let sql = if cfg!(any(windows, target_os = "macos")) {
+        "SELECT id, type, file_id FROM items WHERE path = ?1 COLLATE NOCASE ORDER BY is_missing ASC, id ASC LIMIT 1"
+    } else {
+        "SELECT id, type, file_id FROM items WHERE path = ?1 ORDER BY is_missing ASC, id ASC LIMIT 1"
+    };
+    let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
+    if let Some(hit) = stmt
+        .query_row([path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(Some(hit));
+    }
+    // 兼容历史入库或混合正反斜杠路径（如 `C:\dir/sub\file.txt`）
+    let unified = path.replace('/', "\\");
+    let norm_sql = if cfg!(any(windows, target_os = "macos")) {
+        "SELECT id, type, file_id FROM items WHERE replace(path, '/', '\\') = ?1 COLLATE NOCASE ORDER BY is_missing ASC, id ASC LIMIT 1"
+    } else {
+        "SELECT id, type, file_id FROM items WHERE replace(path, '/', '\\') = ?1 ORDER BY is_missing ASC, id ASC LIMIT 1"
+    };
+    let mut norm_stmt = conn.prepare_cached(norm_sql).map_err(|e| e.to_string())?;
+    norm_stmt
+        .query_row([unified.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
+/// 检查 `(volume_serial, file_id)` 是否已归属库内其他对象（防止自愈/更新抢占另一条记录的身份）。
+fn identity_owned_by_other(
+    conn: &Connection,
+    identity: FileIdentity,
+    exclude_id: i64,
+) -> Result<bool, String> {
+    conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM items WHERE volume_serial = ?1 AND file_id = ?2 AND id != ?3)",
+    )
+    .map_err(|e| e.to_string())?
+    .query_row(
+        params![identity.volume_serial as i64, identity.file_id_hex(), exclude_id],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// 文件夹重定位后同步指向旧路径或其子路径的关联文件柜 `folder_path`，避免外部改名/移动导致整柜变 missing。
+/// 若目标路径已归属其他文件柜，跳过冲突行并记日志，避免整笔对账/重定位/改名因 UNIQUE 约束失败。
+pub(crate) fn sync_linked_cabinets_for_moved_folder(
+    conn: &Connection,
+    old_path: &str,
+    new_path: &str,
+) -> Result<usize, String> {
+    let old_norm = normalize_ingest_path(old_path).replace('/', "\\");
+    let old_trimmed = old_norm.trim_end_matches('\\');
+    if old_trimmed.is_empty() || old_trimmed.ends_with(':') {
+        return Ok(0);
+    }
+    let new_norm = normalize_ingest_path(new_path);
+    let new_trimmed = new_norm.trim_end_matches(['\\', '/']);
+    let old_len = old_trimmed.chars().count() as i64;
+    let targets: Vec<(i64, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, CASE \
+                    WHEN lower(rtrim(replace(folder_path, '/', '\\'), '\\')) = lower(?3) THEN ?1 \
+                    ELSE ?1 || substr(folder_path, ?2 + 1) \
+                 END \
+                 FROM cabinets \
+                 WHERE folder_path IS NOT NULL AND ( \
+                    lower(rtrim(replace(folder_path, '/', '\\'), '\\')) = lower(?3) OR \
+                    (lower(substr(replace(folder_path, '/', '\\'), 1, ?2)) = lower(?3) \
+                     AND substr(replace(folder_path, '/', '\\'), ?2 + 1, 1) = '\\') \
+                 )",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![new_trimmed, old_len, old_trimmed], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let mut updated = 0usize;
+    for (cab_id, next_raw) in targets {
+        let next_folder = crate::services::cabinet_service::normalize_folder(&next_raw);
+        let conflict: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM cabinets WHERE id != ?1 AND folder_path IS NOT NULL \
+                 AND lower(replace(folder_path, '/', '\\')) = lower(replace(?2, '/', '\\')))",
+                params![cab_id, &next_folder],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if conflict {
+            log::warn!(
+                "[cabinets] 文件夹移动后目标路径 '{}' 已关联到其他文件柜，跳过同步文件柜 {}",
+                next_folder,
+                cab_id
+            );
+            continue;
+        }
+        updated += conn
+            .execute(
+                "UPDATE cabinets SET folder_path = ?1 WHERE id = ?2",
+                params![next_folder, cab_id],
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(updated)
+}
+
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let plen = prefix.len();
     (s.len() >= plen && s.as_bytes()[..plen].eq_ignore_ascii_case(prefix.as_bytes())).then(|| &s[plen..])
@@ -238,7 +406,7 @@ pub fn accepted_relocate_path(path: &str) -> Option<String> {
     if !has_user_path_form(path) {
         return None;
     }
-    let norm = normalize_user_path(path);
+    let norm = normalize_ingest_path(path);
     if path_presence(&norm) == PathPresence::Present || path_presence(path) == PathPresence::Present {
         Some(norm)
     } else {
@@ -322,6 +490,8 @@ fn path_file_times(path: &str) -> FileTimes {
 
 /// 采集单文件元数据（优先走单句柄 `probe_path_fast`，把 6 次 stat/open 系统调用收敛为 1 次）。
 fn collect_add_meta(path: &str) -> AddFileMeta {
+    let norm = normalize_ingest_path(path);
+    let path = norm.as_str();
     if let Some(probe) = file_identity::probe_path_fast(path) {
         let item_type = if probe.is_dir {
             if is_app_bundle_name_or_path(Path::new(path)) {
@@ -344,8 +514,8 @@ fn collect_add_meta(path: &str) -> AddFileMeta {
             None
         };
         return AddFileMeta {
-            path: path.to_string(),
             name: get_name(path),
+            path: norm,
             item_type,
             identity: probe.identity,
             sig,
@@ -353,32 +523,39 @@ fn collect_add_meta(path: &str) -> AddFileMeta {
         };
     }
     AddFileMeta {
-        path: path.to_string(),
         name: get_name(path),
         item_type: detect_type(path),
         identity: file_identity::get_identity(path),
         sig: file_identity::compute_signature(path),
         times: path_file_times(path),
+        path: norm,
     }
 }
 
 fn probe_import_entry(path: String) -> Result<AddFileMeta, AddItemFailure> {
-    if path.trim().is_empty() {
+    let norm = normalize_ingest_path(&path);
+    if norm.is_empty() {
         return Err(AddItemFailure {
             path,
             error: "路径不能为空".to_string(),
         });
     }
-    if let Some(probe) = file_identity::probe_path_fast(&path) {
+    if !Path::new(&norm).is_absolute() {
+        return Err(AddItemFailure {
+            path,
+            error: "路径必须是绝对路径".to_string(),
+        });
+    }
+    if let Some(probe) = file_identity::probe_path_fast(&norm) {
         let item_type = if probe.is_dir {
-            if is_app_bundle_name_or_path(Path::new(&path)) {
+            if is_app_bundle_name_or_path(Path::new(&norm)) {
                 "exe"
             } else {
                 "folder"
             }
         } else {
             classify_by_extension(
-                Path::new(&path)
+                Path::new(&norm)
                     .extension()
                     .and_then(|e| e.to_str())
                     .map(|e| e.to_lowercase())
@@ -386,26 +563,27 @@ fn probe_import_entry(path: String) -> Result<AddFileMeta, AddItemFailure> {
             )
         };
         let sig = if !probe.is_dir && !probe.is_cloud_placeholder && probe.size > 0 {
-            file_identity::compute_signature(&path)
+            file_identity::compute_signature(&norm)
         } else {
             None
         };
         return Ok(AddFileMeta {
-            name: get_name(&path),
-            path,
+            name: get_name(&norm),
+            path: norm,
             item_type,
             identity: probe.identity,
             sig,
             times: (probe.fs_created_at, probe.fs_modified_at),
         });
     }
-    if std::fs::symlink_metadata(&path).is_err() {
+    // 用 metadata（跟随符号链接）拒绝悬空符号链接，避免把失效链接误入库为存活对象
+    if std::fs::metadata(&norm).is_err() {
         return Err(AddItemFailure {
             path,
             error: "路径不存在".to_string(),
         });
     }
-    Ok(collect_add_meta(&path))
+    Ok(collect_add_meta(&norm))
 }
 
 /// 用预采集的元数据落库（单条与批量导入共用同一去重/冲突决策逻辑）。
@@ -418,133 +596,114 @@ fn add_one_with_meta(conn: &Connection, meta: &AddFileMeta) -> Result<(Item, boo
     // 名称/类型已在锁外采集阶段算好（detect_type 含 FS IO），此处直接复用
     let name = meta.name.as_str();
     let item_type = meta.item_type;
-    // 有效身份：默认取捕获到的身份；若与既有同身份记录发生签名冲突（克隆盘卷序列号重复），
-    // 降级为无身份处理，避免改写既有记录、也避开身份唯一索引冲突。
+    // 有效身份：默认取捕获到的身份；若另一路径仍有存活的同身份记录（硬链接或克隆盘卷号撞车），
+    // 降级为无身份处理，避免劫持既有记录或撞上身份唯一索引。
     let mut effective_identity = identity;
 
     if let Some(idn) = identity {
-        // 连同既有记录的路径与内容签名一起取出：签名用于二次校验，路径用于区分冲突情形。
-        let existing: Option<(i64, String, Option<i64>, Option<i64>, Option<i64>)> = conn
+        let existing: Option<(i64, String, String)> = conn
             .prepare_cached(
-                "SELECT id, path, sig_size, sig_head, sig_tail FROM items \
-                 WHERE volume_serial = ?1 AND file_id = ?2",
+                "SELECT id, path, type FROM items WHERE volume_serial = ?1 AND file_id = ?2",
             )
             .map_err(|e| e.to_string())?
             .query_row(
                 params![idn.volume_serial as i64, idn.file_id_hex()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
 
-        if let Some((existing_id, existing_path, esize, ehead, etail)) = existing {
-            // 二次校验：卷序列号在克隆/镜像盘上可能重复，使不同物理文件共享 (vol,fid)。
-            // 若新文件与既有记录都带内容签名且不一致，判为身份冲突。
-            // 任一方缺签名时无法反证，沿用身份判定（保持既有行为）。
-            let conflict = match (sig, esize, ehead, etail) {
-                (Some(ns), Some(es), Some(eh), Some(et)) => {
-                    ns.size as i64 != es || ns.head_hash as i64 != eh || ns.tail_hash as i64 != et
-                }
-                _ => false,
-            };
-            if conflict {
-                // 先区分「同一路径原地编辑」（file_id 与路径都未变，仅文件内容被改写）与「克隆盘异文件」：
-                // - 同一路径 → 原地编辑，直接刷新既有记录签名；
-                // - 不同路径且既有记录 path 仍存在 → 克隆盘撞车 → 降级无身份插入；
-                // - 既有记录 path 已不存在 → 同一文件被移动且编辑 → 更新既有记录位置并刷新签名。
-                let same_path = if cfg!(any(windows, target_os = "macos")) {
-                    existing_path.replace('/', "\\").eq_ignore_ascii_case(&path.replace('/', "\\"))
-                } else {
-                    existing_path == path
-                };
-                if !same_path && Path::new(&existing_path).exists() {
-                    effective_identity = None;
-                } else {
-                    // 路径/名称刷新时同步用 detect_type 重算 type：改名/移动可能改变扩展名，
-                    // type 须与当前路径一致（INSERT 路径的 detect_type 口径不变）。
-                    if let Some(ns) = sig {
-                        conn.execute(
-                            "UPDATE items SET path = ?1, name = ?2, type = ?3, is_missing = 0, \
-                             sig_size = ?4, sig_head = ?5, sig_tail = ?6 WHERE id = ?7",
-                            params![
-                                path,
-                                name,
-                                item_type,
-                                ns.size as i64,
-                                ns.head_hash as i64,
-                                ns.tail_hash as i64,
-                                existing_id
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                    } else {
-                        conn.execute(
-                            "UPDATE items SET path = ?1, name = ?2, type = ?3, is_missing = 0 WHERE id = ?4",
-                            params![path, name, item_type, existing_id],
-                        )
-                        .map_err(|e| e.to_string())?;
-                    }
-                    return select_item_by_id(conn, existing_id).map(|item| (item, false));
-                }
+        if let Some((existing_id, existing_path, existing_type)) = existing {
+            let same_path = path_key_eq(&existing_path, path);
+            // 无论签名是否冲突，只要另一条物理路径仍在盘上存活（硬链接 / 同内容克隆盘 / 异内容克隆盘 / 目录或空文件撞车），
+            // 均不得劫持既有记录的路径（避免监视目录内硬链接来回覆写乒乓）。
+            if !same_path && path_presence(&existing_path) != PathPresence::Absent {
+                effective_identity = None;
             } else {
-                // 已管理同一文件（即使被改名/移动过）→ 更新到最新位置、清除失效标记后返回。
                 conn.execute(
-                    "UPDATE items SET path = ?1, name = ?2, type = ?3, is_missing = 0 WHERE id = ?4",
-                    params![path, name, item_type, existing_id],
+                    "UPDATE items SET path = ?1, name = ?2, type = ?3, is_missing = 0, \
+                     sig_size = ?4, sig_head = ?5, sig_tail = ?6, \
+                     fs_created_at = COALESCE(?7, fs_created_at), \
+                     fs_modified_at = COALESCE(?8, fs_modified_at) \
+                     WHERE id = ?9",
+                    params![
+                        path,
+                        name,
+                        item_type,
+                        sig.map(|s| s.size as i64),
+                        sig.map(|s| s.head_hash as i64),
+                        sig.map(|s| s.tail_hash as i64),
+                        meta.times.0,
+                        meta.times.1,
+                        existing_id
+                    ],
                 )
                 .map_err(|e| e.to_string())?;
+                if !same_path && existing_type == "folder" && item_type == "folder" {
+                    let _ = sync_linked_cabinets_for_moved_folder(conn, &existing_path, path);
+                    let _ = crate::services::watch_service::migrate_ignored_paths_prefix(
+                        conn,
+                        &existing_path,
+                        path,
+                    );
+                }
                 return select_item_by_id(conn, existing_id).map(|item| (item, false));
             }
         }
     }
 
-    // 身份查询未命中（含本次未取到身份、身份冲突降级）→ 按 path 去重。
-    // 不能只限 effective_identity.is_none() 才走这里：既有记录身份列为 NULL、本次却
-    // 取到身份时身份查询必然 miss，若跳过 path 去重会重复 INSERT 同路径行
-    // （v005 起 path 无唯一约束，数据库层面不再兜底）。
-    let existing_by_path: Option<(i64, Option<String>)> = conn
-        .prepare_cached("SELECT id, file_id FROM items WHERE path = ?1")
-        .map_err(|e| e.to_string())?
-        .query_row([path], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()
-        .map_err(|e| e.to_string())?;
-
-    if let Some((existing_id, efid)) = existing_by_path {
-        // 既有记录带身份且本次也取到身份：身份查询刚 miss ⇒ 二者必不同——path 处文件
-        // 已被替换成另一个文件。此时不合并：落到下方为新文件 INSERT 新行，旧行留待对账
-        // 按身份重定位，避免新文件错挂到旧身份上（启动时会重定位到已移走的原文件）。
-        if !(efid.is_some() && effective_identity.is_some()) {
-            if efid.is_none() {
-                if let Some(idn) = effective_identity {
-                    // 既有记录无身份而本次取到身份 → 顺手回填身份与内容签名。
-                    // 身份查询刚 miss，回填必不撞身份唯一索引。
-                    // 同路径下文件可能被替换过（如目录换成同名 exe），一并刷新 type。
-                    conn.execute(
-                        "UPDATE items SET name = ?1, type = ?2, is_missing = 0, \
-                         volume_serial = ?3, file_id = ?4, sig_size = ?5, sig_head = ?6, sig_tail = ?7 \
-                         WHERE id = ?8",
-                        params![
-                            name,
-                            item_type,
-                            idn.volume_serial as i64,
-                            idn.file_id_hex(),
-                            sig.map(|s| s.size as i64),
-                            sig.map(|s| s.head_hash as i64),
-                            sig.map(|s| s.tail_hash as i64),
-                            existing_id
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    return select_item_by_id(conn, existing_id).map(|item| (item, false));
-                }
+    // 身份查询未命中（含原地更新/原子保存换了 file_id、既有记录无身份、本次无身份或身份冲突降级）→ 按路径去重并自愈。
+    if let Some((existing_id, existing_type, _efid)) = find_existing_by_path(conn, path)? {
+        // 路径优先 + 身份自愈：同大类（文件对文件 / 文件夹对文件夹）时合并到既有记录，
+        // 避免应用更新、原子保存或文件夹监视通知在同一路径造出无标签重复项。
+        // 上方身份查询刚 miss，故写入 effective_identity 必不撞身份唯一索引。
+        if same_entry_kind(&existing_type, item_type == "folder") {
+            if let Some(idn) = effective_identity {
+                conn.execute(
+                    "UPDATE items SET path = ?1, name = ?2, type = ?3, is_missing = 0, \
+                     volume_serial = ?4, file_id = ?5, \
+                     sig_size = ?6, sig_head = ?7, sig_tail = ?8, \
+                     fs_created_at = COALESCE(?9, fs_created_at), \
+                     fs_modified_at = COALESCE(?10, fs_modified_at) \
+                     WHERE id = ?11",
+                    params![
+                        path,
+                        name,
+                        item_type,
+                        idn.volume_serial as i64,
+                        idn.file_id_hex(),
+                        sig.map(|s| s.size as i64),
+                        sig.map(|s| s.head_hash as i64),
+                        sig.map(|s| s.tail_hash as i64),
+                        meta.times.0,
+                        meta.times.1,
+                        existing_id
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                conn.execute(
+                    "UPDATE items SET path = ?1, name = ?2, type = ?3, is_missing = 0, \
+                     sig_size = COALESCE(?4, sig_size), \
+                     sig_head = COALESCE(?5, sig_head), \
+                     sig_tail = COALESCE(?6, sig_tail), \
+                     fs_created_at = COALESCE(?7, fs_created_at), \
+                     fs_modified_at = COALESCE(?8, fs_modified_at) \
+                     WHERE id = ?9",
+                    params![
+                        path,
+                        name,
+                        item_type,
+                        sig.map(|s| s.size as i64),
+                        sig.map(|s| s.head_hash as i64),
+                        sig.map(|s| s.tail_hash as i64),
+                        meta.times.0,
+                        meta.times.1,
+                        existing_id
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
             }
-            // 其余合并情形（本次无身份或身份冲突降级）：刷新名称并清除失效标记，
-            // 不触碰其已有身份列。type 同步刷新（同路径文件可能已被替换）。
-            conn.execute(
-                "UPDATE items SET name = ?1, type = ?2, is_missing = 0 WHERE id = ?3",
-                params![name, item_type, existing_id],
-            )
-            .map_err(|e| e.to_string())?;
             return select_item_by_id(conn, existing_id).map(|item| (item, false));
         }
     }
@@ -593,7 +752,9 @@ pub(crate) fn add_item_with<C: Deref<Target = Connection>>(
     let meta = collect_add_meta(path);
     let conn = get_conn();
     crate::db::ensure_writes_allowed()?;
-    add_one_with_meta(&conn, &meta).map(|(item, _)| item)
+    let (item, _) = add_one_with_meta(&conn, &meta)?;
+    crate::services::watch_service::unignore_path(&conn, &meta.path)?;
+    Ok(item)
 }
 
 #[derive(Serialize)]
@@ -624,7 +785,10 @@ pub struct AddItemsContext {
 }
 
 fn path_key(path: &str) -> String {
-    path.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    normalize_user_path(path)
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
 }
 
 fn fail_all_metas(metas: Vec<AddFileMeta>, failed: Vec<AddItemFailure>, error: String) -> AddItemsResult {
@@ -925,6 +1089,22 @@ pub fn remove_items_and_files_db(
         if crate::lifecycle::is_shutting_down() {
             return Err("应用正在退出，已取消删除本地文件".to_string());
         }
+        // 防止原路径已被库内另一对象占用时误把无关对象的本地文件送进回收站。
+        if let Some(live_id) = file_identity::get_identity(&path) {
+            let owned_by_other = db
+                .query_conn()
+                .ok()
+                .and_then(|ro| identity_owned_by_other(ro.conn(), live_id, id).ok())
+                .unwrap_or(false);
+            if owned_by_other {
+                failed.push(RemoveFileFailure {
+                    id,
+                    path,
+                    error: "该路径当前指向库内另一个对象，已取消删除本地文件以免误删".to_string(),
+                });
+                continue;
+            }
+        }
         match crate::services::recycle_bin::move_to_recycle_bin(&path) {
             Ok(()) => recycled.push((id, path)),
             Err(error) => failed.push(RemoveFileFailure { id, path, error }),
@@ -1007,6 +1187,16 @@ pub fn remove_items_and_files(conn: &Connection, ids: &[i64]) -> Result<RemoveIt
     let mut removed_ids = Vec::new();
     let mut failed = Vec::new();
     for (id, path) in targets {
+        if let Some(live_id) = file_identity::get_identity(&path) {
+            if identity_owned_by_other(conn, live_id, id).unwrap_or(false) {
+                failed.push(RemoveFileFailure {
+                    id,
+                    path,
+                    error: "该路径当前指向库内另一个对象，已取消删除本地文件以免误删".to_string(),
+                });
+                continue;
+            }
+        }
         match crate::services::recycle_bin::move_to_recycle_bin(&path) {
             Ok(()) => removed_ids.push(id),
             Err(error) => failed.push(RemoveFileFailure { id, path, error }),
@@ -1282,13 +1472,38 @@ pub fn set_favorites(conn: &Connection, ids: &[i64], favorite: bool) -> Result<(
 pub fn reconcile_items(conn: &Connection) -> Result<(), String> {
     let rows = read_reconcile_snapshot(conn)?;
     let writes = plan_reconcile(rows);
-    apply_reconcile(conn, &writes)
+    let _ = apply_reconcile(conn, &writes)?;
+    Ok(())
+}
+
+/// 实际落库计数：以受影响行数而非计划长度为准，避免冲突回填或过期 CAS 触发虚假刷新风暴。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ApplyReconcileCounts {
+    pub applied: usize,
+    pub marked_missing: usize,
+    pub relocated: usize,
+    pub cleared: usize,
+    pub healed: usize,
+    /// 是否有监视根（watch_roots）在本次对账中重定位或恢复/失效，需要重载 FolderWatchHub。
+    pub watch_affected: bool,
+}
+
+impl ApplyReconcileCounts {
+    pub fn merge(&mut self, other: Self) {
+        self.applied += other.applied;
+        self.marked_missing += other.marked_missing;
+        self.relocated += other.relocated;
+        self.cleared += other.cleared;
+        self.healed += other.healed;
+        self.watch_affected |= other.watch_affected;
+    }
 }
 
 /// 对账快照行（锁内一次性读出，随后据此在锁外做重 IO）。
 pub struct ReconcileRow {
     id: i64,
     path: String,
+    item_type: String,
     volume_serial: Option<i64>,
     file_id: Option<String>,
     is_missing: i64,
@@ -1315,6 +1530,16 @@ pub struct ReconcileGuard {
 pub enum ReconcileWrite {
     /// 回填文件身份（卷序列号 + 文件ID）。
     BackfillIdentity { id: i64, volume_serial: i64, file_id: String, expected: ReconcileGuard },
+    /// 路径优先 + 身份自愈：原路径文件被原地更新/原子保存换了 file_id，刷新身份、类型、签名与时间并清失效标记。
+    HealIdentity {
+        id: i64,
+        volume_serial: i64,
+        file_id: String,
+        new_type: &'static str,
+        new_sig: Option<(i64, i64, i64)>,
+        new_times: FileTimes,
+        expected: ReconcileGuard,
+    },
     /// 惰性回填内容签名（大小 + 首/尾哈希）。
     BackfillSignature { id: i64, size: i64, head: i64, tail: i64, expected: ReconcileGuard },
     /// 文件在原路径且曾失效 → 清除失效标记。
@@ -1355,7 +1580,7 @@ fn read_reconcile_scope(conn: &Connection, cabinet_id: Option<i64>) -> Result<Ve
         for chunk in member_ids.chunks(IN_CHUNK) {
             let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
             let sql = format!(
-                "SELECT id, path, volume_serial, file_id, is_missing, sig_size, fs_created_at, fs_modified_at \
+                "SELECT id, path, COALESCE(type, 'exe'), volume_serial, file_id, is_missing, sig_size, fs_created_at, fs_modified_at \
                  FROM items WHERE id IN ({placeholders})"
             );
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
@@ -1366,12 +1591,13 @@ fn read_reconcile_scope(conn: &Connection, cabinet_id: Option<i64>) -> Result<Ve
                     Ok(ReconcileRow {
                         id: r.get(0)?,
                         path: r.get(1)?,
-                        volume_serial: r.get(2)?,
-                        file_id: r.get(3)?,
-                        is_missing: r.get(4)?,
-                        sig_size: r.get(5)?,
-                        fs_created_at: r.get(6)?,
-                        fs_modified_at: r.get(7)?,
+                        item_type: r.get(2)?,
+                        volume_serial: r.get(3)?,
+                        file_id: r.get(4)?,
+                        is_missing: r.get(5)?,
+                        sig_size: r.get(6)?,
+                        fs_created_at: r.get(7)?,
+                        fs_modified_at: r.get(8)?,
                     })
                 })
                 .map_err(|e| e.to_string())?;
@@ -1380,19 +1606,20 @@ fn read_reconcile_scope(conn: &Connection, cabinet_id: Option<i64>) -> Result<Ve
         return Ok(out);
     }
     let mut stmt = conn
-        .prepare("SELECT id, path, volume_serial, file_id, is_missing, sig_size, fs_created_at, fs_modified_at FROM items")
+        .prepare("SELECT id, path, COALESCE(type, 'exe'), volume_serial, file_id, is_missing, sig_size, fs_created_at, fs_modified_at FROM items")
         .map_err(|e| e.to_string())?;
     let mapped = stmt
         .query_map([], |r| {
             Ok(ReconcileRow {
                 id: r.get(0)?,
                 path: r.get(1)?,
-                volume_serial: r.get(2)?,
-                file_id: r.get(3)?,
-                is_missing: r.get(4)?,
-                sig_size: r.get(5)?,
-                fs_created_at: r.get(6)?,
-                fs_modified_at: r.get(7)?,
+                item_type: r.get(2)?,
+                volume_serial: r.get(3)?,
+                file_id: r.get(4)?,
+                is_missing: r.get(5)?,
+                sig_size: r.get(6)?,
+                fs_created_at: r.get(7)?,
+                fs_modified_at: r.get(8)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -1401,26 +1628,107 @@ fn read_reconcile_scope(conn: &Connection, cabinet_id: Option<i64>) -> Result<Ve
         .collect())
 }
 
-/// 【对账·第二段】不持 DB 锁：对每个对象做 exists()/get_identity(FFI)/compute_signature(读文件)/
-/// resolve_path(FFI 枚举盘符) 等重 IO，产出写入计划。纯文件系统访问，不触碰数据库，
-/// 故可在释放全局 DB 锁后执行——这是把重 IO 移出锁的关键一段。
+/// 【对账·第二段】不持 DB 锁：路径优先 + 身份自愈，仅路径消失/跨大类/身份被库内他项占用时走 File ID 重定位。
 enum RowProbeOutcome {
     Present(Vec<ReconcileWrite>),
     Indeterminate,
-    Missing(ReconcileRow),
+    ResolveByIdentity(ReconcileRow),
 }
 
-fn probe_reconcile_row(row: ReconcileRow) -> RowProbeOutcome {
+type IdentityOwnerMap = std::collections::HashMap<(u32, u64), i64>;
+
+fn probe_reconcile_row(
+    row: ReconcileRow,
+    owners: &IdentityOwnerMap,
+    live_paths: &HashSet<String>,
+) -> RowProbeOutcome {
     let expected = || ReconcileGuard {
         path: row.path.clone(),
         is_missing: row.is_missing,
     };
-    let has_id = row.volume_serial.is_some() && row.file_id.is_some();
+    // 同路径上若已存在存活记录，失效历史重复行不得走路径优先抢占存活项的新 file_id，只允许按自身旧身份重定位。
+    if row.is_missing != 0 && live_paths.contains(&path_key(&row.path)) {
+        return RowProbeOutcome::ResolveByIdentity(row);
+    }
+    let stored_id = row_identity(row.volume_serial, row.file_id.clone());
 
     // 快路径：优先单句柄 `probe_path_fast`（一次系统调用拿到时间戳、身份与云占位标记）
     if let Some(probe) = file_identity::probe_path_fast(&row.path) {
-        let mut local = Vec::new();
+        let disk_is_folder = is_folder_on_disk(&row.path, probe.is_dir);
+        if !same_entry_kind(&row.item_type, disk_is_folder) {
+            return RowProbeOutcome::ResolveByIdentity(row);
+        }
         let times = (probe.fs_created_at, probe.fs_modified_at);
+        match (stored_id, probe.identity) {
+            // 同路径但 file_id 已变（应用原地更新、原子保存、Scoop current 切换等）：
+            // 若新 file_id 未被库内他项占用则自动愈合；若属于库内另一条对象则转按原 ID 重定位。
+            (Some(stored), Some(newid)) if stored != newid => {
+                let unix_vol_only = cfg!(unix) && stored.file_id == newid.file_id;
+                let owned_by_other = owners
+                    .get(&(newid.volume_serial, newid.file_id))
+                    .is_some_and(|&owner| owner != row.id);
+                if owned_by_other {
+                    return RowProbeOutcome::ResolveByIdentity(row);
+                }
+                if unix_vol_only {
+                    let mut local = Vec::new();
+                    local.push(ReconcileWrite::BackfillIdentity {
+                        id: row.id,
+                        volume_serial: newid.volume_serial as i64,
+                        file_id: newid.file_id_hex(),
+                        expected: expected(),
+                    });
+                    if times != (row.fs_created_at, row.fs_modified_at) {
+                        local.push(ReconcileWrite::FileTimes {
+                            id: row.id,
+                            created: times.0,
+                            modified: times.1,
+                            expected: expected(),
+                        });
+                    }
+                    if row.is_missing != 0 {
+                        local.push(ReconcileWrite::ClearMissing {
+                            id: row.id,
+                            expected: expected(),
+                        });
+                    }
+                    return RowProbeOutcome::Present(local);
+                }
+                let new_type = if probe.is_dir {
+                    if is_app_bundle_name_or_path(Path::new(&row.path)) {
+                        "exe"
+                    } else {
+                        "folder"
+                    }
+                } else {
+                    classify_by_extension(
+                        Path::new(&row.path)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_lowercase())
+                            .as_deref(),
+                    )
+                };
+                let new_sig = if !probe.is_dir && !probe.is_cloud_placeholder && probe.size > 0 {
+                    file_identity::compute_signature(&row.path)
+                        .map(|s| (s.size as i64, s.head_hash as i64, s.tail_hash as i64))
+                } else {
+                    None
+                };
+                return RowProbeOutcome::Present(vec![ReconcileWrite::HealIdentity {
+                    id: row.id,
+                    volume_serial: newid.volume_serial as i64,
+                    file_id: newid.file_id_hex(),
+                    new_type,
+                    new_sig,
+                    new_times: times,
+                    expected: expected(),
+                }]);
+            }
+            _ => {}
+        }
+
+        let mut local = Vec::new();
         if times != (row.fs_created_at, row.fs_modified_at) {
             local.push(ReconcileWrite::FileTimes {
                 id: row.id,
@@ -1429,21 +1737,12 @@ fn probe_reconcile_row(row: ReconcileRow) -> RowProbeOutcome {
                 expected: expected(),
             });
         }
-        if !has_id {
+        if stored_id.is_none() {
             if let Some(newid) = probe.identity {
-                local.push(ReconcileWrite::BackfillIdentity {
-                    id: row.id,
-                    volume_serial: newid.volume_serial as i64,
-                    file_id: newid.file_id_hex(),
-                    expected: expected(),
-                });
-            }
-        } else if cfg!(unix) {
-            // macOS/Unix 从旧版 st_dev 升级到持久卷 UUID 键或外置卷重挂后，同路径同 inode 时自动愈合 volume_serial
-            if let (Some(stored), Some(newid)) =
-                (row_identity(row.volume_serial, row.file_id.clone()), probe.identity)
-            {
-                if stored.file_id == newid.file_id && stored.volume_serial != newid.volume_serial {
+                let owned_by_other = owners
+                    .get(&(newid.volume_serial, newid.file_id))
+                    .is_some_and(|&owner| owner != row.id);
+                if !owned_by_other {
                     local.push(ReconcileWrite::BackfillIdentity {
                         id: row.id,
                         volume_serial: newid.volume_serial as i64,
@@ -1475,8 +1774,34 @@ fn probe_reconcile_row(row: ReconcileRow) -> RowProbeOutcome {
     }
 
     if let Ok(metadata) = std::fs::metadata(&row.path) {
+        let disk_is_folder = is_folder_on_disk(&row.path, metadata.is_dir());
+        if !same_entry_kind(&row.item_type, disk_is_folder) {
+            return RowProbeOutcome::ResolveByIdentity(row);
+        }
         let mut local = Vec::new();
         let (created, modified) = file_times(&metadata);
+        let live_id = file_identity::get_identity(&row.path);
+        if let (Some(stored), Some(newid)) = (stored_id, live_id) {
+            if stored != newid {
+                let owned_by_other = owners
+                    .get(&(newid.volume_serial, newid.file_id))
+                    .is_some_and(|&owner| owner != row.id);
+                if owned_by_other {
+                    return RowProbeOutcome::ResolveByIdentity(row);
+                }
+                let new_sig = file_identity::compute_signature(&row.path)
+                    .map(|s| (s.size as i64, s.head_hash as i64, s.tail_hash as i64));
+                return RowProbeOutcome::Present(vec![ReconcileWrite::HealIdentity {
+                    id: row.id,
+                    volume_serial: newid.volume_serial as i64,
+                    file_id: newid.file_id_hex(),
+                    new_type: detect_type(&row.path),
+                    new_sig,
+                    new_times: (created, modified),
+                    expected: expected(),
+                }]);
+            }
+        }
         if (created, modified) != (row.fs_created_at, row.fs_modified_at) {
             local.push(ReconcileWrite::FileTimes {
                 id: row.id,
@@ -1485,14 +1810,19 @@ fn probe_reconcile_row(row: ReconcileRow) -> RowProbeOutcome {
                 expected: expected(),
             });
         }
-        if !has_id {
-            if let Some(newid) = file_identity::get_identity(&row.path) {
-                local.push(ReconcileWrite::BackfillIdentity {
-                    id: row.id,
-                    volume_serial: newid.volume_serial as i64,
-                    file_id: newid.file_id_hex(),
-                    expected: expected(),
-                });
+        if stored_id.is_none() {
+            if let Some(newid) = live_id {
+                let owned_by_other = owners
+                    .get(&(newid.volume_serial, newid.file_id))
+                    .is_some_and(|&owner| owner != row.id);
+                if !owned_by_other {
+                    local.push(ReconcileWrite::BackfillIdentity {
+                        id: row.id,
+                        volume_serial: newid.volume_serial as i64,
+                        file_id: newid.file_id_hex(),
+                        expected: expected(),
+                    });
+                }
             }
         }
         if row.sig_size.is_none() {
@@ -1520,12 +1850,27 @@ fn probe_reconcile_row(row: ReconcileRow) -> RowProbeOutcome {
         return RowProbeOutcome::Indeterminate;
     }
 
-    RowProbeOutcome::Missing(row)
+    RowProbeOutcome::ResolveByIdentity(row)
 }
 
 pub fn plan_reconcile(rows: Vec<ReconcileRow>) -> Vec<ReconcileWrite> {
+    let mut owners: IdentityOwnerMap = std::collections::HashMap::with_capacity(rows.len());
+    let mut live_paths: HashSet<String> = HashSet::with_capacity(rows.len());
+    for row in &rows {
+        if let Some(idn) = row_identity(row.volume_serial, row.file_id.clone()) {
+            owners.insert((idn.volume_serial, idn.file_id), row.id);
+        }
+        if row.is_missing == 0 {
+            live_paths.insert(path_key(&row.path));
+        }
+    }
+    let owners_ref = &owners;
+    let live_paths_ref = &live_paths;
+
     let outcomes: Vec<RowProbeOutcome> = if rows.len() < 32 {
-        rows.into_iter().map(probe_reconcile_row).collect()
+        rows.into_iter()
+            .map(|row| probe_reconcile_row(row, owners_ref, live_paths_ref))
+            .collect()
     } else {
         let total = rows.len();
         let workers = std::thread::available_parallelism()
@@ -1547,7 +1892,7 @@ pub fn plan_reconcile(rows: Vec<ReconcileRow>) -> Vec<ReconcileWrite> {
                 .map(|part| {
                     scope.spawn(move || {
                         part.into_iter()
-                            .map(probe_reconcile_row)
+                            .map(|row| probe_reconcile_row(row, owners_ref, live_paths_ref))
                             .collect::<Vec<_>>()
                     })
                 })
@@ -1571,7 +1916,7 @@ pub fn plan_reconcile(rows: Vec<ReconcileRow>) -> Vec<ReconcileWrite> {
                 continue;
             }
             RowProbeOutcome::Indeterminate => continue,
-            RowProbeOutcome::Missing(r) => r,
+            RowProbeOutcome::ResolveByIdentity(r) => r,
         };
         let identity = row_identity(row.volume_serial, row.file_id);
         let expected = || ReconcileGuard {
@@ -1627,102 +1972,183 @@ pub fn plan_reconcile(rows: Vec<ReconcileRow>) -> Vec<ReconcileWrite> {
     writes
 }
 
-/// 【对账·第三段】锁内批量回写：把写入计划包在单个事务里原子应用。
-/// 各条写入的容错策略与原内联实现一致：身份回填失败记日志、其余静默忽略。
+fn is_watched_item(conn: &Connection, id: i64) -> bool {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM watch_roots WHERE item_id = ?1 AND enabled = 1)")
+        .ok()
+        .and_then(|mut s| s.query_row([id], |r| r.get::<_, bool>(0)).ok())
+        .unwrap_or(false)
+}
+
+/// 【对账·第三段】锁内批量回写：把写入计划包在单个事务里原子应用，并返回实际生效行数统计。
 /// 每条写入带计划期快照守卫（WHERE path/is_missing 等于快照值）：不一致说明
 /// 用户在对账窗口内重新拖入/移动过该对象，本条过期写入自然落空（0 行受影响）。
-pub fn apply_reconcile(conn: &Connection, writes: &[ReconcileWrite]) -> Result<(), String> {
+pub fn apply_reconcile(conn: &Connection, writes: &[ReconcileWrite]) -> Result<ApplyReconcileCounts, String> {
+    let mut counts = ApplyReconcileCounts::default();
     if writes.is_empty() {
-        return Ok(());
+        return Ok(counts);
     }
     crate::db::ensure_writes_allowed()?;
     let tx = crate::db::write_tx(&conn).map_err(|e| e.to_string())?;
     for w in writes {
         match w {
             ReconcileWrite::BackfillIdentity { id, volume_serial, file_id, expected } => {
-                if let Err(e) = tx.execute(
+                match tx.execute(
                     "UPDATE items SET volume_serial = ?1, file_id = ?2 \
-                     WHERE id = ?3 AND path = ?4 AND is_missing = ?5",
+                     WHERE id = ?3 AND path = ?4 AND is_missing = ?5 \
+                       AND NOT EXISTS (SELECT 1 FROM items WHERE volume_serial = ?1 AND file_id = ?2 AND id != ?3)",
                     params![volume_serial, file_id, id, expected.path, expected.is_missing],
                 ) {
-                    log::warn!("[reconcile] 回填 file_id 失败 (item {}): {}", id, e);
+                    Ok(n) => counts.applied += n,
+                    Err(e) => log::warn!("[reconcile] 回填 file_id 失败 (item {}): {}", id, e),
+                }
+            }
+            ReconcileWrite::HealIdentity { id, volume_serial, file_id, new_type, new_sig, new_times, expected } => {
+                let (created, modified) = new_times;
+                let (sig_size, sig_head, sig_tail) = match new_sig {
+                    Some((s, h, t)) => (Some(*s), Some(*h), Some(*t)),
+                    None => (None, None, None),
+                };
+                match tx.execute(
+                    "UPDATE items SET volume_serial = ?1, file_id = ?2, type = ?3, is_missing = 0, \
+                     sig_size = ?4, sig_head = ?5, sig_tail = ?6, \
+                     fs_created_at = COALESCE(?7, fs_created_at), fs_modified_at = COALESCE(?8, fs_modified_at) \
+                     WHERE id = ?9 AND path = ?10 AND is_missing = ?11 \
+                       AND NOT EXISTS (SELECT 1 FROM items WHERE volume_serial = ?1 AND file_id = ?2 AND id != ?9)",
+                    params![
+                        volume_serial, file_id, new_type, sig_size, sig_head, sig_tail,
+                        created, modified, id, expected.path, expected.is_missing
+                    ],
+                ) {
+                    Ok(n) if n > 0 => {
+                        counts.applied += n;
+                        counts.healed += n;
+                        if expected.is_missing != 0 {
+                            counts.cleared += n;
+                            if is_watched_item(&tx, *id) {
+                                counts.watch_affected = true;
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::warn!("[reconcile] 自愈 file_id 失败 (item {}): {}", id, e),
                 }
             }
             ReconcileWrite::BackfillSignature { id, size, head, tail, expected } => {
-                let _ = tx.execute(
+                if let Ok(n) = tx.execute(
                     "UPDATE items SET sig_size = ?1, sig_head = ?2, sig_tail = ?3 \
                      WHERE id = ?4 AND path = ?5 AND is_missing = ?6",
                     params![size, head, tail, id, expected.path, expected.is_missing],
-                );
+                ) {
+                    counts.applied += n;
+                }
             }
             ReconcileWrite::ClearMissing { id, expected } => {
-                let _ = tx.execute(
+                if let Ok(n) = tx.execute(
                     "UPDATE items SET is_missing = 0 WHERE id = ?1 AND path = ?2 AND is_missing = ?3",
                     params![id, expected.path, expected.is_missing],
-                );
+                ) {
+                    if n > 0 {
+                        counts.applied += n;
+                        counts.cleared += n;
+                        if is_watched_item(&tx, *id) {
+                            counts.watch_affected = true;
+                        }
+                    }
+                }
             }
             ReconcileWrite::Relocate { id, new_path, new_name, new_type, new_sig, new_times, expected } => {
                 // 回写时再校验一次：计划生成后目标可能已消失或形态不可用，避免覆盖原名
                 let Some(accepted) = accepted_relocate_path(new_path) else {
                     if expected.is_missing == 0 && presence_of_candidate(new_path) != PathPresence::Indeterminate {
-                        let _ = tx.execute(
+                        if let Ok(n) = tx.execute(
                             "UPDATE items SET is_missing = 1 WHERE id = ?1 AND path = ?2 AND is_missing = ?3",
                             params![id, expected.path, expected.is_missing],
-                        );
+                        ) {
+                            if n > 0 {
+                                counts.applied += n;
+                                counts.marked_missing += n;
+                                if is_watched_item(&tx, *id) {
+                                    counts.watch_affected = true;
+                                }
+                            }
+                        }
                     }
                     continue;
                 };
                 let new_path = &accepted;
-                // 重定位时若已采到内容签名则一并刷新（见 plan_reconcile）；文件时间随新路径更新
+                // 重定位时无论新签名是否为空都一并刷新（清空过期签名），文件时间随新路径更新
                 let (created, modified) = new_times;
-                let _ = match new_sig {
-                    Some((size, head, tail)) => tx.execute(
-                        "UPDATE items SET path = ?1, name = ?2, type = ?3, is_missing = 0, \
-                         sig_size = ?4, sig_head = ?5, sig_tail = ?6, fs_created_at = ?7, fs_modified_at = ?8 \
-                         WHERE id = ?9 AND path = ?10 AND is_missing = ?11",
-                        params![
-                            new_path, new_name, new_type, size, head, tail, created, modified, id,
-                            expected.path, expected.is_missing
-                        ],
-                    ),
-                    None => tx.execute(
-                        "UPDATE items SET path = ?1, name = ?2, type = ?3, is_missing = 0, \
-                         fs_created_at = ?4, fs_modified_at = ?5 \
-                         WHERE id = ?6 AND path = ?7 AND is_missing = ?8",
-                        params![new_path, new_name, new_type, created, modified, id, expected.path, expected.is_missing],
-                    ),
+                let (sig_size, sig_head, sig_tail) = match new_sig {
+                    Some((s, h, t)) => (Some(*s), Some(*h), Some(*t)),
+                    None => (None, None, None),
                 };
+                if let Ok(n) = tx.execute(
+                    "UPDATE items SET path = ?1, name = ?2, type = ?3, is_missing = 0, \
+                     sig_size = ?4, sig_head = ?5, sig_tail = ?6, fs_created_at = ?7, fs_modified_at = ?8 \
+                     WHERE id = ?9 AND path = ?10 AND is_missing = ?11",
+                    params![
+                        new_path, new_name, new_type, sig_size, sig_head, sig_tail,
+                        created, modified, id, expected.path, expected.is_missing
+                    ],
+                ) {
+                    if n > 0 {
+                        counts.applied += n;
+                        counts.relocated += n;
+                        if *new_type == "folder" {
+                            if sync_linked_cabinets_for_moved_folder(&tx, &expected.path, new_path).unwrap_or(0) > 0 {
+                                counts.watch_affected = true;
+                            }
+                            let _ = crate::services::watch_service::migrate_ignored_paths_prefix(
+                                &tx,
+                                &expected.path,
+                                new_path,
+                            );
+                        }
+                        if is_watched_item(&tx, *id) {
+                            counts.watch_affected = true;
+                        }
+                    }
+                }
             }
             ReconcileWrite::FileTimes { id, created, modified, expected } => {
-                let _ = tx.execute(
+                if let Ok(n) = tx.execute(
                     "UPDATE items SET fs_created_at = ?1, fs_modified_at = ?2 \
                      WHERE id = ?3 AND path = ?4 AND is_missing = ?5",
                     params![created, modified, id, expected.path, expected.is_missing],
-                );
+                ) {
+                    counts.applied += n;
+                }
             }
             ReconcileWrite::MarkMissing { id, expected } => {
-                let _ = tx.execute(
+                if let Ok(n) = tx.execute(
                     "UPDATE items SET is_missing = 1 WHERE id = ?1 AND path = ?2 AND is_missing = ?3",
                     params![id, expected.path, expected.is_missing],
-                );
+                ) {
+                    if n > 0 {
+                        counts.applied += n;
+                        counts.marked_missing += n;
+                        if is_watched_item(&tx, *id) {
+                            counts.watch_affected = true;
+                        }
+                    }
+                }
             }
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(counts)
 }
 
 /// 批量取对象当前有效路径（供「复制文件」等大选集操作使用）：
-/// ① 通过只读 `query_pool` 按 500 分块读取快照；② 在数据库锁外复用单个 `FileResolver` 核验/重定位；
-/// ③ 仅当存在状态愈合、重定位或新发现丢失时，才短暂获取一次写连接在单事务里按 CAS 守卫批量回写。
-pub fn resolve_existing_paths_batch(
+/// 与 `resolve_path` 保持同一「路径优先 + 身份自愈，路径不在时按 ID 重定位」口径。
+pub fn resolve_existing_paths_batch_with_watch(
     db: &crate::db::Database,
     ids: &[i64],
-) -> Result<(Vec<String>, usize), String> {
+) -> Result<(Vec<String>, usize, bool), String> {
     if ids.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), 0, false));
     }
-    let mut row_map: std::collections::HashMap<i64, (String, Option<i64>, Option<String>, i64)> =
+    let mut row_map: std::collections::HashMap<i64, (String, String, Option<i64>, Option<String>, i64)> =
         std::collections::HashMap::with_capacity(ids.len());
     {
         let ro = db.query_conn()?;
@@ -1732,7 +2158,7 @@ pub fn resolve_existing_paths_batch(
         for chunk in unique.chunks(IN_CHUNK) {
             let ph = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
             let sql = format!(
-                "SELECT id, path, volume_serial, file_id, is_missing FROM items WHERE id IN ({ph})"
+                "SELECT id, path, COALESCE(type, 'exe'), volume_serial, file_id, is_missing FROM items WHERE id IN ({ph})"
             );
             let mut stmt = ro.conn().prepare(&sql).map_err(|e| e.to_string())?;
             let params: Vec<&dyn rusqlite::ToSql> =
@@ -1743,9 +2169,10 @@ pub fn resolve_existing_paths_batch(
                         r.get::<_, i64>(0)?,
                         (
                             r.get::<_, String>(1)?,
-                            r.get::<_, Option<i64>>(2)?,
-                            r.get::<_, Option<String>>(3)?,
-                            r.get::<_, i64>(4)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<i64>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, i64>(5)?,
                         ),
                     ))
                 })
@@ -1758,7 +2185,24 @@ pub fn resolve_existing_paths_batch(
 
     enum Patch {
         ClearMissing { id: i64, path: String },
-        Relocate { id: i64, old_path: String, new_path: String, new_name: String },
+        HealVolume { id: i64, path: String, volume_serial: i64 },
+        HealIdentity {
+            id: i64,
+            path: String,
+            identity: FileIdentity,
+            new_type: &'static str,
+            new_sig: Option<(i64, i64, i64)>,
+            new_times: FileTimes,
+        },
+        Relocate {
+            id: i64,
+            old_path: String,
+            new_path: String,
+            new_name: String,
+            new_type: &'static str,
+            new_sig: Option<(i64, i64, i64)>,
+            new_times: FileTimes,
+        },
         MarkMissing { id: i64, path: String },
     }
 
@@ -1768,88 +2212,202 @@ pub fn resolve_existing_paths_batch(
     let mut resolver = file_identity::FileResolver::default();
 
     for &id in ids {
-        let Some((path, vol, fid, is_missing)) = row_map.get(&id).cloned() else {
+        let Some((path, item_type, vol, fid, is_missing)) = row_map.get(&id).cloned() else {
             missing += 1;
             continue;
         };
         let identity = row_identity(vol, fid);
-        match path_presence(&path) {
-            PathPresence::Present => {
-                let live_id = identity.and_then(|_| file_identity::get_identity(&path));
-                let same_file = match (identity, live_id) {
-                    (Some(idn), Some(found)) if found == idn => true,
-                    // macOS/Unix 卷重挂或旧版 st_dev 升级：同路径且 inode 一致即同一对象
-                    (Some(idn), Some(found)) if cfg!(unix) && found.file_id == idn.file_id => true,
-                    (Some(_), _) => false,
-                    (None, _) => true,
-                };
-                if same_file {
+
+        if let Some(probe) = file_identity::probe_path_fast(&path) {
+            let disk_is_folder = is_folder_on_disk(&path, probe.is_dir);
+            if same_entry_kind(&item_type, disk_is_folder) {
+                match (identity, probe.identity) {
+                    (Some(idn), Some(found)) if found == idn => {
+                        if is_missing != 0 {
+                            patches.push(Patch::ClearMissing { id, path: path.clone() });
+                        }
+                        paths.push(path);
+                        continue;
+                    }
+                    (Some(idn), Some(found)) if cfg!(unix) && found.file_id == idn.file_id => {
+                        patches.push(Patch::HealVolume {
+                            id,
+                            path: path.clone(),
+                            volume_serial: found.volume_serial as i64,
+                        });
+                        paths.push(path);
+                        continue;
+                    }
+                    (_, Some(found)) => {
+                        // 检查该新身份是否已归属库内他项；若属于他项则不抢占，改按旧身份定位
+                        let owned_by_other = db
+                            .query_conn()
+                            .ok()
+                            .and_then(|ro| identity_owned_by_other(ro.conn(), found, id).ok())
+                            .unwrap_or(false);
+                        if !(owned_by_other && identity.is_some()) {
+                            if !owned_by_other {
+                                let new_type = if probe.is_dir {
+                                    if is_app_bundle_name_or_path(Path::new(&path)) { "exe" } else { "folder" }
+                                } else {
+                                    classify_by_extension(
+                                        Path::new(&path).extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref(),
+                                    )
+                                };
+                                let new_sig = if !probe.is_dir && !probe.is_cloud_placeholder && probe.size > 0 {
+                                    file_identity::compute_signature(&path)
+                                        .map(|s| (s.size as i64, s.head_hash as i64, s.tail_hash as i64))
+                                } else {
+                                    None
+                                };
+                                patches.push(Patch::HealIdentity {
+                                    id,
+                                    path: path.clone(),
+                                    identity: found,
+                                    new_type,
+                                    new_sig,
+                                    new_times: (probe.fs_created_at, probe.fs_modified_at),
+                                });
+                            } else if is_missing != 0 {
+                                patches.push(Patch::ClearMissing { id, path: path.clone() });
+                            }
+                            paths.push(path);
+                            continue;
+                        }
+                    }
+                    (_, None) => {
+                        if is_missing != 0 {
+                            patches.push(Patch::ClearMissing { id, path: path.clone() });
+                        }
+                        paths.push(path);
+                        continue;
+                    }
+                }
+            }
+        } else {
+            match path_presence(&path) {
+                PathPresence::Present => {
                     if is_missing != 0 {
                         patches.push(Patch::ClearMissing { id, path: path.clone() });
                     }
                     paths.push(path);
                     continue;
                 }
-            }
-            PathPresence::Indeterminate => {
-                if std::path::Path::new(&path).exists() {
+                PathPresence::Indeterminate => {
+                    // 权限/瞬时 IO 不确定：与 launch 同口径，放行路径且不标失效
                     paths.push(path);
-                } else {
-                    missing += 1;
+                    continue;
                 }
-                continue;
+                PathPresence::Absent => {}
             }
-            PathPresence::Absent => {}
         }
 
         let mut relocated_ok = None;
         if let Some(idn) = identity {
             if let Some(found) = resolver.resolve(idn, &path) {
                 if let Some(new_path) = accepted_relocate_path(&found) {
-                    if std::path::Path::new(&new_path).exists() {
-                        patches.push(Patch::Relocate {
-                            id,
-                            old_path: path.clone(),
-                            new_name: get_name(&new_path),
-                            new_path: new_path.clone(),
-                        });
-                        relocated_ok = Some(new_path);
-                    }
+                    let new_type = detect_type(&new_path);
+                    let new_sig = file_identity::compute_signature(&new_path)
+                        .map(|s| (s.size as i64, s.head_hash as i64, s.tail_hash as i64));
+                    let new_times = path_file_times(&new_path);
+                    patches.push(Patch::Relocate {
+                        id,
+                        old_path: path.clone(),
+                        new_name: get_name(&new_path),
+                        new_path: new_path.clone(),
+                        new_type,
+                        new_sig,
+                        new_times,
+                    });
+                    relocated_ok = Some(new_path);
                 }
             }
         }
         if let Some(np) = relocated_ok {
             paths.push(np);
         } else {
-            if is_missing == 0 && path_presence(&path) == PathPresence::Absent {
+            if is_missing == 0 && path_presence(&path) != PathPresence::Indeterminate {
                 patches.push(Patch::MarkMissing { id, path });
             }
             missing += 1;
         }
     }
 
+    let mut watch_affected = false;
     if !patches.is_empty() && crate::db::ensure_writes_allowed().is_ok() {
         let conn = db.get_conn();
         if let Ok(tx) = crate::db::write_tx(&conn) {
             for p in patches {
                 match p {
                     Patch::ClearMissing { id, path } => {
-                        let _ = tx.execute(
+                        let changed = tx.execute(
                             "UPDATE items SET is_missing = 0 WHERE id = ?1 AND path = ?2",
                             params![id, path],
+                        ).unwrap_or(0);
+                        if changed > 0 && is_watched_item(&tx, id) {
+                            watch_affected = true;
+                        }
+                    }
+                    Patch::HealVolume { id, path, volume_serial } => {
+                        let _ = tx.execute(
+                            "UPDATE items SET volume_serial = ?1, is_missing = 0 WHERE id = ?2 AND path = ?3 \
+                             AND NOT EXISTS (SELECT 1 FROM items WHERE volume_serial = ?1 AND file_id = (SELECT file_id FROM items WHERE id = ?2) AND id != ?2)",
+                            params![volume_serial, id, path],
                         );
                     }
-                    Patch::Relocate { id, old_path, new_path, new_name } => {
+                    Patch::HealIdentity { id, path, identity, new_type, new_sig, new_times } => {
+                        let (sig_size, sig_head, sig_tail) = match new_sig {
+                            Some((s, h, t)) => (Some(s), Some(h), Some(t)),
+                            None => (None, None, None),
+                        };
                         let _ = tx.execute(
-                            "UPDATE items SET path = ?1, name = ?2, is_missing = 0 WHERE id = ?3 AND path = ?4",
-                            params![new_path, new_name, id, old_path],
+                            "UPDATE items SET volume_serial = ?1, file_id = ?2, type = ?3, is_missing = 0, \
+                             sig_size = ?4, sig_head = ?5, sig_tail = ?6, \
+                             fs_created_at = COALESCE(?7, fs_created_at), fs_modified_at = COALESCE(?8, fs_modified_at) \
+                             WHERE id = ?9 AND path = ?10 \
+                               AND NOT EXISTS (SELECT 1 FROM items WHERE volume_serial = ?1 AND file_id = ?2 AND id != ?9)",
+                            params![
+                                identity.volume_serial as i64, identity.file_id_hex(), new_type,
+                                sig_size, sig_head, sig_tail, new_times.0, new_times.1, id, path
+                            ],
                         );
+                    }
+                    Patch::Relocate { id, old_path, new_path, new_name, new_type, new_sig, new_times } => {
+                        let (sig_size, sig_head, sig_tail) = match new_sig {
+                            Some((s, h, t)) => (Some(s), Some(h), Some(t)),
+                            None => (None, None, None),
+                        };
+                        let changed = tx.execute(
+                            "UPDATE items SET path = ?1, name = ?2, type = ?3, is_missing = 0, \
+                             sig_size = ?4, sig_head = ?5, sig_tail = ?6, fs_created_at = ?7, fs_modified_at = ?8 \
+                             WHERE id = ?9 AND path = ?10",
+                            params![
+                                new_path, new_name, new_type, sig_size, sig_head, sig_tail,
+                                new_times.0, new_times.1, id, old_path
+                            ],
+                        ).unwrap_or(0);
+                        if changed > 0 && new_type == "folder" {
+                            if sync_linked_cabinets_for_moved_folder(&tx, &old_path, &new_path).unwrap_or(0) > 0 {
+                                watch_affected = true;
+                            }
+                            let _ = crate::services::watch_service::migrate_ignored_paths_prefix(
+                                &tx,
+                                &old_path,
+                                &new_path,
+                            );
+                            if is_watched_item(&tx, id) {
+                                watch_affected = true;
+                            }
+                        }
                     }
                     Patch::MarkMissing { id, path } => {
-                        let _ = tx.execute(
+                        let changed = tx.execute(
                             "UPDATE items SET is_missing = 1 WHERE id = ?1 AND path = ?2",
                             params![id, path],
-                        );
+                        ).unwrap_or(0);
+                        if changed > 0 && is_watched_item(&tx, id) {
+                            watch_affected = true;
+                        }
                     }
                 }
             }
@@ -1857,34 +2415,46 @@ pub fn resolve_existing_paths_batch(
         };
     }
 
+    Ok((paths, missing, watch_affected))
+}
+
+/// 批量取对象当前有效路径（兼容测试与无监视重载需求的调用方）。
+pub fn resolve_existing_paths_batch(
+    db: &crate::db::Database,
+    ids: &[i64],
+) -> Result<(Vec<String>, usize), String> {
+    let (paths, missing, _) = resolve_existing_paths_batch_with_watch(db, ids)?;
     Ok((paths, missing))
 }
 
-/// 启动前的路径和名称用于打开失败时回滚。
+/// 启动前的路径和名称用于打开失败时回滚；`watch_affected` 提示命令层重载 `FolderWatchHub`。
 pub struct ResolvedPath {
     pub id: i64,
     pub old_path: String,
     pub old_name: String,
     pub path: String,
+    pub watch_affected: bool,
 }
 
 struct PathSnapshot {
     path: String,
     name: String,
+    item_type: String,
     identity: Option<FileIdentity>,
     missing: bool,
 }
 
 fn read_path_snapshot(conn: &Connection, id: i64) -> Result<PathSnapshot, String> {
     conn.query_row(
-        "SELECT path, name, volume_serial, file_id, is_missing FROM items WHERE id = ?1",
+        "SELECT path, name, COALESCE(type, 'exe'), volume_serial, file_id, is_missing FROM items WHERE id = ?1",
         [id],
         |row| {
             Ok(PathSnapshot {
                 path: row.get(0)?,
                 name: row.get(1)?,
-                identity: row_identity(row.get(2)?, row.get(3)?),
-                missing: row.get::<_, i64>(4)? != 0,
+                item_type: row.get(2)?,
+                identity: row_identity(row.get(3)?, row.get(4)?),
+                missing: row.get::<_, i64>(5)? != 0,
             })
         },
     )
@@ -1895,54 +2465,143 @@ fn read_path_snapshot(conn: &Connection, id: i64) -> Result<PathSnapshot, String
 }
 
 enum PathProbe {
-    Present(Option<i64>),
+    Present,
+    HealCandidate {
+        identity: FileIdentity,
+        volume_only: bool,
+        new_type: &'static str,
+        new_sig: Option<(i64, i64, i64)>,
+        new_times: FileTimes,
+    },
     Indeterminate,
-    Relocated(String),
-    Unresolved { absent: bool },
+    Relocated {
+        new_path: String,
+        new_name: String,
+        new_type: &'static str,
+        new_sig: Option<(i64, i64, i64)>,
+        new_times: FileTimes,
+    },
+    Unresolved { mark_missing: bool },
 }
 
-/// 查文件属性、核验身份和跨卷定位均在数据库锁外完成。
-fn probe_current_path(target: &PathSnapshot) -> PathProbe {
+fn resolve_by_identity(target: &PathSnapshot) -> PathProbe {
     let path = &target.path;
-    match path_presence(path) {
-        PathPresence::Present => {
-            let live = target
-                .identity
-                .and_then(|_| file_identity::get_identity(path));
-            match (target.identity, live) {
-                (None, _) => return PathProbe::Present(None),
-                (Some(id), Some(found)) if found == id => return PathProbe::Present(None),
-                // Unix 卷重挂后，同路径、同 inode 的文件可更新卷号。
-                (Some(id), Some(found)) if cfg!(unix) && found.file_id == id.file_id => {
-                    return PathProbe::Present(Some(found.volume_serial as i64));
-                }
-                _ => {} // 原路径被其他文件占用，继续按原身份定位。
-            }
-        }
-        PathPresence::Indeterminate => return PathProbe::Indeterminate,
-        PathPresence::Absent => {}
-    }
     if let Some(found) = target
         .identity
         .and_then(|id| file_identity::resolve_path(id, path))
     {
-        if let Some(path) = accepted_relocate_path(&found) {
-            return PathProbe::Relocated(path);
+        if let Some(new_path) = accepted_relocate_path(&found) {
+            let new_name = get_name(&new_path);
+            let new_type = detect_type(&new_path);
+            let new_sig = file_identity::compute_signature(&new_path)
+                .map(|s| (s.size as i64, s.head_hash as i64, s.tail_hash as i64));
+            let new_times = path_file_times(&new_path);
+            return PathProbe::Relocated {
+                new_path,
+                new_name,
+                new_type,
+                new_sig,
+                new_times,
+            };
         }
     }
     PathProbe::Unresolved {
-        absent: path_presence(path) == PathPresence::Absent,
+        mark_missing: path_presence(path) != PathPresence::Indeterminate,
     }
 }
 
-/// 探测期间若路径或文件身份被其他任务更新，释放连接后按新记录重新定位。
+/// 查文件属性、路径优先核验、自愈签名采样与跨卷定位均在数据库锁外完成。
+fn probe_current_path(target: &PathSnapshot, skip_path_heal: bool) -> PathProbe {
+    let path = &target.path;
+    if !skip_path_heal {
+        if let Some(probe) = file_identity::probe_path_fast(path) {
+            let disk_is_folder = is_folder_on_disk(path, probe.is_dir);
+            if same_entry_kind(&target.item_type, disk_is_folder) {
+                match (target.identity, probe.identity) {
+                    (None, None) => return PathProbe::Present,
+                    (Some(id), Some(found)) if found == id => return PathProbe::Present,
+                    (Some(id), Some(found)) if cfg!(unix) && found.file_id == id.file_id => {
+                        return PathProbe::HealCandidate {
+                            identity: found,
+                            volume_only: true,
+                            new_type: detect_type(path),
+                            new_sig: None,
+                            new_times: (probe.fs_created_at, probe.fs_modified_at),
+                        };
+                    }
+                    (_, Some(found)) => {
+                        let new_type = if probe.is_dir {
+                            if is_app_bundle_name_or_path(Path::new(path)) { "exe" } else { "folder" }
+                        } else {
+                            classify_by_extension(
+                                Path::new(path).extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref(),
+                            )
+                        };
+                        let new_sig = if !probe.is_dir && !probe.is_cloud_placeholder && probe.size > 0 {
+                            file_identity::compute_signature(path)
+                                .map(|s| (s.size as i64, s.head_hash as i64, s.tail_hash as i64))
+                        } else {
+                            None
+                        };
+                        return PathProbe::HealCandidate {
+                            identity: found,
+                            volume_only: false,
+                            new_type,
+                            new_sig,
+                            new_times: (probe.fs_created_at, probe.fs_modified_at),
+                        };
+                    }
+                    (Some(_), None) => return PathProbe::Present,
+                }
+            }
+        } else {
+            match path_presence(path) {
+                PathPresence::Present => {
+                    if let Ok(meta) = std::fs::metadata(path) {
+                        if same_entry_kind(&target.item_type, is_folder_on_disk(path, meta.is_dir())) {
+                            if let Some(found) = file_identity::get_identity(path) {
+                                if target.identity != Some(found) {
+                                    let new_sig = file_identity::compute_signature(path)
+                                        .map(|s| (s.size as i64, s.head_hash as i64, s.tail_hash as i64));
+                                    return PathProbe::HealCandidate {
+                                        identity: found,
+                                        volume_only: false,
+                                        new_type: detect_type(path),
+                                        new_sig,
+                                        new_times: file_times(&meta),
+                                    };
+                                }
+                            }
+                            return PathProbe::Present;
+                        }
+                    } else {
+                        return PathProbe::Present;
+                    }
+                }
+                PathPresence::Indeterminate => return PathProbe::Indeterminate,
+                PathPresence::Absent => {}
+            }
+        }
+    }
+    resolve_by_identity(target)
+}
+
+enum ApplyProbeOutcome {
+    Resolved(ResolvedPath),
+    RetryFresh,
+    RetryByIdentity,
+}
+
+/// 探测期间若路径或文件身份被其他任务更新，释放连接后按新记录重新定位；
+/// 若原路径上的新 file_id 已被库内另一对象占用（如外部互换文件名），释放连接后转按旧身份定位。
 fn resolve_from_snapshot<C: Deref<Target = Connection>>(
     id: i64,
     mut target: PathSnapshot,
     get_conn: impl Fn() -> C,
 ) -> Result<ResolvedPath, String> {
+    let mut skip_path_heal = false;
     loop {
-        let probe = probe_current_path(&target);
+        let probe = probe_current_path(&target, skip_path_heal);
         let conn = get_conn();
         if crate::lifecycle::is_shutting_down() {
             return Err("应用正在退出".into());
@@ -1951,51 +2610,126 @@ fn resolve_from_snapshot<C: Deref<Target = Connection>>(
         let current = read_path_snapshot(&conn, id)?;
         if current.path != target.path || current.identity != target.identity {
             target = current;
+            skip_path_heal = false;
             continue;
         }
-        if let Some(result) = apply_path_probe(&conn, id, current, probe)? {
-            return Ok(result);
+        match apply_path_probe(&conn, id, current, probe, skip_path_heal)? {
+            ApplyProbeOutcome::Resolved(result) => return Ok(result),
+            ApplyProbeOutcome::RetryFresh => {
+                target = read_path_snapshot(&conn, id)?;
+                skip_path_heal = false;
+            }
+            ApplyProbeOutcome::RetryByIdentity => {
+                skip_path_heal = true;
+            }
         }
-        target = read_path_snapshot(&conn, id)?;
     }
 }
 
-/// 跨进程重定位竞争时返回 None，由调用方重新读取最新路径。
+/// 跨进程重定位竞争时返回 RetryFresh，身份被他项占用时返回 RetryByIdentity。
 fn apply_path_probe(
     conn: &Connection,
     id: i64,
     current: PathSnapshot,
     probe: PathProbe,
-) -> Result<Option<ResolvedPath>, String> {
+    already_skipped_heal: bool,
+) -> Result<ApplyProbeOutcome, String> {
     let old_path = current.path;
+    let mut watch_affected = false;
     let path = match probe {
-        PathProbe::Present(healed_volume) => {
-            if let Some(volume) = healed_volume {
-                let _ = conn.execute(
-                    "UPDATE items SET volume_serial = ?1, is_missing = 0 WHERE id = ?2 AND path = ?3",
-                    params![volume, id, old_path],
-                );
-            } else if current.missing {
-                let _ = conn.execute(
+        PathProbe::Present => {
+            if current.missing {
+                let changed = conn.execute(
                     "UPDATE items SET is_missing = 0 WHERE id = ?1 AND path = ?2",
                     params![id, old_path],
-                );
+                ).unwrap_or(0);
+                if changed > 0 && is_watched_item(conn, id) {
+                    watch_affected = true;
+                }
             }
             old_path.clone()
         }
+        PathProbe::HealCandidate { identity, volume_only, new_type, new_sig, new_times } => {
+            let owned_by_other = identity_owned_by_other(conn, identity, id)?;
+            if owned_by_other {
+                if current.identity.is_some() && !already_skipped_heal {
+                    return Ok(ApplyProbeOutcome::RetryByIdentity);
+                }
+                if current.missing {
+                    let changed = conn.execute(
+                        "UPDATE items SET is_missing = 0 WHERE id = ?1 AND path = ?2",
+                        params![id, old_path],
+                    ).unwrap_or(0);
+                    if changed > 0 && is_watched_item(conn, id) {
+                        watch_affected = true;
+                    }
+                }
+                old_path.clone()
+            } else if volume_only {
+                let _ = conn.execute(
+                    "UPDATE items SET volume_serial = ?1, is_missing = 0 WHERE id = ?2 AND path = ?3",
+                    params![identity.volume_serial as i64, id, old_path],
+                );
+                if current.missing && is_watched_item(conn, id) {
+                    watch_affected = true;
+                }
+                old_path.clone()
+            } else {
+                let (sig_size, sig_head, sig_tail) = match new_sig {
+                    Some((s, h, t)) => (Some(s), Some(h), Some(t)),
+                    None => (None, None, None),
+                };
+                let _ = conn.execute(
+                    "UPDATE items SET volume_serial = ?1, file_id = ?2, type = ?3, is_missing = 0, \
+                     sig_size = ?4, sig_head = ?5, sig_tail = ?6, \
+                     fs_created_at = COALESCE(?7, fs_created_at), fs_modified_at = COALESCE(?8, fs_modified_at) \
+                     WHERE id = ?9 AND path = ?10",
+                    params![
+                        identity.volume_serial as i64, identity.file_id_hex(), new_type,
+                        sig_size, sig_head, sig_tail, new_times.0, new_times.1, id, old_path
+                    ],
+                );
+                if current.missing && is_watched_item(conn, id) {
+                    watch_affected = true;
+                }
+                old_path.clone()
+            }
+        }
         PathProbe::Indeterminate => old_path.clone(),
-        PathProbe::Relocated(new_path) => {
+        PathProbe::Relocated { new_path, new_name, new_type, new_sig, new_times } => {
+            let (sig_size, sig_head, sig_tail) = match new_sig {
+                Some((s, h, t)) => (Some(s), Some(h), Some(t)),
+                None => (None, None, None),
+            };
             let changed = conn.execute(
-                "UPDATE items SET path = ?1, name = ?2, is_missing = 0 WHERE id = ?3 AND path = ?4",
-                params![new_path, get_name(&new_path), id, old_path],
+                "UPDATE items SET path = ?1, name = ?2, type = ?3, is_missing = 0, \
+                 sig_size = ?4, sig_head = ?5, sig_tail = ?6, fs_created_at = ?7, fs_modified_at = ?8 \
+                 WHERE id = ?9 AND path = ?10",
+                params![
+                    new_path, new_name, new_type, sig_size, sig_head, sig_tail,
+                    new_times.0, new_times.1, id, old_path
+                ],
             ).map_err(|e| e.to_string())?;
             if changed == 0 {
-                return Ok(None);
+                return Ok(ApplyProbeOutcome::RetryFresh);
+            }
+            if new_type == "folder" {
+                if sync_linked_cabinets_for_moved_folder(conn, &old_path, &new_path).unwrap_or(0) > 0 {
+                    watch_affected = true;
+                }
+                let _ = crate::services::watch_service::migrate_ignored_paths_prefix(
+                    conn,
+                    &old_path,
+                    &new_path,
+                );
+                if is_watched_item(conn, id) {
+                    watch_affected = true;
+                }
             }
             new_path
         }
-        PathProbe::Unresolved { absent } => {
-            if absent {
+        PathProbe::Unresolved { mark_missing } => {
+            if mark_missing {
                 let _ = conn.execute(
                     "UPDATE items SET is_missing = 1 WHERE id = ?1 AND path = ?2",
                     params![id, old_path],
@@ -2004,11 +2738,12 @@ fn apply_path_probe(
             return Err("对象已丢失，无法定位文件".to_string());
         }
     };
-    Ok(Some(ResolvedPath {
+    Ok(ApplyProbeOutcome::Resolved(ResolvedPath {
         id,
         old_path,
         old_name: current.name,
         path,
+        watch_affected,
     }))
 }
 
@@ -2134,9 +2869,6 @@ fn is_regenerable_cache_dir(parent: &std::path::Path, name: &str) -> bool {
         && parent.join("Assets").is_dir()
         && parent.join("ProjectSettings").is_dir()
 }
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-
 /// 每个失效对象最多保留的候选匹配数，供用户确认。达到 2 即可展示歧义并停止再找，避免浪费扫描预算。
 const MAX_SIGNATURE_CANDIDATES: usize = 2;
 
@@ -2298,8 +3030,6 @@ fn scan_dir_tree(
     budget: &mut usize,
     ctl: &ScanControl<'_>,
 ) -> Result<(), String> {
-    #[cfg(windows)]
-    use std::os::windows::fs::MetadataExt;
     let start_budget = *budget;
     let mut seen: usize = 0;
     let mut stack: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from(root)];
@@ -2332,22 +3062,17 @@ fn scan_dir_tree(
                 (ctl.progress)((SCAN_MAX_ENTRIES.saturating_sub(*budget)) as u64, root);
             }
 
-            #[cfg(not(windows))]
-            if entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(true) {
-                continue;
-            }
-            let meta = match entry.metadata() {
+            let entry_path = entry.path();
+            let meta = match std::fs::symlink_metadata(&entry_path) {
                 Ok(m) => m,
                 Err(_) => continue,
             };
-            // 跳过 junction/符号链接，避免遍历成环
-            #[cfg(windows)]
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            // 仅跳过真正的符号链接与 NTFS 目录联接，保留 OneDrive/iCloud 已水合云目录（带 IO_REPARSE_TAG_CLOUD*）
+            if file_identity::is_symlink_or_junction(&entry_path, &meta) {
                 continue;
             }
 
             if meta.is_dir() {
-                let entry_path = entry.path();
                 // 跳过 macOS .app 应用程序包内部（海量 Contents/Frameworks 资源并非用户散落文件）
                 if is_app_bundle_name_or_path(&entry_path) {
                     continue;
@@ -2397,12 +3122,13 @@ pub struct SignatureRelocation {
     meta: AddFileMeta,
 }
 
-/// 锁外复核候选文件签名并采集落库字段，文件变化后的候选自然失效。
+/// 锁外复核候选文件签名并采集落库字段，文件变化或路径不合规后的候选自然失效。
 pub fn plan_signature_relocations(rows: &[MissingSignatureRow], found: &[(i64, String)]) -> Vec<SignatureRelocation> {
     let by_id = rows.iter().map(|row| (row.id, row)).collect::<std::collections::HashMap<_, _>>();
     found.iter().filter_map(|(id, path)| {
         let expected = by_id.get(id)?;
-        let meta = collect_add_meta(path);
+        let accepted = accepted_relocate_path(path)?;
+        let meta = collect_add_meta(&accepted);
         let signature = meta.sig?;
         if (signature.size, signature.head_hash, signature.tail_hash) != (expected.size, expected.head, expected.tail) { return None; }
         Some(SignatureRelocation { expected: (*expected).clone(), meta })
@@ -2426,8 +3152,10 @@ pub fn apply_signature_relocations(
         };
         match tx.prepare_cached(
             "UPDATE items SET path = ?1, name = ?2, type = ?3, volume_serial = ?4, file_id = ?5, \
-             sig_size = ?6, sig_head = ?7, sig_tail = ?8, is_missing = 0 \
-             WHERE id = ?9 AND path = ?10 AND is_missing = 1 AND sig_size = ?6 AND sig_head = ?7 AND sig_tail = ?8",
+             sig_size = ?6, sig_head = ?7, sig_tail = ?8, \
+             fs_created_at = COALESCE(?9, fs_created_at), fs_modified_at = COALESCE(?10, fs_modified_at), \
+             is_missing = 0 \
+             WHERE id = ?11 AND path = ?12 AND is_missing = 1 AND sig_size = ?6 AND sig_head = ?7 AND sig_tail = ?8",
         ).map_err(|e| e.to_string())?.execute(
             params![
                 meta.path,
@@ -2438,16 +3166,633 @@ pub fn apply_signature_relocations(
                 expected.size as i64,
                 expected.head as i64,
                 expected.tail as i64,
+                meta.times.0,
+                meta.times.1,
                 expected.id,
                 expected.path
             ],
         ) {
-            Ok(affected) => count += affected,
+            Ok(affected) => {
+                if affected > 0 {
+                    let _ = crate::services::watch_service::unignore_path(&tx, &meta.path);
+                }
+                count += affected;
+            }
             Err(e) => log::warn!("[relocate] 回写对象 {} 失败(可能身份冲突): {}", expected.id, e),
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(count)
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// 手动重新绑定目标：保留原对象 id 及全部标签、文件柜、收藏、备注、别名、自定义图标；
+// 若目标文件/路径已在库中存在重复记录，则合并其元数据到当前对象并删除重复项。
+// ─────────────────────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebindItemResult {
+    pub item: ItemWithTags,
+    /// 重绑前的旧路径（供前端同步浏览态路径，即使目标对象尚未缓存到内存视图）
+    pub old_path: String,
+    /// 被合并并删除的重复项数量（目标已在库中时为 >= 1，否则 0）
+    pub merged_count: usize,
+    /// 被合并并删除的重复项 ID（供前端清理选中集与 relocateCandidates）
+    pub merged_ids: Vec<i64>,
+    #[serde(skip)]
+    pub watch_affected: bool,
+}
+
+struct PlannedChildMigration {
+    child_id: i64,
+    old_path: String,
+    meta: AddFileMeta,
+}
+
+fn find_duplicate_item_ids(
+    conn: &Connection,
+    exclude_id: i64,
+    path: &str,
+    new_is_folder: bool,
+    identity: Option<FileIdentity>,
+) -> Result<(Vec<i64>, Option<FileIdentity>), String> {
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut effective_identity = identity;
+
+    // 1) 同路径重复项仅合并同大类（文件对文件 / 文件夹对文件夹），统一斜杠匹配兼容混合斜杠旧路径
+    let path_sql = if cfg!(any(windows, target_os = "macos")) {
+        "SELECT id, COALESCE(type, 'exe') FROM items WHERE replace(path, '/', '\\') = ?1 COLLATE NOCASE AND id != ?2"
+    } else {
+        "SELECT id, COALESCE(type, 'exe') FROM items WHERE replace(path, '/', '\\') = ?1 AND id != ?2"
+    };
+    let mut stmt = conn.prepare_cached(path_sql).map_err(|e| e.to_string())?;
+    let unified = path.replace('/', "\\");
+    let rows = stmt
+        .query_map(params![unified, exclude_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    for (id, other_type) in rows.flatten() {
+        if same_entry_kind(&other_type, new_is_folder) && seen.insert(id) {
+            ids.push(id);
+        }
+    }
+
+    // 2) 同 (volume_serial, file_id) 命中项：若其指向另一条非明确消失的路径（存活硬链接/克隆卷碰撞/权限不可判定），
+    // 不得误删他项，改为当前对象降级为无身份（与 add_one_with_meta 保持一致）。
+    if let Some(idn) = identity {
+        let mut id_stmt = conn
+            .prepare_cached(
+                "SELECT id, path, COALESCE(type, 'exe') FROM items WHERE volume_serial = ?1 AND file_id = ?2 AND id != ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<(i64, String, String)> = id_stmt
+            .query_map(
+                params![idn.volume_serial as i64, idn.file_id_hex(), exclude_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        for (other_id, other_path, other_type) in rows {
+            if seen.contains(&other_id) {
+                continue;
+            }
+            if !same_entry_kind(&other_type, new_is_folder) {
+                effective_identity = None;
+                continue;
+            }
+            if !path_key_eq(&other_path, path)
+                && path_presence(&other_path) != PathPresence::Absent
+            {
+                effective_identity = None;
+            } else if seen.insert(other_id) {
+                ids.push(other_id);
+            }
+        }
+    }
+    Ok((ids, effective_identity))
+}
+
+fn plan_folder_rebind_children_conn(
+    conn: &Connection,
+    folder_id: i64,
+    old_folder: &str,
+    new_folder: &str,
+) -> Vec<PlannedChildMigration> {
+    let old_norm = normalize_ingest_path(old_folder).replace('/', "\\");
+    let old_trimmed = old_norm.trim_end_matches('\\');
+    let new_norm = normalize_ingest_path(new_folder);
+    let new_trimmed = new_norm.trim_end_matches(['\\', '/']);
+    if old_trimmed.is_empty()
+        || old_trimmed.ends_with(':')
+        || new_trimmed.is_empty()
+        || path_key_eq(old_trimmed, new_trimmed)
+    {
+        return Vec::new();
+    }
+    let sep = if new_trimmed.contains('/') && !new_trimmed.contains('\\') {
+        '/'
+    } else {
+        '\\'
+    };
+    let old_chars = old_trimmed.chars().count();
+    let old_len = old_chars as i64;
+    let children: Vec<(i64, String, String)> = {
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, path, COALESCE(type, 'exe') FROM items \
+             WHERE id != ?1 AND lower(substr(replace(path, '/', '\\'), 1, ?2)) = lower(?3) \
+               AND substr(replace(path, '/', '\\'), ?2 + 1, 1) = '\\'",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![folder_id, old_len, old_trimmed], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .ok()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    };
+    let mut planned = Vec::new();
+    for (child_id, child_path, child_type) in children {
+        // 仅迁移原路径已消失的子项，避免把原目录仍存活的子项偷走
+        if path_presence(&child_path) != PathPresence::Absent {
+            continue;
+        }
+        let child_norm = normalize_ingest_path(&child_path);
+        let suffix: String = child_norm.chars().skip(old_chars).collect();
+        if suffix.is_empty() {
+            continue;
+        }
+        let suffix = if sep == '\\' {
+            suffix.replace('/', "\\")
+        } else {
+            suffix.replace('\\', "/")
+        };
+        let mapped = format!("{new_trimmed}{suffix}");
+        let Ok(child_meta) = probe_import_entry(mapped) else {
+            continue;
+        };
+        if same_entry_kind(&child_type, child_meta.item_type == "folder") {
+            planned.push(PlannedChildMigration {
+                child_id,
+                old_path: child_path,
+                meta: child_meta,
+            });
+        }
+    }
+    planned
+}
+
+fn plan_folder_rebind_children(
+    db: &crate::db::Database,
+    folder_id: i64,
+    old_folder: &str,
+    new_folder: &str,
+) -> Vec<PlannedChildMigration> {
+    let Ok(ro) = db.query_conn() else {
+        return Vec::new();
+    };
+    plan_folder_rebind_children_conn(ro.conn(), folder_id, old_folder, new_folder)
+}
+
+/// 将重复项 `other_id` 的元数据（标签、文件柜、收藏、备注、别名、图标、隐藏态、最近使用、监视开关）
+/// 合并到 `target_id` 后删除 `other_id`。返回重复项是否开启了文件夹监视。
+fn absorb_duplicate_item(tx: &Connection, target_id: i64, other_id: i64) -> Result<bool, String> {
+    let target_meta: Option<(bool, Option<String>, Option<String>, Option<String>, bool, Option<String>)> = tx
+        .query_row(
+            "SELECT is_favorite, note, alias, icon_path, hide_from_all, last_used_at FROM items WHERE id = ?1",
+            [target_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? != 0,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get::<_, i64>(4)? != 0,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let other_meta: Option<(bool, Option<String>, Option<String>, Option<String>, bool, Option<String>)> = tx
+        .query_row(
+            "SELECT is_favorite, note, alias, icon_path, hide_from_all, last_used_at FROM items WHERE id = ?1",
+            [other_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? != 0,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get::<_, i64>(4)? != 0,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let (Some((tfav, tnote, talias, ticon, thide, tlast)), Some((ofav, onote, oalias, oicon, ohide, olast))) =
+        (target_meta, other_meta)
+    else {
+        return Ok(false);
+    };
+
+    let other_tags: Vec<i64> = {
+        let mut stmt = tx
+            .prepare("SELECT tag_id FROM item_tags WHERE item_id = ?1 ORDER BY position ASC, tag_id ASC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([other_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    if !other_tags.is_empty() {
+        tag_service::add_item_tags_keep_existing(tx, target_id, &other_tags)?;
+    }
+
+    tx.execute(
+        "INSERT OR IGNORE INTO cabinet_items (cabinet_id, item_id) \
+         SELECT cabinet_id, ?1 FROM cabinet_items WHERE item_id = ?2",
+        params![target_id, other_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let other_watched = is_watched_item(tx, other_id);
+    tx.execute(
+        "UPDATE items SET is_favorite = ?1, note = ?2, alias = ?3, icon_path = ?4, \
+         hide_from_all = ?5, last_used_at = ?6 WHERE id = ?7",
+        params![
+            if tfav || ofav { 1i64 } else { 0i64 },
+            merge_notes(tnote, onote),
+            talias.filter(|s| !s.trim().is_empty()).or_else(|| oalias.filter(|s| !s.trim().is_empty())),
+            ticon.filter(|s| !s.trim().is_empty()).or_else(|| oicon.filter(|s| !s.trim().is_empty())),
+            if thide && ohide { 1i64 } else { 0i64 },
+            merge_last_used(tlast, olast),
+            target_id
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    tx.execute("DELETE FROM items WHERE id = ?1", [other_id])
+        .map_err(|e| e.to_string())?;
+    Ok(other_watched)
+}
+
+fn merge_notes(primary: Option<String>, secondary: Option<String>) -> Option<String> {
+    let clean = |v: Option<String>| {
+        v.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        })
+    };
+    match (clean(primary), clean(secondary)) {
+        (None, other) => other,
+        (Some(p), None) => Some(p),
+        (Some(p), Some(o)) if p == o => Some(p),
+        (Some(p), Some(o)) => {
+            if p.chars().count() + 1 + o.chars().count() <= NOTE_MAX_CHARS {
+                Some(format!("{p}\n{o}"))
+            } else {
+                Some(p)
+            }
+        }
+    }
+}
+
+fn merge_last_used(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x >= y { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn rebind_with_meta(
+    conn: &Connection,
+    id: i64,
+    meta: &AddFileMeta,
+    child_migrations: &[PlannedChildMigration],
+) -> Result<RebindItemResult, String> {
+    crate::db::ensure_writes_allowed()?;
+    let tx = crate::db::write_tx(conn).map_err(|e| e.to_string())?;
+
+    let (old_path, old_type, mut merged_fav, mut merged_note, mut merged_alias, mut merged_icon, mut merged_hide, mut merged_last_used): (
+        String,
+        String,
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        bool,
+        Option<String>,
+    ) = tx
+        .query_row(
+            "SELECT path, COALESCE(type, 'exe'), is_favorite, note, alias, icon_path, hide_from_all, last_used_at \
+             FROM items WHERE id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get::<_, i64>(6)? != 0,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => format!("对象不存在（id {id}），可能已被删除"),
+            other => other.to_string(),
+        })?;
+
+    let old_is_folder = old_type == "folder";
+    let new_is_folder = meta.item_type == "folder";
+    if old_is_folder != new_is_folder {
+        return Err(if old_is_folder {
+            "文件夹对象只能重新绑定到文件夹".to_string()
+        } else {
+            "文件对象不能重新绑定到普通文件夹".to_string()
+        });
+    }
+
+    let mut watch_enabled = is_watched_item(&tx, id);
+    let mut watch_affected = watch_enabled;
+
+    let (duplicates, effective_identity) =
+        find_duplicate_item_ids(&tx, id, &meta.path, new_is_folder, meta.identity)?;
+    let mut merged_ids = Vec::with_capacity(duplicates.len());
+    for other_id in duplicates {
+        let other: Option<(bool, Option<String>, Option<String>, Option<String>, bool, Option<String>)> = tx
+            .query_row(
+                "SELECT is_favorite, note, alias, icon_path, hide_from_all, last_used_at FROM items WHERE id = ?1",
+                [other_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? != 0,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get::<_, i64>(4)? != 0,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((ofav, onote, oalias, oicon, ohide, olast)) = other else {
+            continue;
+        };
+
+        // 合并标签（保留当前对象的标签顺序，将重复项额外标签追加在后）
+        let other_tags: Vec<i64> = {
+            let mut stmt = tx
+                .prepare("SELECT tag_id FROM item_tags WHERE item_id = ?1 ORDER BY position ASC, tag_id ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([other_id], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        if !other_tags.is_empty() {
+            tag_service::add_item_tags_keep_existing(&tx, id, &other_tags)?;
+        }
+
+        // 合并普通文件柜归属
+        tx.execute(
+            "INSERT OR IGNORE INTO cabinet_items (cabinet_id, item_id) \
+             SELECT cabinet_id, ?1 FROM cabinet_items WHERE item_id = ?2",
+            params![id, other_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        merged_fav = merged_fav || ofav;
+        merged_note = merge_notes(merged_note, onote);
+        merged_alias = merged_alias.or_else(|| oalias.filter(|s| !s.trim().is_empty()));
+        merged_icon = merged_icon.or_else(|| oicon.filter(|s| !s.trim().is_empty()));
+        merged_hide = merged_hide && ohide;
+        merged_last_used = merge_last_used(merged_last_used, olast);
+
+        if is_watched_item(&tx, other_id) {
+            watch_enabled = true;
+            watch_affected = true;
+        }
+
+        // 先删除重复项，释放 idx_items_identity 唯一索引
+        tx.execute("DELETE FROM items WHERE id = ?1", [other_id])
+            .map_err(|e| e.to_string())?;
+        merged_ids.push(other_id);
+    }
+
+    if watch_enabled && new_is_folder {
+        tx.execute(
+            "INSERT INTO watch_roots (item_id, enabled, recursive) VALUES (?1, 1, 1) \
+             ON CONFLICT(item_id) DO UPDATE SET enabled = 1",
+            [id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    // 若原为目录内隐藏项，重绑后已不在任何监视根/关联柜/可见父文件夹之下，则恢复为默认「全部」可见，避免重绑后消失。
+    if merged_hide
+        && !crate::services::watch_service::has_covering_root_or_folder(&tx, &meta.path, Some(id))?
+    {
+        merged_hide = false;
+    }
+
+    let (vol, fid) = match effective_identity {
+        Some(i) => (Some(i.volume_serial as i64), Some(i.file_id_hex())),
+        None => (None, None),
+    };
+    tx.execute(
+        "UPDATE items SET path = ?1, name = ?2, type = ?3, volume_serial = ?4, file_id = ?5, \
+         sig_size = ?6, sig_head = ?7, sig_tail = ?8, fs_created_at = ?9, fs_modified_at = ?10, \
+         is_missing = 0, is_favorite = ?11, note = ?12, alias = ?13, icon_path = ?14, \
+         hide_from_all = ?15, last_used_at = ?16 WHERE id = ?17",
+        params![
+            meta.path,
+            meta.name,
+            meta.item_type,
+            vol,
+            fid,
+            meta.sig.map(|s| s.size as i64),
+            meta.sig.map(|s| s.head_hash as i64),
+            meta.sig.map(|s| s.tail_hash as i64),
+            meta.times.0,
+            meta.times.1,
+            if merged_fav { 1i64 } else { 0i64 },
+            merged_note,
+            merged_alias,
+            merged_icon,
+            if merged_hide { 1i64 } else { 0i64 },
+            merged_last_used,
+            id
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    // 仅解除目标路径自身的忽略状态（不波及子路径），保留目标目录或旧目录迁入的子项忽略名单。
+    crate::services::watch_service::unignore_exact_path(&tx, &meta.path)?;
+
+    if new_is_folder && !path_key_eq(&old_path, &meta.path) {
+        let cab_moved = sync_linked_cabinets_for_moved_folder(&tx, &old_path, &meta.path)?;
+        if cab_moved > 0 {
+            watch_affected = true;
+        }
+        let _ = crate::services::watch_service::migrate_ignored_paths_prefix(
+            &tx,
+            &old_path,
+            &meta.path,
+        );
+        // 迁移原文件夹下已失效且在新位置存在的子对象，保留其原有标签与归类，防止重载监视后批量生成无标签重复项；
+        // 若新位置已被预扫入无标签同大类重复项，一并合并元数据并删除重复项。
+        for cm in child_migrations {
+            if let Some((eid, etype, _)) = find_existing_by_path(&tx, &cm.meta.path)? {
+                if eid != cm.child_id {
+                    if !same_entry_kind(&etype, cm.meta.item_type == "folder") {
+                        continue;
+                    }
+                    let dup_watched = absorb_duplicate_item(&tx, cm.child_id, eid)?;
+                    if dup_watched {
+                        if cm.meta.item_type == "folder" {
+                            tx.execute(
+                                "INSERT INTO watch_roots (item_id, enabled, recursive) VALUES (?1, 1, 1) \
+                                 ON CONFLICT(item_id) DO UPDATE SET enabled = 1",
+                                [cm.child_id],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                        watch_affected = true;
+                    }
+                    merged_ids.push(eid);
+                }
+            }
+            let child_identity = match cm.meta.identity {
+                Some(idn) if !identity_owned_by_other(&tx, idn, cm.child_id)? => Some(idn),
+                _ => None,
+            };
+            let (cvol, cfid) = match child_identity {
+                Some(i) => (Some(i.volume_serial as i64), Some(i.file_id_hex())),
+                None => (None, None),
+            };
+            let affected = tx
+                .execute(
+                    "UPDATE items SET path = ?1, name = ?2, type = ?3, volume_serial = ?4, file_id = ?5, \
+                     sig_size = ?6, sig_head = ?7, sig_tail = ?8, \
+                     fs_created_at = COALESCE(?9, fs_created_at), fs_modified_at = COALESCE(?10, fs_modified_at), \
+                     is_missing = 0 WHERE id = ?11 AND path = ?12",
+                    params![
+                        cm.meta.path,
+                        cm.meta.name,
+                        cm.meta.item_type,
+                        cvol,
+                        cfid,
+                        cm.meta.sig.map(|s| s.size as i64),
+                        cm.meta.sig.map(|s| s.head_hash as i64),
+                        cm.meta.sig.map(|s| s.tail_hash as i64),
+                        cm.meta.times.0,
+                        cm.meta.times.1,
+                        cm.child_id,
+                        cm.old_path,
+                    ],
+                )
+                .unwrap_or(0);
+            if affected > 0 {
+                let _ = crate::services::watch_service::unignore_exact_path(&tx, &cm.meta.path);
+                if is_watched_item(&tx, cm.child_id) {
+                    watch_affected = true;
+                }
+            }
+        }
+        if watch_enabled || cab_moved > 0 {
+            let _ = crate::db::hide_from_all::backfill_under_folder(&tx, &meta.path);
+        }
+    }
+
+    let item = get_item(&tx, id)?;
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(RebindItemResult {
+        item,
+        old_path,
+        merged_count: merged_ids.len(),
+        merged_ids,
+        watch_affected,
+    })
+}
+
+/// 锁外探测目标路径元数据后，在单事务中完成重新绑定与重复项元数据合并。
+pub fn rebind_item_db(
+    db: &crate::db::Database,
+    id: i64,
+    new_path: &str,
+) -> Result<RebindItemResult, String> {
+    crate::db::ensure_writes_allowed()?;
+    let norm = normalize_ingest_path(new_path);
+    if norm.is_empty() || !has_user_path_form(&norm) {
+        return Err("目标路径无效，请选择本机可访问的文件或文件夹".to_string());
+    }
+    let meta = probe_import_entry(norm).map_err(|f| f.error)?;
+    let child_migrations = if meta.item_type == "folder" {
+        let old_info: Option<(String, String)> = db.query_conn().ok().and_then(|ro| {
+            ro.conn()
+                .query_row(
+                    "SELECT path, COALESCE(type, 'exe') FROM items WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok()
+        });
+        match old_info {
+            Some((old_path, old_type)) if old_type == "folder" => {
+                plan_folder_rebind_children(db, id, &old_path, &meta.path)
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let conn = db.get_conn();
+    rebind_with_meta(&conn, id, &meta, &child_migrations)
+}
+
+/// 已持有独立连接时重新绑定对象（供测试 / CLI 使用，与 `rebind_item_db` 同一子项迁移口径）。
+pub fn rebind_item(conn: &Connection, id: i64, new_path: &str) -> Result<RebindItemResult, String> {
+    crate::db::ensure_writes_allowed()?;
+    let norm = normalize_ingest_path(new_path);
+    if norm.is_empty() || !has_user_path_form(&norm) {
+        return Err("目标路径无效，请选择本机可访问的文件或文件夹".to_string());
+    }
+    let meta = probe_import_entry(norm).map_err(|f| f.error)?;
+    let child_migrations = if meta.item_type == "folder" {
+        let old_info: Option<(String, String)> = conn
+            .query_row(
+                "SELECT path, COALESCE(type, 'exe') FROM items WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        match old_info {
+            Some((old_path, old_type)) if old_type == "folder" => {
+                plan_folder_rebind_children_conn(conn, id, &old_path, &meta.path)
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    rebind_with_meta(conn, id, &meta, &child_migrations)
 }
 
 #[cfg(test)]

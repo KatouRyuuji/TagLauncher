@@ -98,13 +98,16 @@ export function useTags() {
     const next = useAppStore.getState().tags.filter((t) => t.id !== id);
     setTags(next);
     notifyTagsChanged(next);
-    // 若删除的标签在筛选（正选/反选）中，同步移除避免幽灵筛选
-    const { selectedTagIds, excludedTagIds, setSelectedTagIds } = useAppStore.getState();
-    if (excludedTagIds.includes(id)) {
-      useAppStore.setState({ excludedTagIds: excludedTagIds.filter((tagId) => tagId !== id) });
-    }
-    if (selectedTagIds.includes(id)) {
-      setSelectedTagIds(selectedTagIds.filter((tagId) => tagId !== id));
+    // 若删除的标签在筛选（正选/反选）中，直接从对应列表剔除，避免删掉最后一个正选标签时误把反选标签一并清空
+    const { selectedTagIds, excludedTagIds } = useAppStore.getState();
+    const nextSelected = selectedTagIds.includes(id)
+      ? selectedTagIds.filter((tagId) => tagId !== id)
+      : selectedTagIds;
+    const nextExcluded = excludedTagIds.includes(id)
+      ? excludedTagIds.filter((tagId) => tagId !== id)
+      : excludedTagIds;
+    if (nextSelected !== selectedTagIds || nextExcluded !== excludedTagIds) {
+      useAppStore.setState({ selectedTagIds: nextSelected, excludedTagIds: nextExcluded });
     }
     // 级联删除后对象卡片仍持有旧 item.tags：通知 useItems 刷新
     window.dispatchEvent(new Event(TAGS_WRITTEN_EVENT));

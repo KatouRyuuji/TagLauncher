@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
-import { Check, LoaderCircle, Trash2, TriangleAlert } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Check, Link2, LoaderCircle, Trash2, TriangleAlert } from "lucide-react";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { relocateCandidatesCopy, relocateNoneCopy, relocateRecoveredCopy } from "../lib/itemActionCopy";
 import type { RelocateCandidate, RelocateChoice } from "../lib/db";
+import { itemDisplayName } from "../lib/itemDisplay";
 import { compareNames } from "../lib/itemQuery";
 import { truncatePathMiddle } from "../lib/itemUtils";
 import { showToast } from "../lib/toast";
@@ -24,6 +25,7 @@ export function MissingItemsReviewDialog({
   onRelocate,
   onConfirmRelocations,
   onPickRelocateRoots,
+  onRebind,
   scanProgress = null,
   relocateNote = null,
   onStopScan,
@@ -40,6 +42,8 @@ export function MissingItemsReviewDialog({
   onConfirmRelocations?: (choices: RelocateChoice[]) => Promise<number>;
   /** 选择找回范围（原生文件夹对话框）；返回 null 表示取消 */
   onPickRelocateRoots: () => Promise<string[] | null>;
+  /** 手动为单个失效项重新绑定目标文件/文件夹，保留原标签/柜/备注等信息 */
+  onRebind?: (item: ItemWithTags) => Promise<void>;
   /** 在途找回扫描的最新进度（自动或手动触发均会显示）；null = 没有在扫描 */
   scanProgress?: RelocateProgress | null;
   /** 停止 / 超时 / 失败说明 */
@@ -48,11 +52,16 @@ export function MissingItemsReviewDialog({
   onRemove: (ids: number[]) => Promise<void>;
 }) {
   const trapRef = useFocusTrap<HTMLDivElement>({ active: open });
-  useEscapeKey(onClose, open);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [removing, setRemoving] = useState(false);
+  const [rebindingId, setRebindingId] = useState<number | null>(null);
   const [chosenPaths, setChosenPaths] = useState<Record<number, string>>({});
   const [confirming, setConfirming] = useState(false);
+  const wasOpenRef = useRef(false);
+  const actionBusy = removing || rebindingId !== null || confirming;
+  useEscapeKey(() => {
+    if (!actionBusy) onClose();
+  }, open && !actionBusy);
 
   useEffect(() => {
     setChosenPaths((current) => {
@@ -78,21 +87,49 @@ export function MissingItemsReviewDialog({
   };
 
   const ordered = useMemo(
-    () => [...items].sort((a, b) => compareNames(a.name, b.name)),
+    () => [...items].sort((a, b) => compareNames(itemDisplayName(a), itemDisplayName(b))),
     [items],
   );
 
+  // 仅在弹窗打开且首批失效项已就绪时默认全选（首帧 items 可能仍在异步加载中，此时为 [] 不能提前锁存）；
+  // 打开期间因单条重新绑定或部分找回更新 items 时，保留用户的勾选态。
   useEffect(() => {
-    if (!open) return;
-    setSelectedIds(items.map((item) => item.id));
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (!wasOpenRef.current) {
+      if (items.length === 0) {
+        setSelectedIds([]);
+        return;
+      }
+      wasOpenRef.current = true;
+      setSelectedIds(items.map((item) => item.id));
+      return;
+    }
+    const validIds = new Set(items.map((item) => item.id));
+    setSelectedIds((current) => current.filter((id) => validIds.has(id)));
   }, [open, items]);
 
   if (!open) return null;
 
+  const scanBusy = relocating || scanProgress !== null;
   const selectedSet = new Set(selectedIds);
   const allChecked = ordered.length > 0 && ordered.every((item) => selectedSet.has(item.id));
   const someChecked = selectedIds.length > 0;
   const hasCandidates = relocateCandidates.length > 0 && Boolean(onConfirmRelocations);
+
+  const handleRebindOne = async (item: ItemWithTags) => {
+    if (!onRebind || actionBusy) return;
+    setRebindingId(item.id);
+    try {
+      await onRebind(item);
+    } catch {
+      // 失败提示已由 withErrorToast 统一弹出，避免未捕获 Promise rejection
+    } finally {
+      setRebindingId((current) => (current === item.id ? null : current));
+    }
+  };
 
   const toggleAll = () => {
     setSelectedIds(allChecked ? [] : ordered.map((item) => item.id));
@@ -105,10 +142,12 @@ export function MissingItemsReviewDialog({
   };
 
   const handleRemove = async () => {
-    if (selectedIds.length === 0 || removing) return;
+    if (selectedIds.length === 0 || actionBusy) return;
     setRemoving(true);
     try {
       await onRemove(selectedIds);
+    } catch {
+      // 失败提示已由 withErrorToast 统一弹出，避免未捕获 Promise rejection
     } finally {
       setRemoving(false);
     }
@@ -120,7 +159,7 @@ export function MissingItemsReviewDialog({
         data-workspace-overlay=""
         className="fixed inset-0"
         style={{ backgroundColor: "var(--overlay-bg)", zIndex: "var(--z-editor-overlay)" }}
-        onClick={onClose}
+        onClick={actionBusy ? undefined : onClose}
       />
       <div
         className="fixed inset-0 flex items-center justify-center p-4 pointer-events-none"
@@ -137,6 +176,7 @@ export function MissingItemsReviewDialog({
             title="失效项目"
             description="这些项目的文件当前找不到（U 盘拔出也会出现在这里）。找回会扫描全部失效项；移除只作用于已勾选，不会再删一次本地已经不在的文件。"
             onClose={onClose}
+            disabled={actionBusy}
             icon={
               <span className="flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] bg-[var(--status-warning-bg)] text-[var(--color-warning-ink)]">
                 <TriangleAlert size={18} strokeWidth={1.8} aria-hidden="true" />
@@ -245,15 +285,20 @@ export function MissingItemsReviewDialog({
           <ul className="min-h-0 max-h-[46vh] overflow-y-auto px-3 py-1.5" aria-label="失效项目列表">
             {ordered.map((item) => {
               const checked = selectedSet.has(item.id);
+              const displayName = itemDisplayName(item);
+              const isRebinding = rebindingId === item.id;
               return (
-                <li key={item.id}>
+                <li
+                  key={item.id}
+                  className={`flex items-center gap-2 rounded-[var(--radius-md)] pr-2 ${
+                    checked ? "bg-[var(--accent-primary-bg-light)]" : "hover:bg-[var(--bg-hover)]"
+                  }`}
+                >
                   <button
                     type="button"
                     onClick={() => toggleOne(item.id)}
                     aria-pressed={checked}
-                    className={`flex w-full items-center gap-3 rounded-[var(--radius-md)] px-3 py-2 text-left ${
-                      checked ? "bg-[var(--accent-primary-bg-light)]" : "hover:bg-[var(--bg-hover)]"
-                    }`}
+                    className="flex min-w-0 flex-1 items-center gap-3 px-3 py-2 text-left"
                   >
                     <CheckBox checked={checked} />
                     <span className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-md)] bg-[var(--surface-recessed)]">
@@ -261,14 +306,30 @@ export function MissingItemsReviewDialog({
                     </span>
                     <span className="min-w-0 flex-1">
                       <span className="flex min-w-0 items-center gap-1.5">
-                        <span className="truncate text-sm font-medium text-[var(--text-primary)]">{item.name}</span>
+                        <span className="truncate text-sm font-medium text-[var(--text-primary)]">{displayName}</span>
                         <TriangleAlert className="h-3 w-3 shrink-0 text-[var(--color-warning-ink)]" aria-hidden="true" />
                       </span>
                       <span className="mt-0.5 block truncate text-[length:calc(12px*var(--ui-font-scale,1))] text-[var(--text-faint)] line-through" title={item.path}>
-                        {truncatePathMiddle(item.path, 56)}
+                        {truncatePathMiddle(item.path, 52)}
                       </span>
                     </span>
                   </button>
+                  {onRebind && (
+                    <button
+                      type="button"
+                      className="action-button h-7 shrink-0 px-2.5 text-xs"
+                      disabled={actionBusy}
+                      title={item.type === "folder" ? "选择新的文件夹重新绑定（保留原标签与信息）" : "选择新的文件重新绑定（保留原标签与信息）"}
+                      onClick={() => void handleRebindOne(item)}
+                    >
+                      {isRebinding ? (
+                        <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      {isRebinding ? "绑定中…" : "重新绑定…"}
+                    </button>
+                  )}
                 </li>
               );
             })}
@@ -279,7 +340,7 @@ export function MissingItemsReviewDialog({
             <button
               type="button"
               className="action-button action-button-danger mr-auto"
-              disabled={!someChecked || removing}
+              disabled={!someChecked || actionBusy}
               onClick={() => void handleRemove()}
             >
               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -288,7 +349,7 @@ export function MissingItemsReviewDialog({
             <button
               type="button"
               className="action-button"
-              disabled={relocating || ordered.length === 0}
+              disabled={scanBusy || actionBusy || ordered.length === 0}
               title="只扫描你选定的文件夹（比全盘快得多）；唯一性也只在这些文件夹内核验"
               onClick={() => void handlePickAndRelocate()}
             >
@@ -297,23 +358,23 @@ export function MissingItemsReviewDialog({
             <button
               type="button"
               className={hasCandidates ? "action-button" : "action-button action-button-primary"}
-              disabled={relocating || ordered.length === 0}
+              disabled={scanBusy || actionBusy || ordered.length === 0}
               onClick={() => void onRelocate()}
             >
-              {relocating && (
+              {scanBusy && (
                 <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
               )}
-              {relocating ? "正在扫描…" : lastRelocateResult === 0 ? "重新扫描全部失效项" : "尝试找回全部失效项"}
+              {scanBusy ? "正在扫描…" : lastRelocateResult === 0 ? "重新扫描全部失效项" : "尝试找回全部失效项"}
             </button>
             {hasCandidates && (
               <button
                 type="button"
                 className="action-button action-button-primary"
                 data-testid="relocate-confirm"
-                disabled={relocating || confirming}
+                disabled={relocating || actionBusy}
                 onClick={() => {
                   void (async () => {
-                    if (!onConfirmRelocations) return;
+                    if (!onConfirmRelocations || actionBusy) return;
                     const choices = relocateCandidates
                       .map((candidate) => ({
                         id: candidate.id,

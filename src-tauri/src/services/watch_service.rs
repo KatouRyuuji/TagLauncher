@@ -195,7 +195,18 @@ fn hide_from_all_context(root: &str, paths: &[String]) -> AddItemsContext {
 }
 
 fn path_key(path: &str) -> String {
-    path.replace('/', "\\").to_lowercase()
+    let norm = crate::services::item_service::normalize_ingest_path(path);
+    let sl = norm.replace('/', "\\").to_lowercase();
+    let trimmed = sl.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return sl;
+    }
+    let b = trimmed.as_bytes();
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn watch_like_pattern(root: &str) -> String {
@@ -211,43 +222,14 @@ fn watch_like_pattern(root: &str) -> String {
 }
 
 /// 库里路径位于 root 下的对象（按 Windows 不区分大小写比较），用于补扫时只采集新文件。
-/// 优先走 `idx_items_path_nocase` 覆盖索引做 O(log N + K) 区间定位（`\` 与 `/` 双前缀，ASCII `'\\'+1 == ']'`、`'/'+1 == '0'`），
-/// 仅当根路径本身混用正反斜杠时回退 `LIKE`。
+/// `SELECT path` 走 `idx_items_path_nocase` 覆盖索引且与 `UNDER_FOLDER` 同口径，兼容混合斜杠子路径。
 fn known_paths_under(conn: &Connection, root: &str) -> Result<HashSet<String>, String> {
     let mut prefix = path_key(root);
     if !prefix.ends_with('\\') {
         prefix.push('\\');
     }
-    let clean = root.trim().trim_end_matches(['\\', '/']);
-    if !clean.is_empty() && !(clean.contains('/') && clean.contains('\\')) {
-        let bs = clean.replace('/', "\\");
-        let fs = clean.replace('\\', "/");
-        let lo_bs = format!("{bs}\\");
-        let hi_bs = format!("{bs}]");
-        let lo_fs = format!("{fs}/");
-        let hi_fs = format!("{fs}0");
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT path FROM items WHERE path >= ?1 COLLATE NOCASE AND path < ?2 COLLATE NOCASE
-                 UNION ALL
-                 SELECT path FROM items WHERE path >= ?3 COLLATE NOCASE AND path < ?4 COLLATE NOCASE",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(rusqlite::params![lo_bs, hi_bs, lo_fs, hi_fs], |r| {
-                r.get::<_, String>(0)
-            })
-            .map_err(|e| e.to_string())?;
-        let mut out = HashSet::new();
-        for row in rows {
-            let key = path_key(&row.map_err(|e| e.to_string())?);
-            if key.starts_with(&prefix) {
-                out.insert(key);
-            }
-        }
-        return Ok(out);
-    }
-    let pat = watch_like_pattern(root);
+    let norm = crate::services::item_service::normalize_ingest_path(root);
+    let pat = watch_like_pattern(&norm);
     let mut stmt = conn
         .prepare_cached("SELECT path FROM items WHERE replace(path, '/', '\\') LIKE ?1 ESCAPE '^'")
         .map_err(|e| e.to_string())?;
@@ -268,7 +250,7 @@ fn known_paths_under(conn: &Connection, root: &str) -> Result<HashSet<String>, S
 fn configured_root_keys(conn: &Connection) -> Result<Vec<String>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT i.path FROM watch_roots w JOIN items i ON i.id = w.item_id WHERE w.enabled = 1
+            "SELECT i.path FROM watch_roots w JOIN items i ON i.id = w.item_id WHERE w.enabled = 1 AND i.type = 'folder'
              UNION ALL
              SELECT folder_path FROM cabinets WHERE folder_path IS NOT NULL",
         )
@@ -295,18 +277,26 @@ pub fn ignore_removed_items(conn: &Connection, ids: &[i64]) -> Result<Vec<i64>, 
         return Ok(Vec::new());
     }
     let mut select = conn
-        .prepare("SELECT path, type FROM items WHERE id = ?1")
+        .prepare("SELECT path, type, is_missing FROM items WHERE id = ?1")
         .map_err(|e| e.to_string())?;
     let mut insert = conn
         .prepare("INSERT OR IGNORE INTO ignored_paths (path_key, path) VALUES (?1, ?2)")
         .map_err(|e| e.to_string())?;
     let mut folders = Vec::new();
     for id in ids {
-        let Ok((path, item_type)) =
-            select.query_row([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        else {
+        let Ok((path, item_type, is_missing)) = select.query_row([id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        }) else {
             continue;
         };
+        // 磁盘上已不存在的失效条目只清理库记录，不写入忽略名单，避免同名新文件被静默忽略。
+        if is_missing != 0 {
+            continue;
+        }
         let key = path_key(&path);
         if roots.iter().any(|root| key != *root && key_within(&key, root)) {
             insert
@@ -361,6 +351,83 @@ pub fn unignore_path(conn: &Connection, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 仅解除指定路径自身的忽略状态（不波及子路径），用于重绑文件夹及其已迁移子项，避免误清子项忽略名单。
+pub fn unignore_exact_path(conn: &Connection, path: &str) -> Result<(), String> {
+    let key = path_key(path);
+    conn.execute("DELETE FROM ignored_paths WHERE path_key = ?1", [key])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 收集可作为 `hide_from_all` 入口的根目录键：开启的监视根、关联文件夹柜、以及「全部」中可见的文件夹对象。
+fn covering_root_keys(conn: &Connection, exclude_item_id: Option<i64>) -> Result<Vec<String>, String> {
+    let mut roots = configured_root_keys(conn)?;
+    let mut stmt = conn
+        .prepare("SELECT id, path FROM items WHERE type = 'folder' AND hide_from_all = 0")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let (id, path) = row.map_err(|e| e.to_string())?;
+        if exclude_item_id != Some(id) {
+            roots.push(path_key(&path));
+        }
+    }
+    Ok(roots)
+}
+
+/// 路径是否仍严格位于任一有效监视根、关联柜或「全部」中可见文件夹之下。
+pub(crate) fn has_covering_root_or_folder(
+    conn: &Connection,
+    path: &str,
+    exclude_item_id: Option<i64>,
+) -> Result<bool, String> {
+    let key = path_key(path);
+    let roots = covering_root_keys(conn, exclude_item_id)?;
+    Ok(roots.iter().any(|root| key != *root && key_within(&key, root)))
+}
+
+/// 解除或删除关联文件夹柜后，把其下不再归属任何监视根/关联柜/可见父文件夹的隐藏项恢复为在「全部」可见，
+/// 避免这些对象变成无入口孤儿项。
+pub(crate) fn unhide_orphaned_under_folder(
+    conn: &Connection,
+    folder: &str,
+) -> Result<usize, String> {
+    let pattern = crate::db::hide_from_all::like_pattern(folder);
+    if pattern == "%" {
+        return Ok(0);
+    }
+    let candidates: Vec<(i64, String)> = {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT id, path FROM items WHERE hide_from_all = 1 AND {}",
+                crate::db::hide_from_all::UNDER_FOLDER
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([pattern], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let roots = covering_root_keys(conn, None)?;
+    let mut updated = 0usize;
+    let mut stmt = conn
+        .prepare_cached("UPDATE items SET hide_from_all = 0 WHERE id = ?1")
+        .map_err(|e| e.to_string())?;
+    for (id, path) in candidates {
+        let key = path_key(&path);
+        if !roots.iter().any(|root| key != *root && key_within(&key, root)) {
+            updated += stmt.execute([id]).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(updated)
+}
+
 fn ignored_keys(conn: &Connection) -> Result<Vec<String>, String> {
     let mut stmt = conn
         .prepare("SELECT path_key FROM ignored_paths")
@@ -393,6 +460,59 @@ pub fn list_ignored_paths(conn: &Connection, under: Option<&str>) -> Result<Vec<
         }
     }
     Ok(out)
+}
+
+/// 文件夹改名/重定位/重绑后，把位于 `old_path` 之下的忽略名单路径前缀一并迁移到 `new_path`，
+/// 避免重载监视后立刻把原本已忽略的文件重新导入库中，也避免旧忽略路径长期滞留。
+pub fn migrate_ignored_paths_prefix(
+    conn: &Connection,
+    old_path: &str,
+    new_path: &str,
+) -> Result<usize, String> {
+    let old_key = path_key(old_path);
+    let new_norm = crate::services::item_service::normalize_ingest_path(new_path);
+    let new_trimmed = new_norm.trim_end_matches(['\\', '/']);
+    let old_trimmed = crate::services::item_service::normalize_ingest_path(old_path);
+    let old_trimmed = old_trimmed.trim_end_matches(['\\', '/']);
+    if old_key.is_empty()
+        || old_trimmed.is_empty()
+        || old_trimmed.ends_with(':')
+        || new_trimmed.is_empty()
+        || old_key == path_key(new_path)
+    {
+        return Ok(0);
+    }
+    let old_chars = old_trimmed.chars().count();
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT path_key, path FROM ignored_paths")
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let mut moved = 0usize;
+    for (key, orig_path) in rows {
+        if key == old_key || !key_within(&key, &old_key) {
+            continue;
+        }
+        let orig_norm = crate::services::item_service::normalize_ingest_path(&orig_path);
+        let suffix: String = orig_norm.chars().skip(old_chars).collect();
+        let next_path = format!("{new_trimmed}{suffix}");
+        let next_key = path_key(&next_path);
+        conn.execute("DELETE FROM ignored_paths WHERE path_key = ?1", [&key])
+            .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR IGNORE INTO ignored_paths (path_key, path) VALUES (?1, ?2)",
+            rusqlite::params![next_key, next_path],
+        )
+        .map_err(|e| e.to_string())?;
+        moved += 1;
+    }
+    Ok(moved)
 }
 
 /// 恢复追踪：从忽略名单删除这些路径（整批一个事务）。
@@ -728,6 +848,47 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM watch_roots", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn removing_missing_item_under_watch_root_does_not_pollute_ignored_paths() {
+        let conn = setup();
+        conn.execute(
+            "INSERT INTO items (id, name, path, type, is_missing) VALUES
+             (1, 'root', 'D:\\Watch', 'folder', 0),
+             (2, 'dead.txt', 'D:\\Watch\\dead.txt', 'text', 1),
+             (3, 'live.txt', 'D:\\Watch\\live.txt', 'text', 0)",
+            [],
+        )
+        .unwrap();
+        set_item_watch(&conn, 1, true).unwrap();
+        ignore_removed_items(&conn, &[2, 3]).unwrap();
+        let ignored = list_ignored_paths(&conn, None).unwrap();
+        assert_eq!(ignored, vec![r"D:\Watch\live.txt".to_string()]);
+    }
+
+    #[test]
+    fn migrate_ignored_paths_prefix_moves_children_only() {
+        let conn = setup();
+        conn.execute(
+            "INSERT INTO ignored_paths (path_key, path) VALUES
+             ('d:\\watch\\a.txt', 'D:\\Watch\\a.txt'),
+             ('d:\\watch\\sub\\b.txt', 'D:\\Watch\\sub\\b.txt'),
+             ('d:\\watch2\\c.txt', 'D:\\Watch2\\c.txt')",
+            [],
+        )
+        .unwrap();
+        let moved = migrate_ignored_paths_prefix(&conn, r"D:\Watch", r"E:\Archive").unwrap();
+        assert_eq!(moved, 2);
+        let ignored = list_ignored_paths(&conn, None).unwrap();
+        assert_eq!(
+            ignored,
+            vec![
+                r"D:\Watch2\c.txt".to_string(),
+                r"E:\Archive\a.txt".to_string(),
+                r"E:\Archive\sub\b.txt".to_string(),
+            ]
+        );
     }
 
     #[test]

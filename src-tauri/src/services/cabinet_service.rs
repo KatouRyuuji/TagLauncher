@@ -118,8 +118,12 @@ pub fn update_cabinet(conn: &Connection, id: i64, name: &str, color: &str) -> Re
 pub fn remove_cabinet(conn: &Connection, id: i64) -> Result<(), String> {
     crate::db::ensure_writes_allowed()?;
     let tx = crate::db::write_tx(&conn).map_err(|e| e.to_string())?;
-    let parent: Option<i64> = tx
-        .query_row("SELECT parent_id FROM cabinets WHERE id = ?1", [id], |r| r.get(0))
+    let (parent, old_folder): (Option<i64>, Option<String>) = tx
+        .query_row(
+            "SELECT parent_id, folder_path FROM cabinets WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => format!("文件柜不存在（id {}），可能已被删除", id),
             other => other.to_string(),
@@ -131,6 +135,9 @@ pub fn remove_cabinet(conn: &Connection, id: i64) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM cabinets WHERE id = ?1", [id])
         .map_err(|e| e.to_string())?;
+    if let Some(folder) = old_folder.as_deref() {
+        crate::services::watch_service::unhide_orphaned_under_folder(&tx, folder)?;
+    }
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -604,7 +611,8 @@ const UNDER_FOLDER: &str = "replace(path, '/', '\\') LIKE ?1 ESCAPE '^'";
 /// - POSIX 绝对路径（`/Users/...`，非 `//`）：保留 `/` 分隔符并去掉末尾 `/`（根 `/` 保留为 `/`），
 ///   确保 macOS 下 `FSEvents` 目录监视、`Path::is_dir` 与面包屑展示均为原生路径。
 pub fn normalize_folder(folder: &str) -> String {
-    let raw = folder.trim();
+    let owned = crate::services::item_service::normalize_user_path(folder);
+    let raw = owned.as_str();
     if raw.starts_with('/') && !raw.starts_with("//") {
         let unified = raw.replace('\\', "/");
         let trimmed = unified.trim_end_matches('/');
@@ -640,47 +648,20 @@ pub fn path_under(path: &str, prefix: &str) -> bool {
         .starts_with(&prefix.to_lowercase())
 }
 
-/// 利用 `idx_items_path_nocase` 双分隔符前缀区间索引快速捞取关联目录下的对象 ID（对非混合分隔符路径免全表扫描）。
+/// 捞取关联目录下的对象 ID：走 `idx_items_path_nocase` 覆盖索引并与 `UNDER_FOLDER` 保持完全一致，
+/// 兼容重命名父目录后子项内部混合正反斜杠的情况。
 fn ids_under_folder(conn: &Connection, folder: &str) -> Result<Vec<i64>, String> {
-    let clean = folder.trim().trim_end_matches(['\\', '/']);
-    if !clean.is_empty() && !(clean.contains('/') && clean.contains('\\')) {
-        let bs = clean.replace('/', "\\");
-        let fs = clean.replace('\\', "/");
-        let lo_bs = format!("{bs}\\");
-        let hi_bs = format!("{bs}]");
-        let lo_fs = format!("{fs}/");
-        let hi_fs = format!("{fs}0");
-        let pfx = folder_prefix(folder);
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT id, path FROM items WHERE path >= ?1 COLLATE NOCASE AND path < ?2 COLLATE NOCASE
-                 UNION ALL
-                 SELECT id, path FROM items WHERE path >= ?3 COLLATE NOCASE AND path < ?4 COLLATE NOCASE",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![lo_bs, hi_bs, lo_fs, hi_fs], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, p) = row.map_err(|e| e.to_string())?;
-            if path_under(&p, &pfx) {
-                out.push(id);
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        return Ok(out);
-    }
+    let norm = normalize_folder(folder);
     let mut stmt = conn
         .prepare_cached(&format!("SELECT id FROM items WHERE {UNDER_FOLDER}"))
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([like_pattern(folder)], |r| r.get::<_, i64>(0))
+        .query_map([like_pattern(&norm)], |r| r.get::<_, i64>(0))
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    let mut out = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
 }
 
 fn like_pattern(folder: &str) -> String {
@@ -910,6 +891,11 @@ pub fn set_cabinet_folder(
     let normalized_target = match folder {
         Some(raw) => {
             let normalized = normalize_folder(raw);
+            if crate::services::item_service::is_app_bundle_name_or_path(std::path::Path::new(
+                &normalized,
+            )) {
+                return Err("应用程序包不能作为关联文件夹".to_string());
+            }
             let exists_dir = {
                 #[cfg(windows)]
                 {
@@ -985,6 +971,7 @@ pub fn set_cabinet_folder(
                 [cabinet_id],
             )
             .map_err(|e| e.to_string())?;
+            crate::services::watch_service::unhide_orphaned_under_folder(&tx, &current)?;
         }
     }
     tx.commit().map_err(|e| e.to_string())
@@ -1064,12 +1051,87 @@ mod tests {
         ));
         assert!(!path_under(r"D:\Media", &folder_prefix(r"D:\Media")));
         assert!(!path_under(r"D:\MediaX\y", &folder_prefix(r"D:\Media")));
+        assert_eq!(normalize_folder(r"\\?\D:\Media\Shows\"), r"D:\Media\Shows");
+        assert_eq!(normalize_folder(r"\\?\UNC\srv\share\dir\"), r"\\srv\share\dir");
         assert_eq!(normalize_folder(" /Users/alice/Movies/ "), "/Users/alice/Movies");
         assert_eq!(normalize_folder("/"), "/");
         assert!(path_under(
             "/Users/alice/Movies/clip.mp4",
             &folder_prefix("/Users/alice/Movies")
         ));
+    }
+
+    #[test]
+    fn ids_under_folder_matches_mixed_boundary_slashes_and_rejects_app_bundle() {
+        let conn = setup();
+        let cab = add_cabinet(&conn, "AppTest", "#fff").unwrap();
+        let dir = std::env::temp_dir().join(format!("tl_cab_app_{}", std::process::id()));
+        let app = dir.join("Demo.app");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&app).unwrap();
+        let err = set_cabinet_folder(&conn, cab.id, Some(app.to_str().unwrap())).unwrap_err();
+        assert!(err.contains("应用程序包"), "unexpected: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 模拟父目录重命名后子项保留原内部 `/` 导致的连接边界混用
+        conn.execute(
+            "INSERT INTO items (id, name, path, type) VALUES
+             (1, 'a', 'D:\\Photos\\sub\\a.png', 'image'),
+             (2, 'b', 'D:\\Photos/sub/b.png', 'image'),
+             (3, 'c', 'D:/Photos\\sub/c.png', 'image'),
+             (4, 'd', 'D:/Photos/sub/d.png', 'image'),
+             (5, 'x', 'D:\\Photos2\\x.png', 'image')",
+            [],
+        )
+        .unwrap();
+        let ids = ids_under_folder(&conn, r"\\?\D:\Photos").unwrap();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+        // 混合内部斜杠的子目录同样匹配一致
+        let sub_ids = ids_under_folder(&conn, r"D:\Photos\sub").unwrap();
+        assert_eq!(sub_ids, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn unlink_and_delete_linked_cabinet_unhides_orphaned_items_only() {
+        let conn = setup();
+        let dir = std::env::temp_dir().join(format!("tl_cab_unhide_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().to_string();
+        let file_a = dir.join("a.txt");
+        std::fs::write(&file_a, b"a").unwrap();
+        let a = item_service::add_item(&conn, file_a.to_str().unwrap()).unwrap();
+
+        // 1) 无可见父文件夹时：关联柜解除关联后，其下隐藏项应恢复在「全部」可见
+        let cab = add_cabinet(&conn, "Shelf", "#fff").unwrap();
+        set_cabinet_folder(&conn, cab.id, Some(&dir_s)).unwrap();
+        assert!(item_service::get_item(&conn, a.id).unwrap().item.hide_from_all);
+
+        set_cabinet_folder(&conn, cab.id, None).unwrap();
+        assert!(
+            !item_service::get_item(&conn, a.id).unwrap().item.hide_from_all,
+            "解除关联且无其他覆盖根时，成员应恢复默认可见"
+        );
+
+        // 2) 删除关联柜同样恢复孤儿隐藏项
+        set_cabinet_folder(&conn, cab.id, Some(&dir_s)).unwrap();
+        assert!(item_service::get_item(&conn, a.id).unwrap().item.hide_from_all);
+        remove_cabinet(&conn, cab.id).unwrap();
+        assert!(
+            !item_service::get_item(&conn, a.id).unwrap().item.hide_from_all,
+            "删除关联柜且无其他覆盖根时，成员应恢复默认可见"
+        );
+
+        // 3) 若库内仍存在可见的根目录文件夹对象，则解除/删除关联柜后仍保持隐藏在其下，避免污染「全部」
+        let _root_folder = item_service::add_item(&conn, &dir_s).unwrap();
+        let cab2 = add_cabinet(&conn, "Shelf2", "#fff").unwrap();
+        set_cabinet_folder(&conn, cab2.id, Some(&dir_s)).unwrap();
+        remove_cabinet(&conn, cab2.id).unwrap();
+        assert!(
+            item_service::get_item(&conn, a.id).unwrap().item.hide_from_all,
+            "存在可见父文件夹入口时保持隐藏在父文件夹下"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn parent_of(conn: &Connection, id: i64) -> Option<i64> {

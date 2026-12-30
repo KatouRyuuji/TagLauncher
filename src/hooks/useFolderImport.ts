@@ -93,7 +93,6 @@ export function useFolderImport(addItems: (paths: string[], context?: db.AddItem
     if (normalized.length === 0) return;
 
     const placement = currentPlacement();
-    placementRef.current = placement;
 
     try {
       const classified = await db.classifyImportPaths(normalized);
@@ -103,6 +102,7 @@ export function useFolderImport(addItems: (paths: string[], context?: db.AddItem
         return;
       }
 
+      placementRef.current = placement;
       setFolderNames(classified.folders);
       setFileCount(classified.files.length);
       classifiedFilesRef.current = classified.files;
@@ -134,6 +134,8 @@ export function useFolderImport(addItems: (paths: string[], context?: db.AddItem
 
     if (remember) persistMode(mode);
     noticeLinkedCabinet(placement);
+    const notice = "正在导入文件夹…";
+    useAppStore.getState().setActivityNotice(notice);
     try {
       if (mode === "folder") {
         const plan = planNestedImport({
@@ -164,6 +166,10 @@ export function useFolderImport(addItems: (paths: string[], context?: db.AddItem
       await addItems(plan.paths, toAddItemsContext(placement, plan.hideFromAllPaths));
     } catch (error) {
       showToast(`导入失败：${error instanceof Error ? error.message : String(error)}`, "error");
+    } finally {
+      if (useAppStore.getState().activityNotice === notice) {
+        useAppStore.getState().setActivityNotice(null);
+      }
     }
   }, [addItems, folderNames, pendingPaths]);
 

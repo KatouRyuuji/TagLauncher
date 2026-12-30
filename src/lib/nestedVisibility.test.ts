@@ -130,6 +130,9 @@ test("contents 没有可见投放根时，中间目录可逐级列出，其下�
   assert.deepEqual(layer.map((item) => item.id), [22]);
   const parentLayer = itemsInDir(library, "D:\\Lib\\Docs");
   assert.deepEqual(parentLayer.map((item) => item.id), [21]);
+  // 库内无后代的空隐藏子目录直接返回 null（打开系统资源管理器，不进入空白浏览页）
+  const emptyHidden = { id: 23, name: "Empty", path: "D:\\Lib\\Docs\\Empty", type: "folder" as const, hide_from_all: true };
+  assert.equal(browseTargetForItem(emptyHidden, [...library, emptyHidden]), null);
 });
 
 await run("nestedVisibility");

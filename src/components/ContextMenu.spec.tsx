@@ -2,12 +2,20 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ContextMenu } from "./ContextMenu";
-import { ITEM_REFRESH_EVENT } from "../hooks/useItems";
+import {
+  BATCH_CABINET_ADD_EVENT,
+  BATCH_CABINET_REMOVE_EVENT,
+  FOLDER_WATCH_CHANGED_EVENT,
+  ITEM_REBIND_REQUEST_EVENT,
+  ITEM_REFRESH_EVENT,
+  ITEMS_REFRESH_EVENT,
+} from "../hooks/useItems";
 import { useAppStore } from "../stores/appStore";
 import type { ItemWithTags } from "../types";
 import * as db from "../lib/db";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
+import { open as mockOpenDialog } from "@tauri-apps/plugin-dialog";
 vi.mock("../lib/db", () => ({
   openInExplorer: vi.fn(async () => {}),
   openInExplorerById: vi.fn(),
@@ -161,6 +169,45 @@ describe("右键「重命名…」", () => {
   it("失效对象不显示入口", () => {
     renderMenu(vi.fn(), { ...item, is_missing: true });
     expect(screen.queryByRole("menuitem", { name: /重命名/ })).not.toBeInTheDocument();
+  });
+});
+
+describe("右键「重新绑定」与写后刷新", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("单个失效对象点击「重新绑定文件…」选择新路径后派发重绑事件", async () => {
+    vi.mocked(mockOpenDialog).mockResolvedValue("D:\\Apps\\新版.exe");
+    const events: unknown[] = [];
+    const onRebind = (e: Event) => events.push((e as CustomEvent).detail);
+    window.addEventListener(ITEM_REBIND_REQUEST_EVENT, onRebind);
+    try {
+      const onClose = renderMenu(vi.fn(), { ...item, is_missing: true });
+      await userEvent.click(screen.getByRole("menuitem", { name: "重新绑定文件…" }));
+      await waitFor(() => expect(events).toEqual([{ id: 5, newPath: "D:\\Apps\\新版.exe" }]));
+      expect(onClose).toHaveBeenCalled();
+    } finally {
+      window.removeEventListener(ITEM_REBIND_REQUEST_EVENT, onRebind);
+    }
+  });
+
+  it("复制文件与打开方式完成后派发刷新事件，同步后端重定位/失效状态", async () => {
+    const batchEvents: unknown[] = [];
+    const singleEvents: unknown[] = [];
+    const onBatch = (e: Event) => batchEvents.push((e as CustomEvent).detail);
+    const onOne = (e: Event) => singleEvents.push((e as CustomEvent).detail);
+    window.addEventListener(ITEMS_REFRESH_EVENT, onBatch);
+    window.addEventListener(ITEM_REFRESH_EVENT, onOne);
+    try {
+      renderMenu();
+      await userEvent.click(screen.getByRole("menuitem", { name: "复制文件" }));
+      await waitFor(() => expect(batchEvents).toEqual([{ ids: [5] }]));
+
+      await userEvent.click(screen.getByRole("menuitem", { name: "打开方式…" }));
+      await waitFor(() => expect(singleEvents).toEqual([{ id: 5 }]));
+    } finally {
+      window.removeEventListener(ITEMS_REFRESH_EVENT, onBatch);
+      window.removeEventListener(ITEM_REFRESH_EVENT, onOne);
+    }
   });
 });
 
@@ -384,5 +431,83 @@ describe("右键「复制文件」与「打开方式…」", () => {
     renderMenu(vi.fn(), { ...item, is_missing: true });
     expect(screen.getByRole("menuitem", { name: "复制文件" })).toHaveAttribute("aria-disabled", "true");
     expect(screen.queryByRole("menuitem", { name: "打开方式…" })).not.toBeInTheDocument();
+  });
+
+  it("多选隐藏单对象入口，且添加到/移出文件柜派发整批选中 ID", async () => {
+    const cab = { id: 3, name: "工具", color: "#3b82f6", created_at: "2026-10-10", folder_path: null, folder_truncated: false, folder_state: null } as const;
+    const addEvents: unknown[] = [];
+    const removeEvents: unknown[] = [];
+    const onAdd = (e: Event) => addEvents.push((e as CustomEvent).detail);
+    const onRemove = (e: Event) => removeEvents.push((e as CustomEvent).detail);
+    window.addEventListener(BATCH_CABINET_ADD_EVENT, onAdd);
+    window.addEventListener(BATCH_CABINET_REMOVE_EVENT, onRemove);
+    try {
+      const folder: ItemWithTags = { ...item, type: "folder", path: "D:/工程" };
+      const { unmount } = render(
+        <ContextMenu
+          item={folder}
+          cabinets={[cab]}
+          currentCabinetId={3}
+          currentCabinetName="工具"
+          contextSelection={{ ids: [5, 6], paths: ["D:/a", "D:/b"], favoriteTarget: true }}
+          position={{ x: 10, y: 10 }}
+          onClose={vi.fn()}
+          onLaunch={vi.fn()}
+          onRemove={vi.fn()}
+          onEditTags={vi.fn()}
+          onToggleFavorite={vi.fn()}
+          onAddItemToCabinet={noop}
+          onRemoveItemFromCabinet={noop}
+          onUpdateThumbnail={noop}
+        />,
+      );
+      expect(screen.queryByRole("menuitem", { name: /打开所在文件夹/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: /监视此文件夹/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: "缩略图" })).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole("menuitem", { name: "移出 2 项 · 工具" }));
+      expect(removeEvents).toEqual([{ cabinetId: 3, itemIds: [5, 6] }]);
+      unmount();
+
+      render(
+        <ContextMenu
+          item={item}
+          cabinets={[cab]}
+          currentCabinetId={null}
+          currentCabinetName={null}
+          contextSelection={{ ids: [5, 6], paths: ["D:/a", "D:/b"], favoriteTarget: true }}
+          position={{ x: 10, y: 10 }}
+          onClose={vi.fn()}
+          onLaunch={vi.fn()}
+          onRemove={vi.fn()}
+          onEditTags={vi.fn()}
+          onToggleFavorite={vi.fn()}
+          onAddItemToCabinet={noop}
+          onRemoveItemFromCabinet={noop}
+          onUpdateThumbnail={noop}
+        />,
+      );
+      await userEvent.hover(screen.getByRole("menuitem", { name: "将 2 项添加到文件柜" }));
+      await userEvent.click(screen.getByRole("menuitem", { name: "工具" }));
+      expect(addEvents).toEqual([{ cabinetId: 3, itemIds: [5, 6], cabinetName: "工具" }]);
+    } finally {
+      window.removeEventListener(BATCH_CABINET_ADD_EVENT, onAdd);
+      window.removeEventListener(BATCH_CABINET_REMOVE_EVENT, onRemove);
+    }
+  });
+
+  it("总闸暂停时开启文件夹监视提示已暂停，并派发监视变更事件", async () => {
+    const folder: ItemWithTags = { id: 9, name: "素材", path: "D:/素材", type: "folder", created_at: "2026-01-01", is_favorite: false, tags: [] };
+    vi.mocked(db.getFolderWatchStatus).mockResolvedValueOnce({ masterEnabled: false, activeCount: 0, watchedItemIds: [] });
+    vi.mocked(db.setFolderWatch).mockResolvedValueOnce({ masterEnabled: false, activeCount: 0, watchedItemIds: [9] });
+    const onWatchChanged = vi.fn();
+    window.addEventListener(FOLDER_WATCH_CHANGED_EVENT, onWatchChanged);
+    try {
+      renderMenu(vi.fn(), folder);
+      await userEvent.click(await screen.findByRole("menuitem", { name: "监视此文件夹" }));
+      await waitFor(() => expect(onWatchChanged).toHaveBeenCalledTimes(1));
+      expect(showToast).toHaveBeenCalledWith("已标记监视（监视总闸已暂停，开启后生效）", "warning");
+    } finally {
+      window.removeEventListener(FOLDER_WATCH_CHANGED_EVENT, onWatchChanged);
+    }
   });
 });

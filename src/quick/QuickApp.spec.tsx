@@ -174,6 +174,25 @@ describe("QuickApp", () => {
     expect(screen.getByTestId("quick-input")).toHaveFocus();
   });
 
+  it("标签选择器快速连点遇首个写库失败时回滚并作废后续陈旧快照", async () => {
+    let rejectFirst!: (e: Error) => void;
+    vi.mocked(db.setItemTags).mockImplementationOnce(
+      () => new Promise<void>((_, reject) => { rejectFirst = reject; }),
+    );
+    const { user, input } = await setup();
+    await user.type(input, "xmwd");
+    await waitFor(() => expect(screen.getAllByTestId("quick-result")).toHaveLength(1));
+    await user.keyboard("{Control>}t{/Control}");
+    await screen.findByTestId("quick-tag-picker");
+    const options = screen.getAllByTestId("quick-tag-option");
+    // 连续点击两个标签：第一个挂起并失败，第二个在队列中应被作废且不覆盖库
+    await user.click(options[1]);
+    await user.click(options[0]);
+    await act(async () => { rejectFirst(new Error("database locked")); });
+    expect(await screen.findByTestId("quick-status")).toHaveTextContent("打标签失败：database locked");
+    expect(db.setItemTags).toHaveBeenCalledTimes(1);
+  });
+
   it("唤出事件：聚焦输入框并记录唤出耗时；任何来源的写入都重新加载", async () => {
     await setup();
     (document.activeElement as HTMLElement | null)?.blur();

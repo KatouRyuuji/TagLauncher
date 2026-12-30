@@ -7,7 +7,7 @@ import { visibleRowRange } from "../lib/visibleRange";
 import { ItemCardResolved, type ContextSelectionInfo, type ItemHostUiState } from "./ItemCard";
 import { WorkspaceEmptyState } from "./WorkspaceEmptyState";
 import { WorkspaceSkeleton } from "./WorkspaceSkeleton";
-import { SelectionCanvas, consumeSelectionScrollFollow, type Rect } from "./SelectionCanvas";
+import { SelectionCanvas, SELECTION_SCROLL_FOLLOW_EVENT, consumeSelectionScrollFollow, type Rect } from "./SelectionCanvas";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { createMeasuredSizes } from "../lib/virtualMeasure";
@@ -164,6 +164,7 @@ export function ItemGrid({
   const iconLayout = viewMode === "icons";
   const cardSizeScale = useAppStore((state) => state.cardSizeScale);
   const iconSizeScale = useAppStore((state) => state.iconSizeScale);
+  const uiFontScale = useAppStore((state) => state.uiFontScale);
   const searchQuery = useAppStore((state) => state.searchQuery);
   const listDensity = useAppStore((state) => state.listDensity);
   const showRecent = useAppStore((state) => state.showRecent);
@@ -176,7 +177,7 @@ export function ItemGrid({
   const sizeScale = iconLayout ? iconSizeScale : cardSizeScale;
   const rowEstimate = iconLayout ? ICONS_ROW_EST : GRID_ROW_EST;
 
-  useViewData(view);
+  const dataVersion = useViewData(view);
   const ids = view.ids;
   const count = ids.length;
   const fewResults = Boolean(!libraryEmpty && count > 0 && count <= 3 && !iconLayout);
@@ -317,12 +318,15 @@ export function ItemGrid({
       return { start: start * n, end: end * n };
     },
     (start, end) => viewRef.current.ensureRange(start, end),
+    !loading && count > 0,
   );
 
   const getRowKey = useCallback((index: number) => {
     const first = ids[index * lanes];
-    return first !== undefined ? `${first}@${lanes}@${iconLayout ? "icons" : "grid"}@${showNotes ? "n" : "0"}` : index;
-  }, [ids, lanes, iconLayout, showNotes]);
+    return first !== undefined
+      ? `${first}@${lanes}@${iconLayout ? "icons" : "grid"}@${sizeScale}@${uiFontScale}@${showNotes ? "n" : "0"}@${showRecent ? "r" : "0"}`
+      : index;
+  }, [ids, lanes, iconLayout, sizeScale, uiFontScale, showNotes, showRecent]);
   const [measured] = useState(createMeasuredSizes);
   const measureRow = useMemo(() => measured.wrap<HTMLDivElement, HTMLElement>(measureGridRow), [measured]);
   const virtualizer = useVirtualizer({
@@ -349,11 +353,13 @@ export function ItemGrid({
   const activeMounted = useMemo(() => {
     if (activeId == null) return false;
     const idx = view.indexOf(activeId);
-    if (idx < 0) return false;
+    if (idx < 0 || view.get(activeId) === undefined) return false;
     if (fewResults) return true;
     const row = Math.floor(idx / Math.max(1, lanes));
     return virtualItems.some((v) => v.index === row);
-  }, [activeId, fewResults, view, lanes, virtualItems]);
+    // dataVersion 触发页数据到达后重算（占位符替换为真实卡片后才有 tabIndex=0）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId, fewResults, view, lanes, virtualItems, dataVersion]);
 
   const firstRow = virtualItems[0]?.index ?? 0;
   const lastRow = virtualItems[virtualItems.length - 1]?.index ?? -1;
@@ -366,7 +372,7 @@ export function ItemGrid({
     const pending = peekPendingItemFocus();
     if (pending == null) return;
     if (focusSelectableItem(pending)) clearPendingItemFocus();
-  }, [virtualItems]);
+  }, [virtualItems, dataVersion]);
 
   useEffect(() => {
     if (activeMounted) return;
@@ -375,7 +381,7 @@ export function ItemGrid({
   }, [activeMounted]);
   useLayoutEffect(() => {
     rowMetricsRef.current.clear();
-  }, [lanes, ids, iconLayout]);
+  }, [lanes, ids, iconLayout, sizeScale, uiFontScale, showNotes, showRecent]);
 
   useLayoutEffect(() => {
     for (const vRow of virtualItems) {
@@ -404,6 +410,23 @@ export function ItemGrid({
     if (index < 0) return;
     virtualizer.scrollToIndex(Math.floor(index / Math.max(1, lanes)), { align: "auto" });
   }, [lastSelectedId, view, lanes, virtualizer, fewResults]);
+
+  // 快速定位目标恰好已被选中时，选中 ID 不会变化，通过显式事件强制滚入视口并聚焦
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const id = (event as CustomEvent<{ id?: unknown }>).detail?.id;
+      if (typeof id !== "number") return;
+      const index = view.indexOf(id);
+      if (index < 0) return;
+      consumeSelectionScrollFollow();
+      if (!fewResults) {
+        virtualizer.scrollToIndex(Math.floor(index / Math.max(1, lanes)), { align: "auto" });
+      }
+      if (focusSelectableItem(id)) clearPendingItemFocus();
+    };
+    window.addEventListener(SELECTION_SCROLL_FOLLOW_EVENT, handler);
+    return () => window.removeEventListener(SELECTION_SCROLL_FOLLOW_EVENT, handler);
+  }, [view, lanes, virtualizer, fewResults]);
 
   const renderItemGridCard = (id: number) => {
     const item = view.get(id);
@@ -460,23 +483,24 @@ export function ItemGrid({
       }
     };
 
+    const fallbackRowH = loadedRowHeight > 0 ? loadedRowHeight : rowEstimate;
     if (!band) {
       for (let rowIndex = 0; rowIndex < rowCount; rowIndex++) {
         const metric = rowMetricsRef.current.get(rowIndex);
-        emitRow(rowIndex, metric?.start ?? rowIndex * rowEstimate, metric?.size ?? rowEstimate);
+        emitRow(rowIndex, metric?.start ?? rowIndex * fallbackRowH, metric?.size ?? fallbackRowH);
       }
       return map;
     }
 
     const metrics = rowMetricsRef.current;
-    const estFirst = Math.max(0, Math.floor((band.top - paddingTop) / rowEstimate) - 1);
-    const estLast = Math.min(rowCount - 1, Math.ceil((band.bottom - paddingTop) / rowEstimate) + 1);
+    const estFirst = Math.max(0, Math.floor((band.top - paddingTop) / fallbackRowH) - 1);
+    const estLast = Math.min(rowCount - 1, Math.ceil((band.bottom - paddingTop) / fallbackRowH) + 1);
     const hitRows: number[] = [];
 
     for (let r = estFirst; r <= estLast; r++) {
       if (metrics.has(r)) continue;
-      const rowTop = paddingTop + r * rowEstimate;
-      const rowBottom = rowTop + rowEstimate;
+      const rowTop = paddingTop + r * fallbackRowH;
+      const rowBottom = rowTop + fallbackRowH;
       if (rowBottom >= band.top && rowTop <= band.bottom) {
         hitRows.push(r);
       }
@@ -493,10 +517,10 @@ export function ItemGrid({
     for (let i = 0; i < hitRows.length; i++) {
       const r = hitRows[i];
       const metric = metrics.get(r);
-      emitRow(r, metric?.start ?? r * rowEstimate, metric?.size ?? rowEstimate);
+      emitRow(r, metric?.start ?? r * fallbackRowH, metric?.size ?? fallbackRowH);
     }
     return map;
-  }, [lanes, rowCount, ids, count, rowEstimate]);
+  }, [lanes, rowCount, ids, count, rowEstimate, loadedRowHeight]);
 
   if (loading) {
     return <WorkspaceSkeleton view={iconLayout ? "icons" : "grid"} />;

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { open as dialogOpen, save } from "@tauri-apps/plugin-dialog";
 import * as db from "../lib/db";
+import { FOLDER_WATCH_CHANGED_EVENT } from "../hooks/useItems";
 import { IgnoredPathsButton } from "./IgnoredPathsButton";
 import type { DataDirectoryInfo } from "../lib/db";
 import { formatBytes } from "../lib/itemQuery";
@@ -21,6 +22,7 @@ export function DataSettingsSection() {
   // 提供"直接使用该目录数据"（migrate=false）入口——否则该场景是死路：
   // 后端报错文案引导的选择在前端不存在。
   const [pendingAdoptDir, setPendingAdoptDir] = useState<string | null>(null);
+  const [confirmingReset, setConfirmingReset] = useState(false);
   const [watchMaster, setWatchMaster] = useState(true);
   const [clearRecentOnExit, setClearRecentOnExit] = useState(false);
 
@@ -85,6 +87,7 @@ export function DataSettingsSection() {
     withBusy("reset", async () => {
       if (!info || !info.isCustom) return;
       await db.resetDataDirectory();
+      setConfirmingReset(false);
       beginRestart("已恢复默认数据目录");
     });
 
@@ -115,9 +118,18 @@ export function DataSettingsSection() {
         filters: [{ name: "TagLauncher DB", extensions: ["db"] }],
       });
       if (!selected || Array.isArray(selected)) return;
-      const backup = await db.importData(selected);
-      // 后端写入已冻结：阻断遮罩 + 自动重启
-      beginRestart(`已导入（原数据已备份到 ${backup}）`);
+      try {
+        const backup = await db.importData(selected);
+        // 后端写入已冻结：阻断遮罩 + 自动重启
+        beginRestart(`已导入（原数据已备份到 ${backup}）`);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (msg.includes("数据已导入") || msg.includes("请重启") || msg.includes("写入已冻结")) {
+          beginRestart(msg);
+          return;
+        }
+        throw e;
+      }
     });
 
   const openBackupsDir = () => {
@@ -151,7 +163,7 @@ export function DataSettingsSection() {
           {info?.isCustom && (
             <button
               type="button"
-              onClick={() => void handleReset()}
+              onClick={() => setConfirmingReset(true)}
               disabled={busy !== null}
               className="action-button min-h-8 px-3 text-xs disabled:opacity-50"
             >
@@ -160,6 +172,33 @@ export function DataSettingsSection() {
           )}
         </div>
       </div>
+
+      {confirmingReset && info?.isCustom && (
+        <div className="mt-3 rounded-[var(--radius-md)] border border-[color-mix(in_srgb,var(--color-warning)_36%,transparent)] bg-[var(--status-warning-bg)] px-4 py-3">
+          <p className="text-sm font-medium text-[var(--text-primary)]">确认恢复默认数据目录？</p>
+          <p className="mt-1 break-all text-xs text-[var(--text-muted)]" title={info.defaultSaveDir}>
+            将切换回默认目录：{info.defaultSaveDir}（当前自定义目录中的数据会保留，不会删除），确认后应用将重启。
+          </p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => void handleReset()}
+              disabled={busy !== null}
+              className="action-button action-button-primary px-4 text-xs disabled:opacity-50"
+            >
+              {busy === "reset" ? "切换中…" : "确认恢复并重启"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmingReset(false)}
+              disabled={busy !== null}
+              className="action-button px-4 text-xs disabled:opacity-50"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      )}
 
       {pendingAdoptDir && (
         <div className="mt-3 rounded-[var(--radius-md)] border border-[color-mix(in_srgb,var(--color-warning)_36%,transparent)] bg-[var(--status-warning-bg)] px-4 py-3">
@@ -198,6 +237,7 @@ export function DataSettingsSection() {
             void db.setFolderWatchMaster(enabled)
               .then((status) => {
                 setWatchMaster(status.masterEnabled);
+                window.dispatchEvent(new Event(FOLDER_WATCH_CHANGED_EVENT));
                 showToast(status.masterEnabled ? "已允许文件夹监视" : "已暂停全部文件夹监视", "success");
               })
               .catch((error) => {

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::services::cabinet_service;
-use crate::services::item_service::{self, ReconcileWrite};
+use crate::services::item_service;
 
 const THROTTLE: Duration = Duration::from_secs(60);
 
@@ -49,28 +49,19 @@ pub struct ReconcileSummary {
     pub marked_missing: usize,
     pub relocated: usize,
     pub cleared: usize,
+    pub healed: usize,
     pub elapsed_ms: u128,
 }
 
-fn summarize(writes: &[ReconcileWrite], elapsed: Duration) -> ReconcileSummary {
-    let mut summary = ReconcileSummary {
-        changed: !writes.is_empty(),
-        marked_missing: 0,
-        relocated: 0,
-        cleared: 0,
+fn summarize(counts: item_service::ApplyReconcileCounts, elapsed: Duration) -> ReconcileSummary {
+    ReconcileSummary {
+        changed: counts.applied > 0,
+        marked_missing: counts.marked_missing,
+        relocated: counts.relocated,
+        cleared: counts.cleared,
+        healed: counts.healed,
         elapsed_ms: elapsed.as_millis(),
-    };
-    for write in writes {
-        match write {
-            ReconcileWrite::MarkMissing { .. } => summary.marked_missing += 1,
-            ReconcileWrite::Relocate { .. } => summary.relocated += 1,
-            ReconcileWrite::ClearMissing { .. } => summary.cleared += 1,
-            ReconcileWrite::BackfillIdentity { .. }
-            | ReconcileWrite::BackfillSignature { .. }
-            | ReconcileWrite::FileTimes { .. } => {}
-        }
     }
-    summary
 }
 
 /// 每块回写行数：整块提交会让 50k 级失效清扫长时间独占全局 DB 锁，
@@ -78,7 +69,7 @@ fn summarize(writes: &[ReconcileWrite], elapsed: Duration) -> ReconcileSummary {
 const APPLY_CHUNK_SIZE: usize = 500;
 
 /// 同步跑一遍对账（调用方须在工作线程；慢盘/网络盘可能耗时秒级以上）。
-/// 服务层行为零改动：快照/计划/回写与过期守卫全部沿用。
+/// 服务层行为沿用三段式（锁内快照 → 锁外 IO 计划 → 锁内分块回写）与过期守卫。
 pub fn run_sweep(app: &AppHandle) -> Result<ReconcileSummary, String> {
     if crate::lifecycle::is_shutting_down() || crate::db::writes_frozen() {
         return Ok(ReconcileSummary {
@@ -86,6 +77,7 @@ pub fn run_sweep(app: &AppHandle) -> Result<ReconcileSummary, String> {
             marked_missing: 0,
             relocated: 0,
             cleared: 0,
+            healed: 0,
             elapsed_ms: 0,
         });
     }
@@ -98,52 +90,94 @@ pub fn run_sweep(app: &AppHandle) -> Result<ReconcileSummary, String> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let db = app.state::<crate::db::Database>();
-    let (mut snapshot, bound) = {
+    let (mut snapshot, bound, watched_paths) = {
         let conn = db.get_conn();
+        let watched: Vec<String> = conn
+            .prepare(
+                "SELECT i.path FROM watch_roots w JOIN items i ON i.id = w.item_id \
+                 WHERE w.enabled = 1 AND i.type = 'folder'",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
         (
             item_service::read_reconcile_snapshot(&conn)?,
             cabinet_service::bound_folders(&conn)?,
+            watched,
         )
     };
-    // 关联柜所在盘离线：暂停核对其下对象，避免整柜被标失效；盘恢复后下一遍自动核对
-    let offline = cabinet_service::offline_folder_prefixes(&bound);
+    // 关联柜或监视根所在盘离线：暂停核对根自身及其下对象，避免移动盘拔出时整柜/监视目录被标失效；盘恢复后自动核对。
+    let mut offline = cabinet_service::offline_folder_prefixes(&bound);
+    for folder in &watched_paths {
+        if cabinet_service::folder_state(folder) == "offline" {
+            offline.push(cabinet_service::folder_prefix(folder));
+        }
+    }
     if !offline.is_empty() {
         snapshot.retain(|row| {
-            !offline
-                .iter()
-                .any(|prefix| cabinet_service::path_under(row.path(), prefix))
+            let row_prefix = cabinet_service::folder_prefix(row.path());
+            !offline.iter().any(|prefix| {
+                row_prefix.eq_ignore_ascii_case(prefix)
+                    || row_prefix.to_lowercase() == prefix.to_lowercase()
+                    || cabinet_service::path_under(row.path(), prefix)
+            })
         });
     }
     let writes = item_service::plan_reconcile(snapshot);
-    let mut applied = 0usize;
+    let mut total_counts = item_service::ApplyReconcileCounts::default();
+    let mut processed = 0usize;
     for chunk in writes.chunks(APPLY_CHUNK_SIZE) {
         if crate::lifecycle::is_shutting_down() || crate::db::writes_frozen() {
-            return Ok(summarize(&writes[..applied], started.elapsed()));
+            if total_counts.watch_affected {
+                if let Some(hub) = app.try_state::<crate::services::watch_runtime::FolderWatchHub>() {
+                    hub.reload(app);
+                }
+            }
+            return Ok(summarize(total_counts, started.elapsed()));
         }
         let result = {
             let conn = db.get_conn();
             item_service::apply_reconcile(&conn, chunk)
         };
-        if let Err(error) = result {
-            // 分块提交是为读取让锁，代价是中途失败不再全有或全无：
-            // 已落库的部分先 emit 让前端如实反映，剩余写入由下一遍对账
-            // （对账幂等：按最新快照重新计划）补齐，不留下无声的半成状态。
-            let partial = summarize(&writes[..applied], started.elapsed());
-            if partial.changed {
-                let _ = app.emit("items-reconciled", partial);
+        match result {
+            Ok(chunk_counts) => {
+                total_counts.merge(chunk_counts);
             }
-            return Err(format!(
-                "对账回写中断（已应用 {applied}/{} 行，下一遍对账补齐）: {error}",
-                writes.len()
-            ));
+            Err(error) => {
+                // 分块提交是为读取让锁，代价是中途失败不再全有或全无：
+                // 已落库的部分先 emit 让前端如实反映，剩余写入由下一遍对账
+                // （对账幂等：按最新快照重新计划）补齐，不留下无声的半成状态。
+                let partial = summarize(total_counts, started.elapsed());
+                if partial.changed {
+                    let _ = app.emit("items-reconciled", partial);
+                }
+                if total_counts.watch_affected {
+                    if let Some(hub) = app.try_state::<crate::services::watch_runtime::FolderWatchHub>() {
+                        hub.reload(app);
+                    }
+                }
+                return Err(format!(
+                    "对账回写中断（已处理 {processed}/{} 项，下一遍对账补齐）: {error}",
+                    writes.len()
+                ));
+            }
         }
-        applied += chunk.len();
+        processed += chunk.len();
         // 块间真实让出全局写锁 2ms（Windows 下 yield_now 在无同核就绪线程时立即返回会饿死并发请求）
-        if applied < writes.len() {
+        if processed < writes.len() {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
-    Ok(summarize(&writes, started.elapsed()))
+    if total_counts.watch_affected {
+        if let Some(hub) = app.try_state::<crate::services::watch_runtime::FolderWatchHub>() {
+            hub.reload(app);
+        }
+    }
+    Ok(summarize(total_counts, started.elapsed()))
 }
 
 /// 调度一次后台对账。force 绕过 60s 节流；节流窗口内返回 false。

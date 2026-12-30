@@ -181,8 +181,8 @@ fn attach(state: &mut RootState, index: usize, tx: &Sender<(usize, DebounceEvent
     }
 }
 
-fn emit_imported(app: &AppHandle, created_count: usize) {
-    if created_count > 0 {
+fn emit_imported(app: &AppHandle, created_count: usize, touched_count: usize) {
+    if created_count > 0 || touched_count > 0 {
         let _ = app.emit(
             "folder-watch-imported",
             serde_json::json!({ "createdCount": created_count }),
@@ -227,7 +227,7 @@ fn check_or_scan_root(
     {
         let db = app.state::<Database>();
         match watch_service::scan_root_with_stop(&db, state.key, Some(stop)) {
-            Ok(result) => emit_imported(app, result.created_count),
+            Ok(result) => emit_imported(app, result.created_count, result.items.len()),
             Err(error) => log::warn!("[folder-watch] {} 补扫失败: {error}", state.key),
         }
     }
@@ -308,7 +308,7 @@ fn worker_loop(
         {
             let db = app.state::<Database>();
             match watch_service::import_event_paths(&db, state.key, &plan.import) {
-                Ok(result) => emit_imported(&app, result.created_count),
+                Ok(result) => emit_imported(&app, result.created_count, result.items.len()),
                 Err(error) => {
                     log::warn!("[folder-watch] {} 增量入库失败: {error}", state.key)
                 }

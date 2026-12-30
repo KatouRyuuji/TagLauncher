@@ -62,7 +62,7 @@ describe("文件夹预览下钻", () => {
     expect(within(nav).getByText("会议纪要")).toHaveAttribute("aria-current", "location");
     fireEvent.click(within(nav).getByRole("button", { name: "工作文档" }));
     expect(await screen.findByText("报告.docx")).toBeInTheDocument();
-    expect(db.listObjectDirectory).toHaveBeenLastCalledWith("D:\\工作文档");
+    expect(db.listObjectDirectory).toHaveBeenLastCalledWith("D:\\工作文档", 1);
   });
 
   it("Enter 进入文件夹、Backspace 返回，按键不再冒泡给工作台", async () => {

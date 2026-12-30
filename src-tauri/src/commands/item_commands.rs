@@ -1,7 +1,29 @@
 use crate::db::Database;
 use crate::models::{Item, ItemWithTags};
-use crate::services::{item_service, rename_service};
-use tauri::{AppHandle, State};
+use crate::services::{item_service, rename_service, watch_runtime};
+use tauri::{AppHandle, Manager, State};
+
+fn reload_watch_if_ready(app: &AppHandle) {
+    if let Some(hub) = app.try_state::<watch_runtime::FolderWatchHub>() {
+        hub.reload(app);
+    }
+}
+
+fn has_any_watched_item(db: &Database, ids: &[i64]) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    let Ok(ro) = db.query_conn() else {
+        return false;
+    };
+    ids.iter().any(|id| {
+        ro.conn()
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM watch_roots WHERE item_id = ?1 AND enabled = 1)")
+            .ok()
+            .and_then(|mut s| s.query_row([id], |r| r.get::<_, bool>(0)).ok())
+            .unwrap_or(false)
+    })
+}
 
 // 单条与批量导入均在工作线程上先探测文件，再取写锁落库。
 #[tauri::command(async)]
@@ -13,33 +35,61 @@ pub fn add_item(db: State<Database>, path: String) -> Result<Item, String> {
 // 锁外逐文件采集元数据（重 IO）→ 锁内单事务批量写库，重 IO 期间不持有全局 DB 锁。
 #[tauri::command(async)]
 pub fn add_items(
+    app: AppHandle,
     db: State<Database>,
     paths: Vec<String>,
     context: Option<item_service::AddItemsContext>,
 ) -> item_service::AddItemsResult {
-    item_service::add_items_with_context(&db, paths, context.unwrap_or_default())
+    let result = item_service::add_items_with_context(&db, paths, context.unwrap_or_default());
+    // 若重拖了已移动的文件夹（created_count < items.len() 且命中文件夹对象），重载监视器同步新根路径
+    if result.created_count < result.items.len()
+        && result.items.iter().any(|i| i.item_type == "folder")
+    {
+        reload_watch_if_ready(&app);
+    }
+    result
 }
 
 #[tauri::command]
-pub fn remove_item(db: State<Database>, id: i64) -> Result<(), String> {
-    let conn = db.get_conn();
-    item_service::remove_item(&conn, id)
+pub fn remove_item(app: AppHandle, db: State<Database>, id: i64) -> Result<(), String> {
+    let watched = has_any_watched_item(&db, &[id]);
+    {
+        let conn = db.get_conn();
+        item_service::remove_item(&conn, id)?;
+    }
+    if watched {
+        reload_watch_if_ready(&app);
+    }
+    Ok(())
 }
 
 /// 批量删除项目（500 分块多条 IN 语句 + 单事务，整体原子）
 #[tauri::command(async)]
-pub fn remove_items(db: State<Database>, ids: Vec<i64>) -> Result<(), String> {
-    let conn = db.get_conn();
-    item_service::remove_items(&conn, &ids)
+pub fn remove_items(app: AppHandle, db: State<Database>, ids: Vec<i64>) -> Result<(), String> {
+    let watched = has_any_watched_item(&db, &ids);
+    {
+        let conn = db.get_conn();
+        item_service::remove_items(&conn, &ids)?;
+    }
+    if watched {
+        reload_watch_if_ready(&app);
+    }
+    Ok(())
 }
 
 /// 将源文件移到回收站后再出库。文件系统 IO 放工作线程，避免卡住 UI。
 #[tauri::command(async)]
 pub fn remove_items_and_files(
+    app: AppHandle,
     db: State<Database>,
     ids: Vec<i64>,
 ) -> Result<item_service::RemoveItemsAndFilesResult, String> {
-    item_service::remove_items_and_files_db(&db, &ids)
+    let watched = has_any_watched_item(&db, &ids);
+    let result = item_service::remove_items_and_files_db(&db, &ids)?;
+    if watched && !result.removed_ids.is_empty() {
+        reload_watch_if_ready(&app);
+    }
+    Ok(result)
 }
 
 /// 导入前区分文件与文件夹，供「加文件夹本身 / 展开夹内文件」对话框使用。
@@ -129,6 +179,7 @@ pub fn reconcile_items(
         marked_missing: 0,
         relocated: 0,
         cleared: 0,
+        healed: 0,
         elapsed_ms: 0,
     })
 }
@@ -222,13 +273,56 @@ pub fn set_item_alias(db: State<Database>, id: i64, alias: String) -> Result<(),
 
 /// 重命名对象（磁盘真实名称与库内记录一起改）；dry_run 只校验不执行。
 /// 校验含文件系统 IO，用 (async) 放到工作线程；每个对象只在改磁盘与写库这一小段持锁。
+/// 若改名涉及已监视文件夹或关联柜目录，改完后重载 FolderWatchHub 使监视路径即时同步。
 #[tauri::command(async)]
 pub fn rename_items(
+    app: AppHandle,
     db: State<Database>,
     renames: Vec<rename_service::RenameRequest>,
     dry_run: bool,
 ) -> Result<rename_service::RenameReport, String> {
-    rename_service::rename_items(&db, renames, dry_run)
+    let report = rename_service::rename_items(&db, renames, dry_run)?;
+    if !dry_run && !report.renamed.is_empty() {
+        let renamed_ids: Vec<i64> = report.renamed.iter().map(|r| r.id).collect();
+        let touches_folder = db
+            .query_conn()
+            .ok()
+            .map(|ro| {
+                renamed_ids.iter().any(|id| {
+                    ro.conn()
+                        .query_row("SELECT type = 'folder' FROM items WHERE id = ?1", [id], |r| {
+                            r.get::<_, bool>(0)
+                        })
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        if touches_folder {
+            reload_watch_if_ready(&app);
+        }
+    }
+    Ok(report)
+}
+
+/// 手动重新绑定对象到新文件/文件夹，完整保留原标签、文件柜、收藏、备注、别名、自定义图标；
+/// 若目标文件/路径已在库中存在重复项，自动合并元数据并删除重复项。
+#[tauri::command(async)]
+pub fn rebind_item(
+    app: AppHandle,
+    db: State<Database>,
+    id: i64,
+    new_path: String,
+) -> Result<item_service::RebindItemResult, String> {
+    let mut result = item_service::rebind_item_db(&db, id, &new_path)?;
+    crate::services::icon_service::fill_cached_auto_visuals_fast(
+        &app,
+        std::slice::from_mut(&mut result.item),
+    );
+    crate::services::asset_scope::allow_items(&app, std::slice::from_ref(&result.item));
+    if result.watch_affected {
+        reload_watch_if_ready(&app);
+    }
+    Ok(result)
 }
 
 /// 批量设置收藏状态（单事务，批量收藏热路径）

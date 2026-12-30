@@ -76,7 +76,7 @@ pub fn get_object_file_info(path: &str) -> Result<ObjectFileInfo, String> {
 
 pub fn list_object_directory(path: &str) -> Result<Vec<ObjectDirectoryEntry>, String> {
     let dir = PathBuf::from(path);
-    if !dir.is_dir() {
+    if !dir.is_dir() || crate::services::item_service::is_app_bundle_name_or_path(&dir) {
         return Err("路径不是文件夹".to_string());
     }
 

@@ -7,8 +7,10 @@ import { buildDescendantsMap } from "../lib/tagGraph";
 import { buildViewQueryArgs } from "../lib/viewArgs";
 import { adoptBootViewQuery } from "../lib/viewQueryBootstrap";
 import { ItemStore, pageUsesCardAssetScope } from "../lib/itemView";
+import { itemDisplayName } from "../lib/itemDisplay";
 import type { AddItemsContext } from "../lib/db";
 import { notifyItemLaunched, notifyItemsChanged, notifyCabinetItemsChanged } from "../lib/modApi";
+import { notifyIgnoredPathsChanged } from "../lib/untrack";
 import { showToast } from "../lib/toast";
 import { markSearchResult } from "../lib/searchPerf";
 import { latestOnly, SKIPPED } from "../lib/latestOnly";
@@ -26,6 +28,65 @@ export const SET_FAVORITES_EVENT = "taglauncher-set-favorites";
 /** 单对象刷新请求事件（detail: { id }）：本 hook 之外的写入方（如 ContextMenu 打开所在
  *  文件夹时后端按文件ID重定位并写库）通知本地缓存重新读取该对象。 */
 export const ITEM_REFRESH_EVENT = "taglauncher-item-refresh";
+
+/** 多对象刷新请求事件（detail: { ids }）：如复制文件批量重定位/自愈后同步状态。 */
+export const ITEMS_REFRESH_EVENT = "taglauncher-items-refresh";
+
+/** 手动重新绑定请求事件（detail: { id, newPath }）：ContextMenu 复用 useItems 的统一重绑与合并刷新流。 */
+export const ITEM_REBIND_REQUEST_EVENT = "taglauncher-item-rebind-request";
+
+/** 文件柜列表刷新事件：文件夹改名、跨盘找回、重新绑定等可能改变关联柜状态时通知 useCabinets 同步。 */
+export const CABINETS_REFRESH_EVENT = "taglauncher-cabinets-refresh";
+
+/** 右键菜单多选「添加到文件柜」请求事件（detail: { cabinetId, itemIds, cabinetName }）。 */
+export const BATCH_CABINET_ADD_EVENT = "taglauncher-batch-cabinet-add";
+
+/** 右键菜单多选「移出文件柜」请求事件（detail: { cabinetId, itemIds }）。 */
+export const BATCH_CABINET_REMOVE_EVENT = "taglauncher-batch-cabinet-remove";
+
+/** 文件夹监视开关或总闸变更后广播，状态栏立即同步计数。 */
+export const FOLDER_WATCH_CHANGED_EVENT = "taglauncher-folder-watch-changed";
+
+/** 多选右键移出文件柜完成后通知工作台清空选中集（与 BatchSelectionToolbar 一致）。 */
+export const CLEAR_SELECTION_EVENT = "taglauncher-clear-selection";
+
+function remapPathAfterRenames(current: string | null, renamed: db.RenamedItem[]): string | null {
+  if (!current || renamed.length === 0) return current;
+  for (const entry of renamed) {
+    const oldNorm = entry.oldPath.replace(/[\\/]+$/, "");
+    if (!oldNorm) continue;
+    const oldKey = oldNorm.replace(/\//g, "\\").toLowerCase();
+    const curTrim = current.replace(/[\\/]+$/, "");
+    const curKey = curTrim.replace(/\//g, "\\").toLowerCase();
+    if (curKey === oldKey) {
+      return entry.newPath;
+    }
+    if (curKey.startsWith(`${oldKey}\\`)) {
+      const rest = current.slice(oldNorm.length);
+      return `${entry.newPath.replace(/[\\/]+$/, "")}${rest}`;
+    }
+  }
+  return current;
+}
+
+function syncBrowsePathsAfterRenames(renamed: db.RenamedItem[]): void {
+  if (renamed.length === 0) return;
+  const state = useAppStore.getState();
+  const nextRoot = remapPathAfterRenames(state.libraryBrowseRoot, renamed);
+  const nextDir = remapPathAfterRenames(state.libraryBrowseDir, renamed);
+  const nextCabDir = remapPathAfterRenames(state.cabinetDir, renamed);
+  if (
+    nextRoot !== state.libraryBrowseRoot ||
+    nextDir !== state.libraryBrowseDir ||
+    nextCabDir !== state.cabinetDir
+  ) {
+    useAppStore.setState({
+      libraryBrowseRoot: nextRoot,
+      libraryBrowseDir: nextDir,
+      cabinetDir: nextCabDir,
+    });
+  }
+}
 
 /**
  * 写操作错误反馈包装：失败时弹出可读 toast 再向上抛出。
@@ -172,7 +233,9 @@ export function useItems() {
   const confirmSignatureRelocations = useCallback(async (choices: db.RelocateChoice[]): Promise<number> => {
     const recovered = await db.confirmSignatureRelocations(choices);
     if (recovered > 0) {
+      useAppStore.getState().removeRelocateCandidates(choices.map((c) => c.id));
       await loadAll();
+      window.dispatchEvent(new Event(CABINETS_REFRESH_EVENT));
       showToast(`已跨盘找回 ${recovered} 个对象`, "success");
     }
     return recovered;
@@ -298,13 +361,20 @@ export function useItems() {
       .then(async (next) => {
         if (cancelled) return;
         setStats(next);
+        // 清理已恢复或已移除对象的残留弱签名候选，避免弹窗展示幽灵候选
+        const currentCandidates = useAppStore.getState().relocateCandidates;
+        if (currentCandidates.length > 0) {
+          const activeMissing = new Set(next.missingIds);
+          const staleIds = currentCandidates.filter((c) => !activeMissing.has(c.id)).map((c) => c.id);
+          if (staleIds.length > 0) useAppStore.getState().removeRelocateCandidates(staleIds);
+        }
         const prev = prevMissingRef.current;
         const now = new Set(next.missingIds);
         prevMissingRef.current = now;
         if (prev === null) return;
         const newly = next.missingIds.filter((id) => !prev.has(id));
         if (newly.length === 0) return;
-        const names = (await store.load(newly.slice(0, 3))).map((item) => item.name).join("、");
+        const names = (await store.load(newly.slice(0, 3))).map((item) => itemDisplayName(item)).join("、");
         const suffix = newly.length > 3 ? ` 等 ${newly.length} 个` : "";
         showToast(
           `${newly.length} 个对象的文件已丢失或移动到其他磁盘：${names}${suffix}（归类已保留，文件恢复后会自动重新关联）`,
@@ -393,23 +463,48 @@ export function useItems() {
   }, [store, bumpData]);
 
   const refreshItemById = useCallback(async (itemId: number) => {
-    const item = await db.getItem(itemId);
-    applyChangedItems([item]);
-    return item;
-  }, [applyChangedItems]);
+    try {
+      const item = await db.getItem(itemId);
+      applyChangedItems([item]);
+      return item;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes("not found") || msg.includes("对象不存在")) {
+        store.remove([itemId]);
+        bumpData();
+        return undefined;
+      }
+      throw error;
+    }
+  }, [applyChangedItems, store, bumpData]);
 
   useEffect(() => {
-    const handler = (event: Event) => {
+    const onOne = (event: Event) => {
       const id = (event as CustomEvent<{ id?: unknown }>).detail?.id;
       if (typeof id !== "number") return;
       void refreshItemById(id).catch((error: unknown) => console.error("刷新对象失败:", error));
     };
-    window.addEventListener(ITEM_REFRESH_EVENT, handler);
-    return () => window.removeEventListener(ITEM_REFRESH_EVENT, handler);
-  }, [refreshItemById]);
+    const onMany = (event: Event) => {
+      const ids = (event as CustomEvent<{ ids?: unknown }>).detail?.ids;
+      if (!Array.isArray(ids)) return;
+      const valid = ids.filter((id): id is number => typeof id === "number");
+      if (valid.length === 0) return;
+      void db.getItemsByIds(valid, false)
+        .then(applyChangedItems)
+        .catch((error: unknown) => console.error("批量刷新对象失败:", error));
+    };
+    window.addEventListener(ITEM_REFRESH_EVENT, onOne);
+    window.addEventListener(ITEMS_REFRESH_EVENT, onMany);
+    return () => {
+      window.removeEventListener(ITEM_REFRESH_EVENT, onOne);
+      window.removeEventListener(ITEMS_REFRESH_EVENT, onMany);
+    };
+  }, [refreshItemById, applyChangedItems]);
 
   const removeLocalItems = useCallback((ids: number[]) => {
+    if (ids.length === 0) return;
     store.remove(ids);
+    useAppStore.getState().removeRelocateCandidates(ids);
     bumpData();
   }, [store, bumpData]);
 
@@ -492,11 +587,11 @@ export function useItems() {
     });
   }, [removeLocalItems]);
 
-  const removeItems = useCallback(async (ids: number[], options?: { deleteFiles?: boolean }) => {
-    if (ids.length === 0) return;
+  const removeItems = useCallback(async (ids: number[], options?: { deleteFiles?: boolean }): Promise<number[]> => {
+    if (ids.length === 0) return [];
 
     if (options?.deleteFiles) {
-      await withErrorToast("删除本地文件", async () => {
+      return withErrorToast("删除本地文件", async () => {
         const result = await db.removeItemsAndFiles(ids);
         removeLocalItems(result.removedIds);
         if (result.failed.length > 0) {
@@ -511,14 +606,14 @@ export function useItems() {
             "success",
           );
         }
+        return result.removedIds;
       });
-      return;
     }
 
-    await withErrorToast("从库中移除", async () => {
+    return withErrorToast("从库中移除", async () => {
       await db.removeItems(ids);
-
       removeLocalItems(ids);
+      return ids;
     });
   }, [removeLocalItems]);
 
@@ -551,18 +646,17 @@ export function useItems() {
     try {
       await withErrorToast("启动项目", async () => {
         await db.launchItem(id);
-        const item = store.getSnapshot().get(id);
-        if (item) notifyItemLaunched(id, item.name);
       });
-      // 启动成功后刷新该项，同步 last_used_at 排序
-      void refreshItemById(id).catch(() => {});
+      // 启动成功后先刷新再广播 Mod 事件，确保重定位改名后的名称同步
+      const refreshed = await refreshItemById(id).catch(() => store.getSnapshot().get(id));
+      if (refreshed) notifyItemLaunched(id, refreshed.name);
     } catch (e) {
       // 启动失败（含"对象已丢失"）：后端可能已将 is_missing 置 1，
       // 刷新该项使失效徽标即时生效，再把错误抛给调用方。
       void refreshItemById(id).catch(() => {});
       throw e;
     }
-  }, [refreshItemById]);
+  }, [refreshItemById, store]);
 
   const setItemNote = useCallback(async (id: number, note: string) => {
     await withErrorToast("保存备注", async () => {
@@ -578,21 +672,68 @@ export function useItems() {
     });
   }, [refreshItemById]);
 
-  // 文件夹改名会同步改写库内子对象路径，成功后整体重载
+  // 文件夹改名会同步改写库内子对象与关联柜路径，成功后同步当前目录浏览路径并重载对象与文件柜
   const renameItem = useCallback(async (id: number, newName: string) => {
     await withErrorToast("重命名", async () => {
       const report = await db.renameItems([{ id, newName }], false);
       const failure = report.failed[0];
       if (failure) throw new Error(failure.error);
-      if (report.renamed.length > 0) await loadAll();
+      if (report.renamed.length > 0) {
+        syncBrowsePathsAfterRenames(report.renamed);
+        await loadAll();
+        window.dispatchEvent(new Event(CABINETS_REFRESH_EVENT));
+      }
     });
   }, [loadAll]);
 
-  /** 批量重命名：逐项执行，返回成功与失败明细；有成功项时重新加载。 */
+  /** 手动重新绑定对象到新文件/文件夹，保留标签/文件柜/收藏/备注/别名/图标并合并重复项。 */
+  const rebindItem = useCallback(async (id: number, newPath: string): Promise<db.RebindItemResult> => {
+    return withErrorToast("重新绑定", async () => {
+      const cachedOldPath = store.getSnapshot().get(id)?.path;
+      const result = await db.rebindItem(id, newPath);
+      const oldPath = result.oldPath ?? cachedOldPath;
+      invalidateItemVisuals();
+      useAppStore.getState().removeRelocateCandidates([id, ...result.mergedIds]);
+      if (oldPath && oldPath !== result.item.path) {
+        syncBrowsePathsAfterRenames([{ id, oldPath, newPath: result.item.path }]);
+      }
+      if (result.mergedIds.length > 0) {
+        store.remove(result.mergedIds);
+      }
+      store.upsert([result.item]);
+      await loadAll();
+      window.dispatchEvent(new Event(CABINETS_REFRESH_EVENT));
+      window.dispatchEvent(new Event(FOLDER_WATCH_CHANGED_EVENT));
+      notifyIgnoredPathsChanged();
+      showToast(
+        result.mergedCount > 0
+          ? `已重新绑定目标，并合并 ${result.mergedCount} 条重复项的标签与信息`
+          : "已重新绑定目标，原有标签与信息已保留",
+        "success",
+      );
+      return result;
+    });
+  }, [loadAll, store]);
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{ id?: unknown; newPath?: unknown }>).detail;
+      if (!detail || typeof detail.id !== "number" || typeof detail.newPath !== "string") return;
+      void rebindItem(detail.id, detail.newPath).catch(() => {});
+    };
+    window.addEventListener(ITEM_REBIND_REQUEST_EVENT, handler);
+    return () => window.removeEventListener(ITEM_REBIND_REQUEST_EVENT, handler);
+  }, [rebindItem]);
+
+  /** 批量重命名：逐项执行，返回成功与失败明细；有成功项时同步当前浏览路径并重新加载。 */
   const batchRename = useCallback(async (renames: db.RenameRequest[]) => {
     return withErrorToast("批量重命名", async () => {
       const report = await db.renameItems(renames, false);
-      if (report.renamed.length > 0) await loadAll();
+      if (report.renamed.length > 0) {
+        syncBrowsePathsAfterRenames(report.renamed);
+        await loadAll();
+        window.dispatchEvent(new Event(CABINETS_REFRESH_EVENT));
+      }
       return report;
     });
   }, [loadAll]);
@@ -675,6 +816,43 @@ export function useItems() {
     notifyCabinetItemsChanged(cabinetId, itemIds);
   }, [bumpData]);
 
+  // ContextMenu 多选添加到/移出文件柜经由事件到达，走同一批量事务与 Mod 通知链
+  useEffect(() => {
+    const onAdd = (event: Event) => {
+      const detail = (event as CustomEvent<{ cabinetId?: unknown; itemIds?: unknown; cabinetName?: unknown }>).detail;
+      if (!detail || typeof detail.cabinetId !== "number" || !Array.isArray(detail.itemIds)) return;
+      const ids = detail.itemIds.filter((id): id is number => typeof id === "number");
+      if (ids.length === 0) return;
+      const cabName = typeof detail.cabinetName === "string" ? detail.cabinetName : "";
+      void addItemsToCabinet(detail.cabinetId, ids)
+        .then(() => {
+          showToast(
+            cabName ? `已将 ${ids.length} 项加入文件柜「${cabName}」` : `已将 ${ids.length} 项加入文件柜`,
+            "success",
+          );
+        })
+        .catch(() => {});
+    };
+    const onRemove = (event: Event) => {
+      const detail = (event as CustomEvent<{ cabinetId?: unknown; itemIds?: unknown }>).detail;
+      if (!detail || typeof detail.cabinetId !== "number" || !Array.isArray(detail.itemIds)) return;
+      const ids = detail.itemIds.filter((id): id is number => typeof id === "number");
+      if (ids.length > 0) {
+        void removeItemsFromCabinet(detail.cabinetId, ids)
+          .then(() => {
+            window.dispatchEvent(new Event(CLEAR_SELECTION_EVENT));
+          })
+          .catch(() => {});
+      }
+    };
+    window.addEventListener(BATCH_CABINET_ADD_EVENT, onAdd);
+    window.addEventListener(BATCH_CABINET_REMOVE_EVENT, onRemove);
+    return () => {
+      window.removeEventListener(BATCH_CABINET_ADD_EVENT, onAdd);
+      window.removeEventListener(BATCH_CABINET_REMOVE_EVENT, onRemove);
+    };
+  }, [addItemsToCabinet, removeItemsFromCabinet]);
+
   // 缓存内查找（同步）；不在缓存里的对象用 view.load / loadItems 异步取
   const findItemById = useCallback((itemId: number) => store.getSnapshot().get(itemId), [store]);
   const loadItems = useCallback((ids: readonly number[]) => store.load(ids), [store]);
@@ -716,6 +894,7 @@ export function useItems() {
     linkedMissingIds,
     cabinetPending: !cabinetReady,
     loadError,
+    loadAll,
     refresh,
     relocateMissing,
     confirmSignatureRelocations,
@@ -728,6 +907,7 @@ export function useItems() {
     setItemNote,
     setItemAlias,
     renameItem,
+    rebindItem,
     batchRename,
     undoBatchRename,
     launchItem,

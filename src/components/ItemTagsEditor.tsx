@@ -8,6 +8,7 @@ import { useEscapeKey } from "../hooks/useEscapeKey";
 import { useImeComposition } from "../hooks/useImeComposition";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { isImeKeyboardEvent, compareNames } from "../lib/itemQuery";
+import { itemDisplayName } from "../lib/itemDisplay";
 import { tagFilterPlaceholder } from "../lib/itemActionCopy";
 import { showToast } from "../lib/toast";
 import { DialogHeader } from "./DialogHeader";
@@ -221,7 +222,7 @@ export function ItemTagsEditor({ item, tags, onSave, onAddNewTag, onRecycleNewTa
         aria-label="管理项目标签"
         onClick={(event) => event.stopPropagation()}
       >
-        <DialogHeader title={`${item.name}的标签`} onClose={handleClose} disabled={disabled} />
+        <DialogHeader title={`${itemDisplayName(item)}的标签`} onClose={handleClose} disabled={disabled} />
 
         <div className="dialog-body">
         <section aria-label="已有标签">

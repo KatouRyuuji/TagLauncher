@@ -12,6 +12,7 @@ import {
 } from "../lib/tagGraph";
 import { compareNames } from "../lib/itemQuery";
 import { ItemVisualIcon } from "./ItemVisualIcon";
+import { itemDisplayName } from "../lib/itemDisplay";
 import { DialogHeader } from "./DialogHeader";
 import { libraryStats } from "../lib/db";
 import { useTagItems } from "../hooks/useTagItems";
@@ -197,7 +198,7 @@ const TagGraphDetailDrawer = memo(function TagGraphDetailDrawer({
                 <div className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-md)] bg-[var(--surface-recessed)] text-[length:calc(17px*var(--ui-font-scale,1))]">
                   <ItemVisualIcon item={it} emojiClass="leading-none" imageClass="h-full w-full object-cover" />
                 </div>
-                <span className="min-w-0 flex-1 truncate text-sm text-[var(--text-secondary)]">{it.name}</span>
+                <span className="min-w-0 flex-1 truncate text-sm text-[var(--text-secondary)]">{itemDisplayName(it)}</span>
               </div>
             ))}
             {selectedCount > visibleCount && (

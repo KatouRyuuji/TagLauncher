@@ -10,9 +10,11 @@
 // 被忽略文件夹之下的已入库对象一并移出（见 lib/untrack）。
 // ============================================================================
 
-import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { isUnderDir } from "../lib/cabinetBrowse";
 import * as db from "../lib/db";
+import { itemDisplayName } from "../lib/itemDisplay";
+import { showToast } from "../lib/toast";
 import { notifyIgnoredPathsChanged, planUntrack, watchRootPaths, type UntrackPlan } from "../lib/untrack";
 import { useAppStore } from "../stores/appStore";
 
@@ -34,11 +36,13 @@ export interface RemoveItemsOptions {
 }
 
 interface UseItemRemovalParams {
-  removeItems: (ids: number[], options?: RemoveItemsOptions) => Promise<void>;
+  removeItems: (ids: number[], options?: RemoveItemsOptions) => Promise<number[] | void>;
   selectedItemIds: number[];
   setSelectedItemIds: Dispatch<SetStateAction<number[]>>;
   /** 按 ID 取对象（缓存优先）；分页视图下前端不持有全量对象 */
-  loadItems: (ids: readonly number[]) => Promise<Array<{ id: number; name: string; path: string; type: string }>>;
+  loadItems: (
+    ids: readonly number[],
+  ) => Promise<Array<{ id: number; name: string; alias?: string | null; path: string; type: string; is_missing?: boolean }>>;
 }
 
 export interface RemoveRequestOptions {
@@ -92,13 +96,15 @@ export function useItemRemoval({
   const [preferDeleteFiles, setPreferDeleteFiles] = useState(false);
   const [untrack, setUntrack] = useState<UntrackPlan>(NO_UNTRACK);
   const [pendingItems, setPendingItems] = useState<RemoveConfirmItem[]>([]);
+  const resolvingRef = useRef(false);
 
   const commitRemove = useCallback(
     async (itemIds: number[], deleteFiles: boolean, plan: UntrackPlan = NO_UNTRACK) => {
       const untracking = !deleteFiles && plan.untrackedCount > 0;
       const removing = untracking ? [...itemIds, ...plan.extraIds] : itemIds;
-      await removeItems(removing, { deleteFiles });
-      setSelectedItemIds((current) => current.filter((id) => !removing.includes(id)));
+      const removed = await removeItems(removing, { deleteFiles });
+      const actuallyRemoved = Array.isArray(removed) ? removed : removing;
+      setSelectedItemIds((current) => current.filter((id) => !actuallyRemoved.includes(id)));
       if (untracking) notifyIgnoredPathsChanged();
     },
     [removeItems, setSelectedItemIds],
@@ -112,10 +118,10 @@ export function useItemRemoval({
       const roots = watchRootPaths(watched, watchedItemIds, useAppStore.getState().cabinets);
       let plan = planUntrack(itemIds, targets, roots);
       const untrackedFolder = targets.some(
-        (item) => item.type === "folder" && roots.some((root) => isUnderDir(item.path, root)),
+        (item) => item.type === "folder" && !item.is_missing && roots.some((root) => isUnderDir(item.path, root)),
       );
       if (untrackedFolder) plan = planUntrack(itemIds, await db.getItems(false), roots);
-      const confirmItems = targets.map((item) => ({ name: item.name, path: item.path, type: item.type }));
+      const confirmItems = targets.map((item) => ({ name: itemDisplayName(item), path: item.path, type: item.type }));
       return { plan, targets: confirmItems };
     },
     [loadItems],
@@ -123,10 +129,40 @@ export function useItemRemoval({
 
   const requestRemoveFromApp = useCallback(
     async (itemId: number, options?: RemoveRequestOptions) => {
-      const { plan, targets } = await resolveUntrack([itemId]);
+      if (resolvingRef.current) return;
+      resolvingRef.current = true;
+      try {
+        const { plan, targets } = await resolveUntrack([itemId]);
+        const skipConfirm = !options?.forceDialog && !options?.preferDeleteFiles && plan.untrackedCount === 0 && readSkipConfirm();
+        if (skipConfirm) {
+          await commitRemove([itemId], false);
+          return;
+        }
+
+        setSkipRemoveItemConfirm(false);
+        setPreferDeleteFiles(options?.preferDeleteFiles === true);
+        setUntrack(plan);
+        setPendingItems(targets);
+        setPendingRemoveItemId(itemId);
+      } catch (err) {
+        showToast(`准备移除失败：${err instanceof Error ? err.message : String(err)}`, "error");
+      } finally {
+        resolvingRef.current = false;
+      }
+    },
+    [commitRemove, resolveUntrack],
+  );
+
+  const requestBatchRemoveFromApp = useCallback(async (options?: RemoveRequestOptions) => {
+    const itemIds = options?.itemIds ?? selectedItemIds;
+    if (itemIds.length === 0 || resolvingRef.current) return;
+
+    resolvingRef.current = true;
+    try {
+      const { plan, targets } = await resolveUntrack(itemIds);
       const skipConfirm = !options?.forceDialog && !options?.preferDeleteFiles && plan.untrackedCount === 0 && readSkipConfirm();
       if (skipConfirm) {
-        await commitRemove([itemId], false);
+        await commitRemove(itemIds, false);
         return;
       }
 
@@ -134,27 +170,12 @@ export function useItemRemoval({
       setPreferDeleteFiles(options?.preferDeleteFiles === true);
       setUntrack(plan);
       setPendingItems(targets);
-      setPendingRemoveItemId(itemId);
-    },
-    [commitRemove, resolveUntrack],
-  );
-
-  const requestBatchRemoveFromApp = useCallback(async (options?: RemoveRequestOptions) => {
-    const itemIds = options?.itemIds ?? selectedItemIds;
-    if (itemIds.length === 0) return;
-
-    const { plan, targets } = await resolveUntrack(itemIds);
-    const skipConfirm = !options?.forceDialog && !options?.preferDeleteFiles && plan.untrackedCount === 0 && readSkipConfirm();
-    if (skipConfirm) {
-      await commitRemove(itemIds, false);
-      return;
+      setPendingBatchRemoveItemIds(itemIds);
+    } catch (err) {
+      showToast(`准备批量移除失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    } finally {
+      resolvingRef.current = false;
     }
-
-    setSkipRemoveItemConfirm(false);
-    setPreferDeleteFiles(options?.preferDeleteFiles === true);
-    setUntrack(plan);
-    setPendingItems(targets);
-    setPendingBatchRemoveItemIds(itemIds);
   }, [commitRemove, resolveUntrack, selectedItemIds]);
 
   const handleConfirmRemoveFromApp = useCallback(async (mode: RemoveFromAppMode) => {

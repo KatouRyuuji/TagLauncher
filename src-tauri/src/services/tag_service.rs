@@ -475,28 +475,39 @@ pub fn remove_tag_relation(conn: &Connection, parent_id: i64, child_id: i64) -> 
 }
 
 /// 把给定标签集合展开为「自身 + 所有后代」（递归闭包）。用于按父标签筛选时并入后代对象。
+/// 分块执行以避免触发 SQLite 复合查询上限（`SQLITE_MAX_COMPOUND_SELECT = 500`）。
 pub fn expand_with_descendants(conn: &Connection, ids: &[i64]) -> Result<Vec<i64>, String> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let seed = ids.iter().map(|_| "SELECT ?").collect::<Vec<_>>().join(" UNION ");
-    // UNION（去重）天然终止潜在环；正常情况下 DAG 无环。
-    let sql = format!(
-        "WITH RECURSIVE descendants(id) AS (
-            {seed}
-            UNION
-            SELECT tr.child_id FROM tag_relations tr JOIN descendants d ON tr.parent_id = d.id
-         )
-         SELECT id FROM descendants"
-    );
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let params: Vec<&dyn rusqlite::ToSql> =
-        ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-    let out = stmt
-        .query_map(params.as_slice(), |r| r.get::<_, i64>(0))
-        .map_err(|e| e.to_string())?
-        .filter_map(crate::services::item_service::skip_err_with_log("expand_with_descendants"))
-        .collect();
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut out = Vec::with_capacity(ids.len());
+    // 递归 CTE 本身占 1 个 UNION 分支，单块不超过 250 以远离 SQLITE_MAX_COMPOUND_SELECT(500)
+    for chunk in ids.chunks(250) {
+        let seed = chunk.iter().map(|_| "SELECT ?").collect::<Vec<_>>().join(" UNION ");
+        // UNION（去重）天然终止潜在环；正常情况下 DAG 无环。
+        let sql = format!(
+            "WITH RECURSIVE descendants(id) AS (
+                {seed}
+                UNION
+                SELECT tr.child_id FROM tag_relations tr JOIN descendants d ON tr.parent_id = d.id
+             )
+             SELECT id FROM descendants"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let params: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let rows = stmt
+            .query_map(params.as_slice(), |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        for id in rows.filter_map(crate::services::item_service::skip_err_with_log(
+            "expand_with_descendants",
+        )) {
+            if seen.insert(id) {
+                out.push(id);
+            }
+        }
+    }
     Ok(out)
 }
 

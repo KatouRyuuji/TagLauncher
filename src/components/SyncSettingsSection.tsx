@@ -42,21 +42,36 @@ export function SyncSettingsSection() {
 
   const update = <K extends keyof SyncConfig>(key: K, value: SyncConfig[K]) => {
     setConfig((c) => ({ ...c, [key]: value }));
+    if (key === "url" || key === "remoteDir") {
+      setBackups(null);
+      setPendingRestore(null);
+    }
   };
 
   const hasStoredPassword = config.hasPassword === true;
   const configured = config.url.trim() !== "";
-  const insecureHttp = config.url.trim().startsWith("http://");
+  const insecureHttp = config.url.trim().toLowerCase().startsWith("http://");
 
-  /** 保存配置；保存成功后清空本地明文密码输入并同步"已存"标记 */
+  /** 保存配置；保存成功后清空本地明文密码输入并从后端同步最新"已存"标记（切换服务器源时后端会自动清除旧密码） */
   const saveConfig = async (): Promise<boolean> => {
     try {
       await db.syncSetConfig(config);
-      setConfig((c) => ({
-        ...c,
-        password: "",
-        hasPassword: c.hasPassword === true || c.password.trim() !== "",
-      }));
+      setShowPassword(false);
+      try {
+        const fresh = await db.syncGetConfig();
+        setConfig((c) => ({
+          ...c,
+          password: "",
+          hasPassword: fresh.hasPassword === true,
+          lastSyncTs: fresh.lastSyncTs ?? c.lastSyncTs,
+        }));
+      } catch {
+        setConfig((c) => ({
+          ...c,
+          password: "",
+          hasPassword: c.hasPassword === true || c.password !== "",
+        }));
+      }
       return true;
     } catch (e) {
       showToast(`保存失败：${e instanceof Error ? e.message : String(e)}`, "error");
@@ -97,10 +112,17 @@ export function SyncSettingsSection() {
       const name = await db.syncBackupNow();
       if (name === null) return;
       showToast(`已备份到云端：${name}`, "success");
-      const fresh = await db.syncGetConfig();
-      setConfig((c) => ({ ...c, lastSyncTs: fresh.lastSyncTs }));
-      // 若列表已展开则刷新
-      if (backups !== null) setBackups(await db.syncListBackups());
+      try {
+        const fresh = await db.syncGetConfig();
+        setConfig((c) => ({ ...c, lastSyncTs: fresh.lastSyncTs }));
+        // 若列表已展开则刷新；列表刷新失败不覆盖已成功的备份提示
+        if (backups !== null) setBackups(await db.syncListBackups());
+      } catch (refreshErr) {
+        showToast(
+          `备份已上传，但刷新云端列表失败：${refreshErr instanceof Error ? refreshErr.message : String(refreshErr)}`,
+          "warning",
+        );
+      }
     } catch (e) {
       showToast(`云端备份失败：${e instanceof Error ? e.message : String(e)}`, "error");
     } finally {
@@ -115,6 +137,10 @@ export function SyncSettingsSection() {
       return;
     }
     setBusy("list");
+    if (!(await saveConfig())) {
+      setBusy(null);
+      return;
+    }
     try {
       setBackups(await db.syncListBackups());
     } catch (e) {
@@ -131,7 +157,13 @@ export function SyncSettingsSection() {
       // 后端写入已冻结：阻断遮罩 + 自动重启（busy 不再复位，遮罩阻断一切交互）
       beginRestart(`已从云端恢复（原数据已备份到 ${safety}）`);
     } catch (e) {
-      showToast(`恢复失败：${e instanceof Error ? e.message : String(e)}`, "error");
+      const msg = e instanceof Error ? e.message : String(e);
+      // 若实库已恢复但仅本机凭据回填失败，后端同样已冻结写入，必须切入重启遮罩而非留在只读错误态
+      if (msg.includes("数据已恢复") || msg.includes("请重启") || msg.includes("写入已冻结")) {
+        beginRestart(msg);
+        return;
+      }
+      showToast(`恢复失败：${msg}`, "error");
       setBusy(null);
     }
   };

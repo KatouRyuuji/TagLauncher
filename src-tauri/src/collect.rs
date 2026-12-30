@@ -88,6 +88,8 @@ struct Inner {
     /// 每次到达自增：静默窗口结束时只有最后一次到达负责弹出
     arrival: u64,
     next_id: u64,
+    /// 当前会话是否已向用户弹出展示（避免隐藏搜索窗时误清仍在 QUIET 静默窗口内攒批的新会话）
+    presented: bool,
 }
 
 impl Inner {
@@ -129,9 +131,11 @@ impl Inner {
         self.keys = rest.iter().map(|p| path_key(p)).collect();
         if rest.is_empty() {
             self.session = CollectSession::default();
+            self.presented = false;
             return false;
         }
         self.next_id += 1;
+        self.presented = false;
         self.session = CollectSession {
             id: self.next_id,
             paths: rest,
@@ -140,6 +144,17 @@ impl Inner {
             truncated: false,
             started_ms: crate::quick::now_ms(),
         };
+        true
+    }
+
+    /// 若当前收纳会话已向用户弹出（非静默攒批期），清掉会话并返回 true。
+    fn cancel_presented(&mut self) -> bool {
+        if !self.presented || self.session.id == 0 {
+            return false;
+        }
+        self.session = CollectSession::default();
+        self.keys.clear();
+        self.presented = false;
         true
     }
 }
@@ -318,12 +333,33 @@ pub fn submit_now(app: &AppHandle, raw: Vec<String>) -> Option<CollectSession> {
     snapshot
 }
 
+/// 快速窗收起（失焦隐藏 / Alt+F4）时取消已弹出的未提交收纳会话，避免下次唤出快速搜索或再次右键收纳时
+/// 残留旧会话；仍在 QUIET 静默攒批窗口内的新到达会话不受影响。
+pub(crate) fn cancel_presented(app: &AppHandle) -> bool {
+    let Some(state) = app.try_state::<CollectState>() else {
+        return false;
+    };
+    let cancelled = state.lock().cancel_presented();
+    if cancelled {
+        if let Some(w) = app.get_webview_window(crate::quick::QUICK_LABEL) {
+            let _ = w.emit(QUICK_COLLECT_EVENT, Option::<CollectSession>::None);
+        }
+    }
+    cancelled
+}
+
 /// 把当前会话交给快速窗（必要时创建窗口）。在非主线程调用。
 fn present(app: &AppHandle) {
-    let Some(session) = app.state::<CollectState>().snapshot() else {
+    let state = app.state::<CollectState>();
+    let Some(session) = state.snapshot() else {
         log::info!("[collect] present skipped: no session");
         return;
     };
+    // 既无有效路径也无无效路径反馈（如裸 `--collect` 空调用）：静默清理，不弹空收纳窗
+    if session.paths.is_empty() && session.invalid == 0 {
+        let _ = state.lock().finish(session.id, 0);
+        return;
+    }
     if session.paths.is_empty() {
         log::warn!(
             "[collect] present: session={} has no valid paths (invalid={})",
@@ -334,6 +370,12 @@ fn present(app: &AppHandle) {
     if let Err(e) = crate::quick::show(app, session.started_ms, activate_on_show()) {
         log::warn!("[collect] 弹出快速窗失败：{e}");
         return;
+    }
+    {
+        let mut inner = state.lock();
+        if inner.session.id == session.id {
+            inner.presented = true;
+        }
     }
     if let Some(w) = app.get_webview_window(crate::quick::QUICK_LABEL) {
         let _ = w.emit(QUICK_COLLECT_EVENT, &session);

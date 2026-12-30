@@ -7,6 +7,7 @@ import { useEscapeKey } from "../hooks/useEscapeKey";
 import { useImeComposition } from "../hooks/useImeComposition";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { ItemVisualIcon } from "./ItemVisualIcon";
+import { itemDisplayName } from "../lib/itemDisplay";
 import { DialogHeader } from "./DialogHeader";
 import { ancestorsOf } from "../lib/tagGraph";
 import { descendantIds } from "../lib/tagHierarchyDrag";
@@ -500,12 +501,12 @@ export function TagRelationsEditor({ tags, dataEpoch, onAddRelation, onRemoveRel
                       <div
                         key={it.id}
                         className="flex min-w-0 items-center gap-2 rounded-[var(--radius-md)] bg-[var(--bg-card)] px-2.5 py-1.5"
-                        title={it.name}
+                        title={itemDisplayName(it)}
                       >
                         <div className="flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-sm)] bg-[var(--surface-recessed)] text-[length:calc(15px*var(--ui-font-scale,1))]">
                           <ItemVisualIcon item={it} emojiClass="leading-none" imageClass="h-full w-full object-cover" />
                         </div>
-                        <span className="min-w-0 flex-1 truncate text-xs text-[var(--text-secondary)]">{it.name}</span>
+                        <span className="min-w-0 flex-1 truncate text-xs text-[var(--text-secondary)]">{itemDisplayName(it)}</span>
                       </div>
                     ))}
                     {focusedCount > 30 && (

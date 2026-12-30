@@ -129,29 +129,23 @@ fn run(args: CliArgs) -> Result<(), String> {
     match args.command {
         Cmd::Tui => return cli::tui::run(),
         Cmd::Search { query, type_filter, limit } => {
-            let db = cli::open_db()?;
-            let ro = db.query_conn()?;
+            let conn = cli::open_readonly_conn()?;
             let items = search_service::search_items_limited(
-                ro.conn(),
+                &conn,
                 &query,
                 type_filter.as_deref(),
                 Some(limit),
             )?;
-            drop(ro);
             print_items(&items, json)?;
         }
         Cmd::List { limit } => {
-            let db = cli::open_db()?;
-            let ro = db.query_conn()?;
-            let items = item_service::get_items_limited(ro.conn(), limit)?;
-            drop(ro);
+            let conn = cli::open_readonly_conn()?;
+            let items = item_service::get_items_limited(&conn, limit)?;
             print_items(&items, json)?;
         }
         Cmd::Get { id } => {
-            let db = cli::open_db()?;
-            let ro = db.query_conn()?;
-            let item = item_service::get_item(ro.conn(), id)?;
-            drop(ro);
+            let conn = cli::open_readonly_conn()?;
+            let item = item_service::get_item(&conn, id)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&item).map_err(|e| e.to_string())?);
             } else {
@@ -162,8 +156,14 @@ fn run(args: CliArgs) -> Result<(), String> {
             if paths.is_empty() {
                 return Err("add 需要至少一个路径".to_string());
             }
+            // 将命令行相对路径解析为绝对路径并折叠 `.` / `..`，避免把 `\.\` 写入库导致快速预览拒判
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let abs_paths: Vec<String> = paths
+                .into_iter()
+                .map(|raw| lexical_absolutize(&cwd, &raw))
+                .collect();
             let db = cli::open_db()?;
-            let result = item_service::add_items(&db, paths);
+            let result = item_service::add_items(&db, abs_paths);
             if json {
                 let out = serde_json::json!({
                     "created": result.created_count,
@@ -209,8 +209,10 @@ fn run(args: CliArgs) -> Result<(), String> {
                 }
             };
             let conn = db.get_conn();
-            let name = item_service::get_item(&conn, id)?.item.name;
             launch_service::launch_item(&conn, id)?;
+            let name = item_service::get_item(&conn, id)
+                .map(|it| it.item.alias.filter(|a| !a.trim().is_empty()).unwrap_or(it.item.name))
+                .unwrap_or_else(|_| format!("#{id}"));
             drop(conn);
             if json {
                 println!("{}", serde_json::to_string(&serde_json::json!({ "launched": id })).map_err(|e| e.to_string())?);
@@ -219,11 +221,10 @@ fn run(args: CliArgs) -> Result<(), String> {
             }
         }
         Cmd::Tag(tag_cmd) => {
-            let db = cli::open_db()?;
             match tag_cmd {
                 TagCmd::List => {
-                    let ro = db.query_conn()?;
-                    let tags = tag_service::get_tags(ro.conn())?;
+                    let conn = cli::open_readonly_conn()?;
+                    let tags = tag_service::get_tags(&conn)?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&tags).map_err(|e| e.to_string())?);
                     } else {
@@ -235,6 +236,7 @@ fn run(args: CliArgs) -> Result<(), String> {
                     }
                 }
                 TagCmd::Add { name, color } => {
+                    let db = cli::open_db()?;
                     let conn = db.get_conn();
                     let tag = tag_service::add_tag(&conn, &name, &color)?;
                     if json {
@@ -244,6 +246,7 @@ fn run(args: CliArgs) -> Result<(), String> {
                     }
                 }
                 TagCmd::Set { item_id, names } => {
+                    let db = cli::open_db()?;
                     let conn = db.get_conn();
                     let all = tag_service::get_tags(&conn)?;
                     let mut ids = Vec::with_capacity(names.len());
@@ -262,6 +265,7 @@ fn run(args: CliArgs) -> Result<(), String> {
                     }
                 }
                 TagCmd::Clear { item_id } => {
+                    let db = cli::open_db()?;
                     let conn = db.get_conn();
                     tag_service::set_item_tags(&conn, item_id, &[])?;
                     if json {
@@ -288,11 +292,16 @@ fn run(args: CliArgs) -> Result<(), String> {
             }
         }
         Cmd::Cabinet(cabinet_cmd) => {
-            let db = cli::open_db()?;
             match cabinet_cmd {
                 CabinetCmd::List => {
-                    let ro = db.query_conn()?;
-                    let cabinets = cabinet_service::get_cabinets(ro.conn())?;
+                    let conn = cli::open_readonly_conn()?;
+                    let mut cabinets = cabinet_service::get_cabinets(&conn)?;
+                    drop(conn);
+                    for c in &mut cabinets {
+                        if let Some(folder) = c.folder_path.as_deref() {
+                            c.folder_state = Some(cabinet_service::folder_state(folder).to_string());
+                        }
+                    }
                     if json {
                         println!("{}", serde_json::to_string_pretty(&cabinets).map_err(|e| e.to_string())?);
                     } else {
@@ -304,11 +313,12 @@ fn run(args: CliArgs) -> Result<(), String> {
                     }
                 }
                 CabinetCmd::Items { id, only_self } => {
-                    let ro = db.query_conn()?;
-                    let items = cabinet_service::get_cabinet_items(ro.conn(), id, !only_self)?;
+                    let conn = cli::open_readonly_conn()?;
+                    let items = cabinet_service::get_cabinet_items(&conn, id, !only_self)?;
                     print_items(&items, json)?;
                 }
                 CabinetCmd::Move { id, parent } => {
+                    let db = cli::open_db()?;
                     let conn = db.get_conn();
                     cabinet_service::set_cabinet_parent(&conn, id, parent)?;
                     if json {
@@ -327,9 +337,8 @@ fn run(args: CliArgs) -> Result<(), String> {
             }
         }
         Cmd::Stats => {
-            let db = cli::open_db()?;
-            let ro = db.query_conn()?;
-            let stats = cli::collect_stats(ro.conn())?;
+            let conn = cli::open_readonly_conn()?;
+            let stats = cli::collect_stats(&conn)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&stats).map_err(|e| e.to_string())?);
             } else {
@@ -395,13 +404,75 @@ fn print_items(items: &[ItemWithTags], json: bool) -> Result<(), String> {
             }
             tag_buf.push_str(&t.name);
         }
+        let display = it
+            .item
+            .alias
+            .as_deref()
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or(&it.item.name);
+        let missing_flag = if it.item.is_missing { " [失效]" } else { "" };
         writeln!(
             out,
-            "#{}\t{}\t{}\t{}\t{}",
-            it.item.id, it.item.item_type, it.item.name, tag_buf, it.item.path
+            "#{}\t{}\t{}{}\t{}\t{}",
+            it.item.id, it.item.item_type, display, missing_flag, tag_buf, it.item.path
         )
         .map_err(|e| e.to_string())?;
     }
     out.flush().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// 将 CLI 传入的路径解析为绝对路径并折叠 `.` / `..` 段，
+/// 避免 PowerShell 常见的 `.\foo.png` 把字面 `\.\` 写入库导致快速预览安全校验拒判。
+/// 盘符相对路径（如 `D:foo.txt`，有盘符前缀但无根分隔符）保留原样交由下游按非绝对路径拒绝。
+fn lexical_absolutize(cwd: &std::path::Path, raw: &str) -> String {
+    use std::path::{Component, Path, PathBuf};
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return raw.to_string();
+    }
+    let p = Path::new(trimmed);
+    let mut comps = p.components().peekable();
+    if matches!(comps.peek(), Some(Component::Prefix(_))) {
+        let mut iter = p.components();
+        let _ = iter.next();
+        if !matches!(iter.next(), Some(Component::RootDir)) {
+            return trimmed.to_string();
+        }
+    }
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    };
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    let out: PathBuf = stack.into_iter().collect();
+    out.to_string_lossy().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn lexical_absolutize_collapses_dot_segments_and_keeps_drive_relative_rejected() {
+        let cwd = Path::new(r"D:\Work\Sub");
+        assert_eq!(lexical_absolutize(cwd, r".\foo.png"), r"D:\Work\Sub\foo.png");
+        assert_eq!(lexical_absolutize(cwd, r"..\bar\.\baz.txt"), r"D:\Work\bar\baz.txt");
+        assert_eq!(lexical_absolutize(cwd, r"D:\A\.\B\..\C.exe"), r"D:\A\C.exe");
+        // 盘符相对路径不得被误拼到 cwd 下
+        assert_eq!(lexical_absolutize(cwd, r"E:rel.txt"), r"E:rel.txt");
+    }
 }

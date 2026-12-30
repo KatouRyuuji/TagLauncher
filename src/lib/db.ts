@@ -50,6 +50,7 @@ export interface ReconcileSummary {
   marked_missing: number;
   relocated: number;
   cleared: number;
+  healed?: number;
   elapsed_ms: number;
 }
 
@@ -507,12 +508,12 @@ export interface AudioPreviewInfo {
   album_cover_data_url: string | null;
 }
 
-export async function getObjectFileInfo(path: string): Promise<ObjectPreviewFileInfo> {
-  return invokeCmd("get_object_file_info", { path });
+export async function getObjectFileInfo(path: string, itemId?: number): Promise<ObjectPreviewFileInfo> {
+  return invokeCmd("get_object_file_info", itemId != null ? { path, itemId } : { path });
 }
 
-export async function listObjectDirectory(path: string): Promise<ObjectDirectoryEntry[]> {
-  return invokeCmd("list_object_directory", { path });
+export async function listObjectDirectory(path: string, itemId?: number): Promise<ObjectDirectoryEntry[]> {
+  return invokeCmd("list_object_directory", itemId != null ? { path, itemId } : { path });
 }
 
 /** 用关联程序打开库内文件夹对象之下的文件（后端校验路径归属） */
@@ -520,8 +521,8 @@ export async function openObjectPath(path: string): Promise<void> {
   return invokeCmd("open_object_path", { path });
 }
 
-export async function getAudioPreview(path: string): Promise<AudioPreviewInfo> {
-  return invokeCmd("get_audio_preview", { path });
+export async function getAudioPreview(path: string, itemId?: number): Promise<AudioPreviewInfo> {
+  return invokeCmd("get_audio_preview", itemId != null ? { path, itemId } : { path });
 }
 
 // ---- 收藏 ----
@@ -583,6 +584,21 @@ export interface RenameReport {
 /** 磁盘与库内同步改名（同目录、不覆盖已存在的目标）；dryRun 只校验并返回计划 */
 export async function renameItems(renames: RenameRequest[], dryRun: boolean): Promise<RenameReport> {
   return invokeCmd("rename_items", { renames, dryRun });
+}
+
+export interface RebindItemResult {
+  item: ItemWithTags;
+  /** 重绑前的旧路径（后端返回，确保未缓存项也能同步浏览态路径） */
+  oldPath?: string;
+  /** 若目标文件/路径已在库中存在重复项，被合并并删除的重复项数量 */
+  mergedCount: number;
+  /** 被合并并删除的重复项 ID */
+  mergedIds: number[];
+}
+
+/** 手动重新绑定对象到新文件/文件夹，保留标签/文件柜/收藏/备注/别名/自定义图标；目标已在库时自动合并元数据并删除重复项。 */
+export async function rebindItem(id: number, newPath: string): Promise<RebindItemResult> {
+  return invokeCmd("rebind_item", { id, newPath });
 }
 
 // ---- 跨盘符兜底找回 ----

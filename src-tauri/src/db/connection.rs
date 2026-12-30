@@ -1,7 +1,7 @@
 use crate::extensions::fs_util;
 use rusqlite::Connection;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -32,6 +32,8 @@ pub struct Database {
     needs_check: AtomicBool,
     /// 在线整库覆盖 / 冻结刷盘期间临时禁止新开只读连接的引用计数，支持嵌套与并发重入
     readers_paused: AtomicUsize,
+    /// 只读连接重建代数：每次 `close_readers` 递增，防止整库覆盖后新开连接 `PRAGMA data_version` 重置为 1 撞上旧缓存版本。
+    read_epoch: AtomicU64,
     /// 是否已执行关闭收尾（阻止关闭期间重新打开只读连接或重复 checkpoint）
     shutting_down: AtomicBool,
 }
@@ -48,8 +50,43 @@ impl Drop for ReaderPauseGuard<'_> {
 }
 
 impl Database {
-    /// 创建数据库实例并初始化表结构
+    /// 创建数据库实例并初始化表结构（GUI 主会话用：写入未干净退出哨兵，由 shutdown() 归位）。
     pub fn new(path: &Path) -> Result<Self, rusqlite::Error> {
+        Self::open_internal(path, true)
+    }
+
+    /// CLI 写命令 / TUI 打开已初始化实库：
+    /// - 直接以 `Connection::open` + `busy_timeout` 打开，不跑阻塞式全库 `PRAGMA quick_check`、
+    ///   绝不在 GUI 运行期触发文件级损坏备份替换（把自愈留给 GUI 冷启动 `Database::new`）；
+    /// - 不覆盖 GUI 的 `db.clean_shutdown` 哨兵，库版本已最新时不执行多余写事务。
+    pub fn open_for_cli(path: &Path) -> Result<Self, rusqlite::Error> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let db = Self {
+            conn: Mutex::new(conn),
+            path: path.to_path_buf(),
+            read: Mutex::new(None),
+            query_pool: std::array::from_fn(|_| Mutex::new(None)),
+            next_query_slot: AtomicUsize::new(0),
+            skipped_boot_quick_check: AtomicBool::new(true),
+            maintenance: Mutex::new(()),
+            replacement: Mutex::new(()),
+            needs_check: AtomicBool::new(false),
+            readers_paused: AtomicUsize::new(0),
+            read_epoch: AtomicU64::new(1),
+            shutting_down: AtomicBool::new(false),
+        };
+        db.init(false)?;
+        Ok(db)
+    }
+
+    /// 供 CLI 只读命令（list / search / get / stats 等）使用：以 `SQLITE_OPEN_READ_ONLY` 打开，
+    /// 零写库、不推进 GUI 的 `PRAGMA data_version`、不破坏干净退出哨兵。
+    pub fn open_readonly(path: &Path) -> Result<Connection, rusqlite::Error> {
+        open_read_only(path)
+    }
+
+    fn open_internal(path: &Path, mark_dirty_session: bool) -> Result<Self, rusqlite::Error> {
         let (conn, skipped_quick_check) = open_or_recover(path)?;
         let db = Self {
             conn: Mutex::new(conn),
@@ -62,13 +99,14 @@ impl Database {
             replacement: Mutex::new(()),
             needs_check: AtomicBool::new(false),
             readers_paused: AtomicUsize::new(0),
+            read_epoch: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
         };
-        db.init()?;
+        db.init(mark_dirty_session)?;
         Ok(db)
     }
 
-    fn init(&self) -> Result<(), rusqlite::Error> {
+    fn init(&self, mark_dirty_session: bool) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
@@ -79,14 +117,34 @@ impl Database {
              PRAGMA mmap_size = 268435456;",
         )?;
         conn.set_prepared_statement_cache_capacity(64);
-        schema::create_tables(&conn)?;
-        migrations::run_pending(&conn)?;
-        // 会话运行期间置为未干净退出：若进程异常终止，下次冷启动必走同步 quick_check 自愈检查。
-        // 标记失败（如另一进程持写锁）必须中止启动，不能沿用上一会话的 clean=1 继续运行。
-        conn.execute(
-            "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, '0')",
-            [CLEAN_SHUTDOWN_META_KEY],
-        )?;
+        if mark_dirty_session {
+            schema::create_tables(&conn)?;
+            migrations::run_pending(&conn)?;
+            // 会话运行期间置为未干净退出：若进程异常终止，下次冷启动必走同步 quick_check 自愈检查。
+            // 标记失败（如另一进程持写锁）必须中止启动，不能沿用上一会话的 clean=1 继续运行。
+            conn.execute(
+                "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, '0')",
+                [CLEAN_SHUTDOWN_META_KEY],
+            )?;
+        } else {
+            // CLI 写入打开：仅在库版本落后时补跑建表/迁移，避免无谓写事务触发运行中 GUI 虚假重载。
+            let current_ver: u32 = conn
+                .query_row(
+                    "SELECT value FROM app_meta WHERE key = 'schema_version'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let latest = migrations::latest_schema_version();
+            if current_ver > latest {
+                migrations::run_pending(&conn)?;
+            } else if current_ver < latest {
+                schema::create_tables(&conn)?;
+                migrations::run_pending(&conn)?;
+            }
+        }
         Ok(())
     }
 
@@ -193,6 +251,7 @@ impl Database {
             let mut pool_guard = slot.lock().unwrap_or_else(|p| p.into_inner());
             let _ = pool_guard.take();
         }
+        self.read_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// 在即将覆盖实库或切换目录时调用，网络传输和快照均在锁外完成。
@@ -359,6 +418,14 @@ impl Database {
     pub fn read_data_version(&self) -> Result<i64, String> {
         let guard = self.read_conn()?;
         data_version(guard.conn()).map_err(|e| e.to_string())
+    }
+
+    /// 带只读连接代数的 `(read_epoch, data_version)`：跨 `close_readers` / 整库覆盖保持严格单调可区分。
+    pub fn read_data_version_epoch(&self) -> Result<(u64, i64), String> {
+        let guard = self.read_conn()?;
+        let epoch = self.read_epoch.load(Ordering::Acquire);
+        let ver = data_version(guard.conn()).map_err(|e| e.to_string())?;
+        Ok((epoch, ver))
     }
 }
 
@@ -1050,6 +1117,44 @@ mod tests {
 
         db.shutdown();
         drop(db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_open_modes_preserve_clean_shutdown_and_data_version() {
+        let (base, live) = seeded_db("tl_cli_open_clean");
+        // GUI 干净关闭后 db.clean_shutdown 应为 '1'
+        let ro = Database::open_readonly(&live).expect("open readonly");
+        let clean_before: String = ro
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = 'db.clean_shutdown'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(clean_before, "1");
+        let ver_before: i64 = ro
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+
+        // CLI 可写打开当前版本库不应覆盖 clean_shutdown，也不应产生无谓写事务推进 data_version
+        let cli_db = Database::open_for_cli(&live).expect("open_for_cli");
+        let clean_after: String = cli_db
+            .get_conn()
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = 'db.clean_shutdown'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(clean_after, "1", "CLI 打开不得弄脏 GUI 干净退出哨兵");
+        let ver_after: i64 = ro
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver_after, ver_before, "CLI 打开最新版本库不应触发写事务");
+
+        drop(cli_db);
+        drop(ro);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -41,6 +41,19 @@ interface UseFocusTrapOptions {
 export function useFocusTrap<T extends HTMLElement>(options: UseFocusTrapOptions) {
   const containerRef = useRef<T>(null);
   const previousActiveRef = useRef<Element | null>(null);
+  // 激活前的渲染阶段捕获触发源：React 的 JSX autoFocus 会在 DOM commit 阶段（早于 useEffect）
+  // 直接调用 node.focus() 且不写 HTML autofocus 属性；在 render 期间先记下容器外的 activeElement，
+  // 避免失活时把焦点错误恢复到刚卸载的弹窗内部控件。
+  const prevActiveOptionRef = useRef(false);
+  const capturedOpenerRef = useRef<Element | null>(null);
+  if (options.active && !prevActiveOptionRef.current && typeof document !== "undefined") {
+    const activeEl = document.activeElement;
+    const container = containerRef.current;
+    if (!container || !(activeEl instanceof Node) || !container.contains(activeEl)) {
+      capturedOpenerRef.current = activeEl;
+    }
+  }
+  prevActiveOptionRef.current = options.active;
   // 激活时刻的 restoreFocus 快照：只取激活时一次的值，不随调用方引用变化重跑
   // effect——否则重跑会重新捕获 document.activeElement（此刻焦点可能已在陷阱内），
   // 失活后焦点被恢复到陷阱内部元素。
@@ -48,19 +61,29 @@ export function useFocusTrap<T extends HTMLElement>(options: UseFocusTrapOptions
 
   useEffect(() => {
     if (!options.active) return;
-    previousActiveRef.current = document.activeElement;
-    restoreSnapshotRef.current = options.restoreFocus ?? null;
-
     const container = containerRef.current;
     if (!container) return;
+
+    const activeEl = document.activeElement;
+    previousActiveRef.current =
+      capturedOpenerRef.current ??
+      (activeEl instanceof Node && container.contains(activeEl) ? null : activeEl);
+    capturedOpenerRef.current = null;
+    restoreSnapshotRef.current = options.restoreFocus ?? null;
 
     const focusables = focusableElements(container);
     const previousTabIndex = container.getAttribute("tabindex");
     if (previousTabIndex === null) container.tabIndex = -1;
 
     if (options.autoFocus !== false) {
-      const autofocusEl = focusables.find((element) => element.hasAttribute("autofocus"));
-      (autofocusEl ?? focusables[0] ?? container).focus();
+      // React 的 JSX autoFocus 已在 commit 阶段把焦点落到容器内合法控件时予以保留，
+      // 避免被 focusables[0]（如关闭按钮）抢走；若焦点落在隐藏/禁用控件或容器外则仍由陷阱接管。
+      const alreadyFocusedInside =
+        document.activeElement instanceof HTMLElement && focusables.includes(document.activeElement);
+      if (!alreadyFocusedInside) {
+        const autofocusEl = focusables.find((element) => element.hasAttribute("autofocus"));
+        (autofocusEl ?? focusables[0] ?? container).focus();
+      }
     }
 
     const handler = (event: KeyboardEvent) => {

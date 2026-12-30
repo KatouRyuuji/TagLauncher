@@ -491,8 +491,23 @@ function CommandPaletteDialog({
               >
                 <PackageOpen aria-hidden="true" size={17} strokeWidth={1.8} className="row-sub shrink-0 text-[var(--text-faint)]" />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate">{itemDisplayName(row.item)}</span>
-                  <span className="row-sub mt-0.5 block truncate text-[length:calc(13px*var(--ui-font-scale,1))] leading-4 text-[var(--text-faint)]">
+                  <span className="flex items-center gap-1.5">
+                    <span className="min-w-0 truncate">{itemDisplayName(row.item)}</span>
+                    {row.item.is_missing && (
+                      <span
+                        className="inline-flex shrink-0 items-center gap-0.5 rounded-[var(--radius-sm)] border border-[color-mix(in_srgb,var(--color-warning)_65%,transparent)] bg-[var(--status-warning-bg)] px-1 py-0.5 text-[length:calc(11px*var(--ui-font-scale,1))] font-semibold leading-none text-[var(--color-warning-ink)]"
+                        title="文件已丢失或移动到其他磁盘"
+                      >
+                        <TriangleAlert className="h-2.5 w-2.5" aria-hidden="true" />
+                        失效
+                      </span>
+                    )}
+                  </span>
+                  <span
+                    className={`row-sub mt-0.5 block truncate text-[length:calc(13px*var(--ui-font-scale,1))] leading-4 text-[var(--text-faint)] ${
+                      row.item.is_missing ? "line-through" : ""
+                    }`}
+                  >
                     {truncatePathMiddle(row.item.path)}
                   </span>
                 </span>

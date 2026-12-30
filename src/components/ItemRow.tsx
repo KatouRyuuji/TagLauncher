@@ -5,7 +5,6 @@ import { ContextMenu } from "./ContextMenu";
 import { DraggableTagList } from "./DraggableTagList";
 import { FavoriteStar } from "./FavoriteStar";
 import { ItemDragHandle } from "./ItemDragHandle";
-import { ItemTagsEditor } from "./ItemTagsEditor";
 import { ItemVisualIcon } from "./ItemVisualIcon";
 import { useItemDragStart } from "./useItemDragStart";
 import { getFileSuffix, getTypeLabel, getTypeDetail, truncatePathMiddle, formatRelativeTime } from "../lib/itemUtils";
@@ -26,13 +25,10 @@ export const ITEM_LIST_COMPACT_ROW_HEIGHT = 56;
 
 function ItemRowBody({
   item,
-  tags,
   cabinets,
   currentCabinetId,
   onLaunch,
   onRemoveTagFromItem,
-  onAddNewTagToItem,
-  onRecycleNewTags,
   onSetTags,
   onToggleFavorite,
   onAddItemToCabinet,
@@ -53,7 +49,7 @@ function ItemRowBody({
   ui,
 }: ItemCardProps & { ui: ItemHostUiState }) {
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
-  const [showTagEditor, setShowTagEditor] = useState(false);
+  const openTagEditor = () => useAppStore.getState().setTagEditorItemId(item.id);
 
   const { searchQuery, listDensity, showRecent, showNotes, modSlots } = ui;
   const openNoteEditor = () => useAppStore.getState().setNoteEditorItemId(item.id);
@@ -159,9 +155,9 @@ function ItemRowBody({
             >
               {truncatePathMiddle(item.path, 56)}
             </p>
-            {(lastUsedText !== "" || item.is_missing) && (
-              <p className={`mt-0.5 truncate text-[length:calc(12px*var(--ui-font-scale,1))] leading-4 ${item.is_missing && lastUsedText === "" ? "text-[var(--color-warning-ink)]" : "text-[var(--text-faint)]"}`}>
-                {lastUsedText !== "" ? `上次使用 ${lastUsedText}` : "失效 · 可找回"}
+            {(item.is_missing || lastUsedText !== "") && (
+              <p className={`mt-0.5 truncate text-[length:calc(12px*var(--ui-font-scale,1))] leading-4 ${item.is_missing ? "text-[var(--color-warning-ink)]" : "text-[var(--text-faint)]"}`}>
+                {item.is_missing ? "失效 · 可找回" : `上次使用 ${lastUsedText}`}
               </p>
             )}
             {showNotes && item.note && (
@@ -176,7 +172,7 @@ function ItemRowBody({
         </div>
 
         <div className="min-w-0 ">
-          <DraggableTagList item={item} searchQuery={searchQuery} onReorder={onSetTags} onRemoveTag={onRemoveTagFromItem} compact onAdd={() => setShowTagEditor(true)} />
+          <DraggableTagList item={item} searchQuery={searchQuery} onReorder={onSetTags} onRemoveTag={onRemoveTagFromItem} compact onAdd={openTagEditor} />
         </div>
 
         <div className="text-right">
@@ -213,26 +209,12 @@ function ItemRowBody({
           onLaunch={onLaunch}
           onRemove={() => void onRequestRemoveFromApp(item.id)}
           onRemoveFiles={() => void onRequestRemoveFromApp(item.id, { forceDialog: true, preferDeleteFiles: true })}
-          onEditTags={() => setShowTagEditor(true)}
+          onEditTags={openTagEditor}
           onToggleFavorite={onToggleFavorite}
           onPreview={() => useAppStore.getState().setPreviewItemId(item.id)}
           onAddItemToCabinet={onAddItemToCabinet}
           onRemoveItemFromCabinet={onRemoveItemFromCabinet}
           onUpdateThumbnail={onUpdateThumbnail}
-        />
-      )}
-
-      {showTagEditor && (
-        <ItemTagsEditor
-          item={item}
-          tags={tags}
-          onSave={async (tagIds) => {
-            await onSetTags(item.id, tagIds);
-            setShowTagEditor(false);
-          }}
-          onAddNewTag={async (name, baseTagIds) => onAddNewTagToItem(item.id, name, baseTagIds)}
-          onRecycleNewTags={onRecycleNewTags}
-          onClose={() => setShowTagEditor(false)}
         />
       )}
     </>

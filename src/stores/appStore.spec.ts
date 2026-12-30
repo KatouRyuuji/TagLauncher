@@ -343,6 +343,17 @@ describe("appStore", () => {
     useAppStore.getState().setCabinets([{ ...base, parent_id: 1 }]);
     expect(useAppStore.getState().cabinets[0].parent_id).toBe(1);
   });
+
+  it("setTags 与 setCabinets 只改 sort_order 时也会更新（手动重排不回弹）", () => {
+    useAppStore.getState().setTags([{ id: 1, name: "设计", color: "#3b82f6", sort_order: 0 }]);
+    useAppStore.getState().setTags([{ id: 1, name: "设计", color: "#3b82f6", sort_order: 5 }]);
+    expect(useAppStore.getState().tags[0].sort_order).toBe(5);
+
+    const cab = { id: 3, name: "工具", color: "#22c55e", created_at: "2026-11-11", folder_path: null, folder_truncated: false, sort_order: 0 };
+    useAppStore.getState().setCabinets([cab]);
+    useAppStore.getState().setCabinets([{ ...cab, sort_order: 4 }]);
+    expect(useAppStore.getState().cabinets[0].sort_order).toBe(4);
+  });
 });
 
 describe("relocate candidate generations", () => {

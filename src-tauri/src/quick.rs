@@ -515,9 +515,14 @@ fn schedule_glass(window: &WebviewWindow) {
             if VISIBILITY_GEN.load(Ordering::SeqCst) != gen {
                 return;
             }
-            if INTENDED_VISIBLE.load(Ordering::SeqCst) {
-                apply_glass_effect(&window);
-            }
+            // 经由 lifecycle executor 串行执行，避免与同刻到达的 hide()/clear_glass_effect() 竞态
+            defer_lifecycle(move || {
+                if VISIBILITY_GEN.load(Ordering::SeqCst) == gen
+                    && INTENDED_VISIBLE.load(Ordering::SeqCst)
+                {
+                    apply_glass_effect(&window);
+                }
+            });
         });
 }
 
@@ -879,6 +884,7 @@ pub fn hide(app: &AppHandle) {
     if !ui_hide_may_enter_ensure(destroy_state()) {
         return;
     }
+    let cancelled_collect = crate::collect::cancel_presented(app);
     // 钉住视图开启：搜索收起 = 还原为钉住视图（同一个 WebView），不隐藏窗口
     if crate::pin::active() {
         if crate::pin::surface() == crate::pin::Surface::Search {
@@ -892,6 +898,14 @@ pub fn hide(app: &AppHandle) {
         let _ = w.hide();
         native_hide(&w);
         after_hidden(app);
+    }
+    if cancelled_collect && !crate::desktop::quick_window_needed(app) {
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            if crate::lifecycle::sleep_or_shutdown(Duration::from_millis(300)) {
+                cleanup_collect_window(&handle);
+            }
+        });
     }
 }
 
@@ -940,6 +954,10 @@ fn set_memory_level(window: &WebviewWindow, low: bool) {
             if crate::lifecycle::is_shutting_down() {
                 return;
             }
+            // 在主线程排队期间若窗口已重新唤出，不得再降为低内存目标
+            if low && INTENDED_VISIBLE.load(Ordering::SeqCst) {
+                return;
+            }
             use webview2_com::Microsoft::Web::WebView2::Win32::{
                 ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
                 COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
@@ -977,7 +995,7 @@ fn set_memory_level(window: &WebviewWindow, low: bool) {
 /// 热键：可见且有焦点 → 收起；否则唤出。
 pub fn toggle(app: &AppHandle, t0_ms: u64) {
     if let Some(w) = quick_window(app) {
-        if w.is_visible().unwrap_or(false)
+        if INTENDED_VISIBLE.load(Ordering::SeqCst)
             && w.is_focused().unwrap_or(false)
             && crate::pin::surface() == crate::pin::Surface::Search
         {

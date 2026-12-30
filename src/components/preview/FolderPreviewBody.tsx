@@ -10,6 +10,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardE
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ChevronRight, File, FileSpreadsheet, FileText, Folder, Plus, Presentation } from "lucide-react";
 import * as db from "../../lib/db";
+import { itemDisplayName } from "../../lib/itemDisplay";
 import { showToast } from "../../lib/toast";
 import type { ItemWithTags } from "../../types";
 import { formatLocalDate } from "./previewFormat";
@@ -139,12 +140,16 @@ export function FolderPreviewBody({
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    setBrowsePath(item.path);
+  }, [item.path]);
+
+  useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
     setEntries([]);
     setActiveIndex(0);
-    db.listObjectDirectory(browsePath)
+    db.listObjectDirectory(browsePath, browsePath === item.path ? item.id : undefined)
       .then((listed) => {
         if (!cancelled) setEntries(listed);
       })
@@ -157,7 +162,7 @@ export function FolderPreviewBody({
     return () => {
       cancelled = true;
     };
-  }, [browsePath]);
+  }, [browsePath, item.id, item.path]);
 
   const virtualizer = useVirtualizer({
     count: entries.length,
@@ -166,9 +171,10 @@ export function FolderPreviewBody({
     overscan: 8,
   });
 
+  const displayName = itemDisplayName(item);
   const crumbs = useMemo(
-    () => breadcrumbs(item.path, item.name, browsePath),
-    [item.path, item.name, browsePath],
+    () => breadcrumbs(item.path, displayName, browsePath),
+    [item.path, displayName, browsePath],
   );
 
   const enter = useCallback((path: string) => {

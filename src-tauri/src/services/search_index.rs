@@ -213,7 +213,8 @@ struct Snapshot {
 /// 轻量级已发布状态（每次查询持锁 <100 ns，不承载 SQL 扫描与重建计算）
 #[derive(Default)]
 struct PublishedState {
-    version: Option<i64>,
+    /// `(read_epoch, data_version)`：防止 `close_readers()` 后新只读连接 `data_version=1` 与覆盖前快照撞号
+    version: Option<(u64, i64)>,
     content_sig: u64,
     snapshot: Option<Arc<Snapshot>>,
     frozen_views: Option<Arc<Vec<ViewEntry>>>,
@@ -405,7 +406,7 @@ impl RebuildCache {
             let mut item_stmt = tx
                 .prepare_cached(
                     "SELECT id, name, path, type, alias, note, is_favorite, is_missing, hide_from_all, \
-                     created_at, last_used_at, fs_created_at, fs_modified_at, icon_path FROM items",
+                     created_at, last_used_at, fs_created_at, fs_modified_at, icon_path FROM items ORDER BY id ASC",
                 )
                 .map_err(|e| e.to_string())?;
             let mut it_stmt = tx
@@ -1025,7 +1026,7 @@ impl PublishedState {
     fn commit_artifacts(
         &mut self,
         art: BuiltSnapshotArtifacts,
-        stamped_version: Option<i64>,
+        stamped_version: Option<(u64, i64)>,
         load_synonyms: Option<&dyn Fn() -> Vec<Vec<String>>>,
     ) -> Arc<Snapshot> {
         if self.synonyms.is_none() {
@@ -1269,7 +1270,7 @@ impl SearchIndex {
         load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
     ) -> Result<Arc<Snapshot>, String> {
         self.ensure_synonyms_loaded(load_synonyms);
-        let v0 = data_version(conn)?;
+        let v0 = (0u64, data_version(conn)?);
         {
             let st = self.lock_state();
             if st.version == Some(v0) {
@@ -1279,7 +1280,7 @@ impl SearchIndex {
             }
         }
         let mut rb = self.lock_rebuild();
-        let v1 = data_version(conn)?;
+        let v1 = (0u64, data_version(conn)?);
         let prev_snap = {
             let st = self.lock_state();
             if st.version == Some(v1) {
@@ -1290,7 +1291,7 @@ impl SearchIndex {
             st.snapshot.as_ref().map(Arc::clone)
         };
         let art = rb.build_artifacts(conn, prev_snap.as_deref())?;
-        let v2 = data_version(conn)?;
+        let v2 = (0u64, data_version(conn)?);
         let stamped = (v1 == v2).then_some(v2);
         let snap = {
             let mut st = self.lock_state();
@@ -1301,7 +1302,7 @@ impl SearchIndex {
     }
 
     /// 多连接池无竞争新鲜度核对与锁外增量构建（GUI / IPC 主路径）：
-    /// - 仅花 ~0.5µs 读取 `db.read_data_version()` 即释放 `read_conn`；
+    /// - 仅花 ~0.5µs 读取 `db.read_data_version_epoch()` 即释放 `read_conn`；
     /// - 若需重建，借用 4 路 `db.query_conn()`（256MB mmap）在锁外执行扫描，并以 `v1 == v2` 校验严格可线性化。
     fn acquire_snapshot_db(
         &self,
@@ -1309,7 +1310,7 @@ impl SearchIndex {
         load_synonyms: &dyn Fn() -> Vec<Vec<String>>,
     ) -> Result<Arc<Snapshot>, String> {
         self.ensure_synonyms_loaded(load_synonyms);
-        let v0 = db.read_data_version()?;
+        let v0 = db.read_data_version_epoch()?;
         {
             let st = self.lock_state();
             if st.version == Some(v0) {
@@ -1319,7 +1320,7 @@ impl SearchIndex {
             }
         }
         let mut rb = self.lock_rebuild();
-        let v1 = db.read_data_version()?;
+        let v1 = db.read_data_version_epoch()?;
         let prev_snap = {
             let st = self.lock_state();
             if st.version == Some(v1) {
@@ -1333,7 +1334,7 @@ impl SearchIndex {
             let qc = db.query_conn()?;
             rb.build_artifacts(qc.conn(), prev_snap.as_deref())?
         };
-        let v2 = db.read_data_version()?;
+        let v2 = db.read_data_version_epoch()?;
         let stamped = (v1 == v2).then_some(v2);
         let snap = {
             let mut st = self.lock_state();
@@ -1409,7 +1410,7 @@ impl SearchIndex {
 
     /// 已建过索引时按需在锁外增量重建；从没建过则什么都不做。
     pub fn refresh_if_built(&self, conn: &Connection) -> Result<(), String> {
-        let v0 = data_version(conn)?;
+        let v0 = (0u64, data_version(conn)?);
         {
             let st = self.lock_state();
             if st.snapshot.is_none() || st.version == Some(v0) {
@@ -1417,7 +1418,7 @@ impl SearchIndex {
             }
         }
         let mut rb = self.lock_rebuild();
-        let v1 = data_version(conn)?;
+        let v1 = (0u64, data_version(conn)?);
         let prev_snap = {
             let st = self.lock_state();
             if st.snapshot.is_none() || st.version == Some(v1) {
@@ -1426,7 +1427,7 @@ impl SearchIndex {
             st.snapshot.as_ref().map(Arc::clone)
         };
         let art = rb.build_artifacts(conn, prev_snap.as_deref())?;
-        let v2 = data_version(conn)?;
+        let v2 = (0u64, data_version(conn)?);
         let stamped = (v1 == v2).then_some(v2);
         {
             let mut st = self.lock_state();
@@ -1438,7 +1439,7 @@ impl SearchIndex {
 
     /// `data_sync` 专用：从 4 路 `query_pool` 在锁外增量重建并原子发布快照，期间不阻塞任何在途窗口读请求。
     pub fn refresh_if_built_db(&self, db: &Database) -> Result<(), String> {
-        let v0 = db.read_data_version()?;
+        let v0 = db.read_data_version_epoch()?;
         {
             let st = self.lock_state();
             if st.snapshot.is_none() || st.version == Some(v0) {
@@ -1446,7 +1447,7 @@ impl SearchIndex {
             }
         }
         let mut rb = self.lock_rebuild();
-        let v1 = db.read_data_version()?;
+        let v1 = db.read_data_version_epoch()?;
         let prev_snap = {
             let st = self.lock_state();
             if st.snapshot.is_none() || st.version == Some(v1) {
@@ -1458,7 +1459,7 @@ impl SearchIndex {
             let qc = db.query_conn()?;
             rb.build_artifacts(qc.conn(), prev_snap.as_deref())?
         };
-        let v2 = db.read_data_version()?;
+        let v2 = db.read_data_version_epoch()?;
         let stamped = (v1 == v2).then_some(v2);
         {
             let mut st = self.lock_state();
@@ -1923,7 +1924,8 @@ impl SearchIndex {
     }
 
     fn preview_owner_on_snapshot(snap: &Snapshot, path: &str) -> Option<String> {
-        let trimmed = path.trim().trim_end_matches(['\\', '/']).as_bytes();
+        let norm = crate::services::item_service::normalize_user_path(path);
+        let trimmed = norm.trim().trim_end_matches(['\\', '/']).as_bytes();
         if trimmed.is_empty() {
             return None;
         }
@@ -1932,16 +1934,18 @@ impl SearchIndex {
         let records = &snap.records;
         let views = &snap.views;
 
-        // 1) O(1) 精确对象路径命中
+        // 1) O(1) 精确对象路径命中（失效对象不得通过预览鉴权与 asset 放行）
         let full_hash = hash_norm_path_bytes(trimmed);
         if let Some(idx) = lookup.find_matching(full_hash, pos_map, |i| {
-            crate::commands::object_preview_commands::paths_equal(&records[i].path, path)
+            !views[i].is_missing
+                && crate::commands::object_preview_commands::paths_equal(&records[i].path, &norm)
         }) {
             return Some(records[idx].path.to_string());
         }
 
-        // 2) O(路径深度) 由浅入深检查所有祖先目录前缀是否命中已登记文件夹对象
-        for pos in 1..trimmed.len() {
+        // 2) O(路径深度) 由深到浅检查所有祖先目录前缀，优先命中最近的已登记有效文件夹对象
+        // （避免父目录已登记时误把显式登记的嵌套符号链接/联接目录判为越界，同时收窄 asset 授权面）
+        for pos in (1..trimmed.len()).rev() {
             let b = trimmed[pos];
             if b != b'\\' && b != b'/' {
                 continue;
@@ -1956,10 +1960,11 @@ impl SearchIndex {
             }
             let p_hash = hash_norm_path_bytes(&prefix[..end]);
             if let Some(idx) = lookup.find_matching(p_hash, pos_map, |i| {
-                views[i].item_type.as_ref() == "folder"
+                !views[i].is_missing
+                    && views[i].item_type.as_ref() == "folder"
                     && crate::commands::object_preview_commands::is_under_dir(
                         &records[i].path,
-                        path,
+                        &norm,
                     )
             }) {
                 return Some(records[idx].path.to_string());

@@ -16,7 +16,7 @@ import { peekPendingItemFocus, focusSelectableItem, clearPendingItemFocus } from
 import { ITEM_LIST_BASE_ROW_HEIGHT, ITEM_LIST_COMPACT_ROW_HEIGHT, ITEM_LIST_GRID_TEMPLATE, ItemRowResolved } from "./ItemRow";
 import { WorkspaceEmptyState } from "./WorkspaceEmptyState";
 import { WorkspaceSkeleton } from "./WorkspaceSkeleton";
-import { SelectionCanvas, consumeSelectionScrollFollow, type Rect } from "./SelectionCanvas";
+import { SelectionCanvas, SELECTION_SCROLL_FOLLOW_EVENT, consumeSelectionScrollFollow, type Rect } from "./SelectionCanvas";
 import type { ContextSelectionInfo, ItemHostUiState } from "./ItemCard";
 
 type ItemRowViewProps = Omit<
@@ -257,7 +257,7 @@ export function ItemListView({
     getContextSelection,
   ]);
 
-  useViewData(view);
+  const dataVersion = useViewData(view);
   const ids = view.ids;
   const count = ids.length;
   const itemIds = ids;
@@ -288,10 +288,15 @@ export function ItemListView({
       return { start, end };
     },
     (start, end) => viewRef.current.ensureRange(start, end),
+    !loading && count > 0,
   );
   const getRowKey = useCallback(
-    (index: number) => (ids[index] !== undefined ? `${ids[index]}@${showNotes ? "n" : "0"}` : index),
-    [ids, showNotes],
+    (index: number) => (
+      ids[index] !== undefined
+        ? `${ids[index]}@${listDensity}@${uiFontScale}@${showNotes ? "n" : "0"}@${showRecent ? "r" : "0"}`
+        : index
+    ),
+    [ids, listDensity, uiFontScale, showNotes, showRecent],
   );
   const [measured] = useState(createMeasuredSizes);
   const measureRow = useMemo(() => measured.wrap(measureRowElement), [measured]);
@@ -314,7 +319,7 @@ export function ItemListView({
   const virtualItems = virtualizer.getVirtualItems();
   useLayoutEffect(() => {
     rowMetricsRef.current.clear();
-  }, [ids]);
+  }, [ids, listDensity, uiFontScale, showNotes, showRecent]);
 
   useLayoutEffect(() => {
     for (const vRow of virtualItems) {
@@ -334,15 +339,17 @@ export function ItemListView({
   const activeMounted = useMemo(() => {
     if (activeId == null) return false;
     const idx = view.indexOf(activeId);
-    if (idx < 0) return false;
+    if (idx < 0 || view.get(activeId) === undefined) return false;
     return virtualItems.some((v) => v.index === idx);
-  }, [activeId, view, virtualItems]);
+    // dataVersion 触发页数据到达后重算（占位符替换为真实行后才有 tabIndex=0）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId, view, virtualItems, dataVersion]);
 
   useEffect(() => {
     const pending = peekPendingItemFocus();
     if (pending == null) return;
     if (focusSelectableItem(pending)) clearPendingItemFocus();
-  }, [virtualItems]);
+  }, [virtualItems, dataVersion]);
 
   useEffect(() => {
     if (activeMounted) return;
@@ -369,6 +376,21 @@ export function ItemListView({
     if (index < 0) return;
     virtualizer.scrollToIndex(index, { align: "auto" });
   }, [lastSelectedId, view, virtualizer]);
+
+  // 快速定位目标恰好已被选中时，选中 ID 不会变化，通过显式事件强制滚入视口并聚焦
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const id = (event as CustomEvent<{ id?: unknown }>).detail?.id;
+      if (typeof id !== "number") return;
+      const index = view.indexOf(id);
+      if (index < 0) return;
+      consumeSelectionScrollFollow();
+      virtualizer.scrollToIndex(index, { align: "auto" });
+      if (focusSelectableItem(id)) clearPendingItemFocus();
+    };
+    window.addEventListener(SELECTION_SCROLL_FOLLOW_EVENT, handler);
+    return () => window.removeEventListener(SELECTION_SCROLL_FOLLOW_EVENT, handler);
+  }, [view, virtualizer]);
 
   // O(可视行) 几何定位：带 band 时直接按区间访问候选未测行与已测行，免除每帧扫描 50,000 行
   const rowContainerRef = useRef<HTMLDivElement>(null);

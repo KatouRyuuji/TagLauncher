@@ -9,6 +9,7 @@ import { onExternalDataChanged } from "../lib/dataSync";
 import { useEffect, useCallback } from "react";
 import { useAppStore } from "../stores/appStore";
 import * as db from "../lib/db";
+import { CABINETS_REFRESH_EVENT } from "./useItems";
 import { notifyCabinetsChanged } from "../lib/modApi";
 import { compareNames } from "../lib/itemQuery";
 import { applySortOrder, compareSortOrder } from "../lib/sidebarOrder";
@@ -65,8 +66,13 @@ export function useCabinets() {
     };
   }, [loadCabinets]);
 
-  // 外部进程写库（tl 建柜/入柜等）
+  // 外部进程写库（tl 建柜/入柜等）以及应用内文件夹改名/重绑/找回联动刷新
   useEffect(() => onExternalDataChanged(() => { void loadCabinets(); }), [loadCabinets]);
+  useEffect(() => {
+    const handler = () => { void loadCabinets(); };
+    window.addEventListener(CABINETS_REFRESH_EVENT, handler);
+    return () => window.removeEventListener(CABINETS_REFRESH_EVENT, handler);
+  }, [loadCabinets]);
 
   /** 新建文件柜 */
   const addCabinet = useCallback(async (name: string, color: string) => {
@@ -112,9 +118,12 @@ export function useCabinets() {
     }
   }, [setCabinets]);
 
-  /** 关联或解除磁盘文件夹，随后重读文件柜（含关联状态） */
+  /** 关联或解除磁盘文件夹，随后重读文件柜（含关联状态）并重置过期的子目录浏览位置 */
   const setCabinetFolder = useCallback(async (id: number, folder: string | null) => {
     await db.setCabinetFolder(id, folder);
+    if (useAppStore.getState().selectedCabinetId === id) {
+      useAppStore.getState().setCabinetDir(null);
+    }
     await loadCabinets();
   }, [loadCabinets]);
 

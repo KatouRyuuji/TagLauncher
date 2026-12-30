@@ -95,10 +95,34 @@ impl TuiApp {
     fn launch_selected(&mut self) {
         let Some(item) = self.items.get(self.selected) else { return };
         let id = item.item.id;
-        let name = item.item.name.clone();
-        let conn = self.db.get_conn();
-        self.status = match launch_service::launch_item(&conn, id) {
-            Ok(()) => format!("已启动 #{id} {name}"),
+        let fallback_name = item
+            .item
+            .alias
+            .as_deref()
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or(&item.item.name)
+            .to_string();
+        let res = {
+            let conn = self.db.get_conn();
+            launch_service::launch_item(&conn, id)
+        };
+        // 启动可能触发重定位改名、更新 last_used_at 或标 is_missing=1：无论成败都刷新列表
+        self.refresh();
+        let display_name = self
+            .items
+            .iter()
+            .find(|it| it.item.id == id)
+            .map(|it| {
+                it.item
+                    .alias
+                    .as_deref()
+                    .filter(|a| !a.trim().is_empty())
+                    .unwrap_or(&it.item.name)
+                    .to_string()
+            })
+            .unwrap_or(fallback_name);
+        self.status = match res {
+            Ok(()) => format!("已启动 #{id} {display_name}"),
             Err(e) => format!("启动失败: {e}"),
         };
     }
@@ -106,7 +130,13 @@ impl TuiApp {
     fn toggle_favorite(&mut self) {
         let Some(item) = self.items.get(self.selected) else { return };
         let id = item.item.id;
-        let name = item.item.name.clone();
+        let display_name = item
+            .item
+            .alias
+            .as_deref()
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or(&item.item.name)
+            .to_string();
         let res = {
             let conn = self.db.get_conn();
             crate::services::item_service::toggle_favorite(&conn, id)
@@ -114,7 +144,12 @@ impl TuiApp {
         match res {
             Ok(fav) => {
                 self.refresh();
-                self.status = format!("#{} {} {}", id, name, if fav { "已收藏" } else { "已取消收藏" });
+                self.status = format!(
+                    "#{} {} {}",
+                    id,
+                    display_name,
+                    if fav { "已收藏" } else { "已取消收藏" }
+                );
             }
             Err(e) => self.status = format!("收藏操作失败: {e}"),
         }
@@ -278,11 +313,30 @@ fn draw(frame: &mut ratatui::Frame, app: &TuiApp) {
                 }
                 tags.push_str(&t.name);
             }
-            ListItem::new(Line::from(vec![
+            let display = it
+                .item
+                .alias
+                .as_deref()
+                .filter(|a| !a.trim().is_empty())
+                .unwrap_or(&it.item.name);
+            let mut spans = vec![
                 Span::raw(format!("{} #{:<5} {:<7} ", fav, it.item.id, it.item.item_type)),
-                Span::styled(&it.item.name, Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(format!("  {tags}"), Style::default().fg(Color::DarkGray)),
-            ]))
+                Span::styled(
+                    display,
+                    if it.item.is_missing {
+                        Style::default().fg(Color::Yellow)
+                    } else {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    },
+                ),
+            ];
+            if it.item.is_missing {
+                spans.push(Span::styled(" [失效]", Style::default().fg(Color::Yellow)));
+            }
+            if !tags.is_empty() {
+                spans.push(Span::styled(format!("  {tags}"), Style::default().fg(Color::DarkGray)));
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
     let title = if app.total > app.items.len() {

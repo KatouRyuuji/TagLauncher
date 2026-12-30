@@ -1,7 +1,7 @@
 use crate::db::Database;
 use crate::services::search_index::SearchIndex;
 use crate::services::{asset_scope, launch_service, object_preview_service, synonym_service};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 // 各命令均做同步文件 IO（目录枚举/音频解析），用 (async) 放到工作线程避免冻结 UI；
 // 函数体全同步（无 await）。直接走只读连接 + SearchIndex 无锁内存快照做零分配路径归属核对，
@@ -13,9 +13,10 @@ pub fn get_object_file_info(
     db: State<Database>,
     index: State<SearchIndex>,
     path: String,
+    item_id: Option<i64>,
 ) -> Result<object_preview_service::ObjectFileInfo, String> {
-    allow_preview(&app, &db, &index, &path)?;
-    object_preview_service::get_object_file_info(&path)
+    let resolved = resolve_and_allow_preview(&app, &db, &index, &path, item_id)?;
+    object_preview_service::get_object_file_info(&resolved)
 }
 
 #[tauri::command(async)]
@@ -24,9 +25,10 @@ pub fn list_object_directory(
     db: State<Database>,
     index: State<SearchIndex>,
     path: String,
+    item_id: Option<i64>,
 ) -> Result<Vec<object_preview_service::ObjectDirectoryEntry>, String> {
-    allow_preview(&app, &db, &index, &path)?;
-    object_preview_service::list_object_directory(&path)
+    let resolved = resolve_and_allow_preview(&app, &db, &index, &path, item_id)?;
+    object_preview_service::list_object_directory(&resolved)
 }
 
 #[tauri::command(async)]
@@ -35,9 +37,10 @@ pub fn get_audio_preview(
     db: State<Database>,
     index: State<SearchIndex>,
     path: String,
+    item_id: Option<i64>,
 ) -> Result<object_preview_service::AudioPreviewInfo, String> {
-    allow_preview(&app, &db, &index, &path)?;
-    object_preview_service::get_audio_preview(&path)
+    let resolved = resolve_and_allow_preview(&app, &db, &index, &path, item_id)?;
+    object_preview_service::get_audio_preview(&resolved)
 }
 
 /// 用系统关联程序打开库内文件夹对象之下的文件或子目录（预览下钻时的「打开」）。
@@ -59,37 +62,133 @@ fn assert_registered_preview_path(
     registered_preview_owner(db, index, path).map(|_| ())
 }
 
-/// 核对路径属于库内对象，返回所属对象的路径（等于该对象，或在该文件夹对象之下）
+/// 核对路径属于库内有效对象，返回所属对象的路径（等于该对象，或在该文件夹对象之下）。
+/// 若目标落在文件夹对象之下且路径或其子段包含符号链接/NTFS 目录联接，拒绝越界预览/打开。
 fn registered_preview_owner(
     db: &Database,
     index: &SearchIndex,
     path: &str,
 ) -> Result<String, String> {
-    let trimmed = path.trim();
+    let trimmed = crate::services::item_service::normalize_user_path(path);
     if trimmed.is_empty() {
         return Err("路径不能为空".to_string());
     }
-    if has_relative_segment(trimmed) {
+    if has_relative_segment(&trimmed) {
         return Err("只能预览库内已登记对象及其子路径".to_string());
     }
-    let owner = index.registered_preview_owner_db(
-        db,
-        trimmed,
-        &synonym_service::read_synonyms_standalone,
-    )?;
-    owner.ok_or_else(|| "只能预览库内已登记对象及其子路径".to_string())
+    let owner = index
+        .registered_preview_owner_db(db, &trimmed, &synonym_service::read_synonyms_standalone)?
+        .ok_or_else(|| "只能预览库内已登记对象及其子路径".to_string())?;
+    // 当目标位于已登记文件夹之下（非对象本身）时，校验目标及其中间目录不含符号链接/NTFS 目录联接
+    if !paths_equal(&owner, &trimmed) && has_symlink_or_junction_between(&owner, &trimmed) {
+        return Err("只能预览库内已登记对象及其子路径".to_string());
+    }
+    Ok(owner)
 }
 
-/// 核对并放行所属对象的 asset 范围（已放行的集合去重，重复调用不再编译 glob）
-fn allow_preview(
+fn has_symlink_or_junction_between(owner: &str, target: &str) -> bool {
+    let owner_norm = crate::services::item_service::normalize_user_path(owner);
+    let mut cur = std::path::PathBuf::from(target);
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if crate::services::file_identity::is_symlink_or_junction(&cur, &meta) {
+                return true;
+            }
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        let parent_str = parent.to_string_lossy();
+        if paths_equal(&owner_norm, &parent_str) || parent == cur {
+            break;
+        }
+        cur = parent.to_path_buf();
+    }
+    false
+}
+
+/// 核对并放行所属对象的 asset 范围；携带 `item_id` 且传入路径等于该对象当前库路径但文件已同盘移动时，
+/// 复用 `item_service::resolve_path_db` 按路径优先/File ID 重定位到当前真实路径再放行。
+/// 注意：绝不吞掉符号链接越界或非本对象路径的鉴权拒绝错误。
+fn resolve_and_allow_preview(
     app: &AppHandle,
     db: &Database,
     index: &SearchIndex,
     path: &str,
-) -> Result<(), String> {
-    let owner = registered_preview_owner(db, index, path)?;
-    asset_scope::allow_item_visual(app, &owner, false, None);
-    Ok(())
+    item_id: Option<i64>,
+) -> Result<String, String> {
+    let trimmed = crate::services::item_service::normalize_user_path(path);
+    if trimmed.is_empty() {
+        return Err("路径不能为空".to_string());
+    }
+    if has_relative_segment(&trimmed) {
+        return Err("只能预览库内已登记对象及其子路径".to_string());
+    }
+    match registered_preview_owner(db, index, &trimmed) {
+        Ok(owner) => {
+            if crate::services::item_service::path_presence(&trimmed)
+                != crate::services::item_service::PathPresence::Absent
+            {
+                asset_scope::allow_item_visual(app, &owner, false, None);
+                return Ok(trimmed);
+            }
+            // 当请求的已消失路径等于对象自身（或库内记录该 item_id 的路径）时，尝试按 File ID 同盘重定位
+            if let Some(id) = item_id {
+                let matches_item = paths_equal(&owner, &trimmed)
+                    || db
+                        .query_conn()
+                        .ok()
+                        .and_then(|ro| {
+                            ro.conn()
+                                .query_row("SELECT path FROM items WHERE id = ?1", [id], |r| {
+                                    r.get::<_, String>(0)
+                                })
+                                .ok()
+                        })
+                        .is_some_and(|p| paths_equal(&p, &trimmed));
+                if matches_item {
+                    let resolved = crate::services::item_service::resolve_path_db(db, id)?;
+                    if resolved.watch_affected {
+                        if let Some(hub) = app.try_state::<crate::services::watch_runtime::FolderWatchHub>() {
+                            hub.reload(app);
+                        }
+                    }
+                    asset_scope::allow_item_visual(app, &resolved.path, false, None);
+                    return Ok(resolved.path);
+                }
+            }
+            asset_scope::allow_item_visual(app, &owner, false, None);
+            Ok(trimmed)
+        }
+        Err(err) => {
+            // 仅当调用方提供了 item_id 且该对象库内记录路径与请求路径一致（例如对象已标 is_missing 或刚被外部重定位）时，
+            // 允许走 resolve_path_db 尝试恢复；其他情况（含符号链接越界、未登记路径）直接返回原鉴权错误。
+            if let Some(id) = item_id {
+                let stored_path: Option<String> = db
+                    .query_conn()
+                    .ok()
+                    .and_then(|ro| {
+                        ro.conn()
+                            .query_row("SELECT path FROM items WHERE id = ?1", [id], |r| r.get(0))
+                            .ok()
+                    });
+                if stored_path
+                    .as_deref()
+                    .is_some_and(|p| paths_equal(p, &trimmed))
+                {
+                    let resolved = crate::services::item_service::resolve_path_db(db, id)?;
+                    if resolved.watch_affected {
+                        if let Some(hub) = app.try_state::<crate::services::watch_runtime::FolderWatchHub>() {
+                            hub.reload(app);
+                        }
+                    }
+                    asset_scope::allow_item_visual(app, &resolved.path, false, None);
+                    return Ok(resolved.path);
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 /// 路径必须等于某条库记录，或落在已登记文件夹对象之下；含相对段的路径一律拒绝，
@@ -132,8 +231,8 @@ pub(crate) fn has_relative_segment(path: &str) -> bool {
 }
 
 #[inline]
-fn trim_path_bytes(path: &str) -> &[u8] {
-    path.trim().trim_end_matches(['\\', '/']).as_bytes()
+fn strip_verbatim_bytes(path: &str) -> String {
+    crate::services::item_service::normalize_user_path(path)
 }
 
 #[inline]
@@ -145,10 +244,12 @@ fn norm_path_byte(b: u8) -> u8 {
     }
 }
 
-/// 零堆分配路径相等判定（斜杠不敏感、ASCII 大小写不敏感、忽略尾部斜杠）
+/// 零堆分配路径相等判定（斜杠不敏感、ASCII 大小写不敏感、忽略尾部斜杠、剥离 `\\?\` 前缀）
 pub(crate) fn paths_equal(left: &str, right: &str) -> bool {
-    let lb = trim_path_bytes(left);
-    let rb = trim_path_bytes(right);
+    let l = strip_verbatim_bytes(left);
+    let r = strip_verbatim_bytes(right);
+    let lb = l.trim_end_matches(['\\', '/']).as_bytes();
+    let rb = r.trim_end_matches(['\\', '/']).as_bytes();
     if lb.len() != rb.len() {
         return false;
     }
@@ -162,8 +263,10 @@ pub(crate) fn paths_equal(left: &str, right: &str) -> bool {
 
 /// 零堆分配目录子路径判定：先做 O(1) 长度与分隔符边界剪枝，通过后再逐字节核对前缀
 pub(crate) fn is_under_dir(dir: &str, path: &str) -> bool {
-    let db = trim_path_bytes(dir);
-    let pb = trim_path_bytes(path);
+    let d = strip_verbatim_bytes(dir);
+    let p = strip_verbatim_bytes(path);
+    let db = d.trim_end_matches(['\\', '/']).as_bytes();
+    let pb = p.trim_end_matches(['\\', '/']).as_bytes();
     if db.is_empty() || pb.len() <= db.len() {
         return false;
     }

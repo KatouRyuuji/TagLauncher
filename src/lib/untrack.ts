@@ -37,11 +37,14 @@ export interface UntrackPlan {
 
 export function planUntrack(
   targetIds: number[],
-  items: Array<{ id: number; path: string; type: string }>,
+  items: Array<{ id: number; path: string; type: string; is_missing?: boolean }>,
   roots: string[],
 ): UntrackPlan {
   const targets = new Set(targetIds);
-  const untracked = items.filter((item) => targets.has(item.id) && roots.some((root) => isUnderDir(item.path, root)));
+  // 磁盘已不存在的失效项清理时不写入忽略名单（与后端 ignore_removed_items 同口径）
+  const untracked = items.filter(
+    (item) => targets.has(item.id) && !item.is_missing && roots.some((root) => isUnderDir(item.path, root)),
+  );
   const folders = untracked.filter((item) => item.type === "folder").map((item) => item.path);
   const extraIds = folders.length === 0
     ? []

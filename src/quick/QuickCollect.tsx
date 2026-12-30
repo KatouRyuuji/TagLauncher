@@ -64,7 +64,9 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [forgotten, setForgotten] = useState(false);
+  const [initializedSessionId, setInitializedSessionId] = useState<number | null>(null);
   const autoTried = useRef<number | null>(null);
+  const runningRef = useRef(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const filterRef = useRef<HTMLInputElement>(null);
   const tagListRef = useRef<HTMLUListElement>(null);
@@ -90,6 +92,8 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
   }, [onClose]);
 
   const execute = useCallback(async (choice: CollectChoice, auto: boolean, rememberIt: boolean) => {
+    if (runningRef.current) return;
+    runningRef.current = true;
     const paths = [...sessionRef.current.paths];
     setStep("running");
     setError(null);
@@ -121,6 +125,7 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
         if (mountedRef.current) finish(paths.length);
       }, auto ? AUTO_DONE_MS : DONE_MS);
     } catch (e) {
+      runningRef.current = false;
       if (!mountedRef.current) return;
       setError(`收纳失败：${errorText(e)}`);
       setStep("choose");
@@ -147,12 +152,18 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
         setTags(t);
         setCabinets(c);
         setFolders(cls.folders);
+        setInitializedSessionId(session.id);
         if (autoTried.current === session.id) return;
         autoTried.current = session.id;
         const choice = usablePreference(pref, t, c);
         if (choice && session.paths.length > 0) void execute(choice, true, false);
       })
-      .catch((e: unknown) => { if (!disposed) setError(`读取失败：${errorText(e)}`); });
+      .catch((e: unknown) => {
+        if (!disposed) {
+          setInitializedSessionId(session.id);
+          setError(`读取失败：${errorText(e)}`);
+        }
+      });
     return () => { disposed = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session.id, session.paths.length, execute]);
@@ -209,7 +220,7 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
       else if (step === "choose") cancel();
       return;
     }
-    if (step === "choose" && session.paths.length > 0 && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    if (initialized && step === "choose" && session.paths.length > 0 && !event.ctrlKey && !event.altKey && !event.metaKey) {
       const k = event.key.toLowerCase();
       if (k === "t") { event.preventDefault(); setIndex(0); setStep("tag"); }
       else if (k === "c") { event.preventDefault(); setIndex(0); setStep("cabinet"); }
@@ -221,21 +232,24 @@ export function QuickCollect({ session, onClose }: { session: CollectSession; on
     if (isImeKeyboardEvent(event)) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      setIndex((i) => stepIndex(renderedTags.length, Math.min(i, renderedTags.length - 1), event.key === "ArrowDown" ? 1 : -1));
+      if (renderedTags.length === 0) return;
+      setIndex((i) => stepIndex(renderedTags.length, Math.max(0, Math.min(i, renderedTags.length - 1)), event.key === "ArrowDown" ? 1 : -1));
     } else if (event.key === "Enter") {
       event.preventDefault();
       if (event.ctrlKey || event.metaKey) runTag();
       else {
-        const tag = renderedTags[Math.min(index, renderedTags.length - 1)];
+        if (renderedTags.length === 0) return;
+        const tag = renderedTags[Math.max(0, Math.min(index, renderedTags.length - 1))];
         if (tag) togglePick(tag.id);
       }
     }
   };
 
+  const initialized = initializedSessionId === session.id;
   const count = session.paths.length;
   const hasFolders = (folders?.length ?? 0) > 0;
   const folderSet = useMemo(() => new Set(folders ?? []), [folders]);
-  const busy = step === "running" || step === "done";
+  const busy = !initialized || step === "running" || step === "done";
   const showFooter = Boolean(error || outcome || step === "running");
 
   return (

@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { isScanCancelled, isScanTimedOut, scanErrorMessage, useRelocateScan } from "../lib/relocateScan";
 import { pickRelocateRoots } from "../lib/importDialogs";
+import { notifyIgnoredPathsChanged } from "../lib/untrack";
 import { LoaderCircle, TriangleAlert, ZoomIn, ZoomOut } from "lucide-react";
 import { useAppStore } from "../stores/appStore";
 import { useSearch } from "../hooks/useSearch";
+import { FOLDER_WATCH_CHANGED_EVENT } from "../hooks/useItems";
 import * as db from "../lib/db";
 import {
   CARD_SIZE_SCALE_RANGE,
@@ -19,6 +21,7 @@ export function StatusBar({
   missingItems,
   onRelocateMissing,
   onConfirmRelocations,
+  onRebindMissing,
   onRemoveMissing,
 }: {
   /** 失效对象总数（来自 library_stats，不需取齐对象） */
@@ -27,7 +30,8 @@ export function StatusBar({
   missingItems: ItemWithTags[];
   onRelocateMissing: (roots?: string[]) => Promise<db.RelocateScanResult>;
   onConfirmRelocations: (choices: db.RelocateChoice[]) => Promise<number>;
-  onRemoveMissing: (ids: number[]) => Promise<void>;
+  onRebindMissing?: (item: ItemWithTags) => Promise<void>;
+  onRemoveMissing: (ids: number[]) => Promise<unknown>;
 }) {
   const { searchQuery, inputValue } = useSearch();
   const reviewOpen = useAppStore((state) => state.missingReviewOpen);
@@ -49,6 +53,7 @@ export function StatusBar({
   const [relocateNote, setRelocateNote] = useState<{ kind: "info" | "warning"; text: string } | null>(null);
   const scan = useRelocateScan();
   const [watchCount, setWatchCount] = useState(0);
+  const prevReviewOpenRef = useRef(reviewOpen);
 
   useEffect(() => {
     let alive = true;
@@ -80,21 +85,46 @@ export function StatusBar({
         startPolling();
       }
     };
+    const onWatchChanged = () => {
+      if (!document.hidden) load();
+    };
     syncVisibility();
     document.addEventListener("visibilitychange", syncVisibility);
+    window.addEventListener(FOLDER_WATCH_CHANGED_EVENT, onWatchChanged);
     return () => {
       alive = false;
       stopPolling();
       document.removeEventListener("visibilitychange", syncVisibility);
+      window.removeEventListener(FOLDER_WATCH_CHANGED_EVENT, onWatchChanged);
     };
   }, []);
 
+  // 瞬态状态提示（「列表已是最新」「已显示备注」「没有名称匹配…」等）4 秒后自动消退，进行中提示保留至完成
   useEffect(() => {
+    if (!activityNotice) return;
+    if (activityNotice.startsWith("正在打开") || activityNotice === "正在刷新") return;
+    const timer = window.setTimeout(() => {
+      if (useAppStore.getState().activityNotice === activityNotice) {
+        useAppStore.getState().setActivityNotice(null);
+      }
+    }, 4000);
+    return () => window.clearTimeout(timer);
+  }, [activityNotice]);
+
+  useEffect(() => {
+    const wasOpen = prevReviewOpenRef.current;
+    prevReviewOpenRef.current = reviewOpen;
+    if (missingCount === 0 && relocateCandidates.length > 0) {
+      removeRelocateCandidates(relocateCandidates.map((c) => c.id));
+    }
     if (reviewOpen && missingCount === 0) {
-      showToast("当前没有失效项目", "info");
+      // 仅在“无失效项时主动打开弹窗”提示；弹窗打开期间用户把最后一项修好/移除时静默关闭，避免压过成功提示
+      if (!wasOpen) {
+        showToast("当前没有失效项目", "info");
+      }
       setReviewOpen(false);
     }
-  }, [missingCount, reviewOpen, setReviewOpen]);
+  }, [missingCount, reviewOpen, setReviewOpen, relocateCandidates, removeRelocateCandidates]);
 
   useEffect(() => {
     if (!reviewOpen) {
@@ -142,6 +172,11 @@ export function StatusBar({
       removeRelocateCandidates(choices.map((choice) => choice.id));
     }
     return recovered;
+  };
+
+  const handleRemoveMissing = async (ids: number[]) => {
+    await onRemoveMissing(ids);
+    notifyIgnoredPathsChanged();
   };
 
   const searchPending = inputValue !== searchQuery;
@@ -204,6 +239,17 @@ export function StatusBar({
           >
             {`正在监视 ${watchCount} 个文件夹`}
           </span>
+        )}
+        {scan !== null && (
+          <button
+            type="button"
+            onClick={() => setReviewOpen(true)}
+            className="inline-flex h-6 min-h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--line-hairline)] bg-[var(--bg-surface)] px-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            title="正在扫描找回失效对象，点击查看进度或停止扫描"
+          >
+            <LoaderCircle className="h-3 w-3 animate-spin" strokeWidth={2} aria-hidden="true" />
+            正在找回扫描…
+          </button>
         )}
         {missingCount > 0 && (
           <button
@@ -316,10 +362,11 @@ export function StatusBar({
       onRelocate={handleRelocate}
       onConfirmRelocations={handleConfirmRelocations}
       onPickRelocateRoots={pickRelocateRoots}
+      onRebind={onRebindMissing}
       scanProgress={scan}
       relocateNote={relocateNote}
       onStopScan={handleStopScan}
-      onRemove={onRemoveMissing}
+      onRemove={handleRemoveMissing}
     />
     </>
   );

@@ -51,16 +51,17 @@ pub struct DataChanged {
 }
 
 /// 两个 data_version 的观测器（纯逻辑，便于单测）。
+/// `read` 同时记录 `(read_epoch, data_version)`，防止 `close_readers()` 重建只读连接后 `data_version` 重置为 1 漏检。
 #[derive(Debug, Default)]
 pub struct VersionTracker {
     write: Option<i64>,
-    read: Option<i64>,
+    read: Option<(u64, i64)>,
 }
 
 impl VersionTracker {
     /// `write` 为 None 表示写连接正忙（本轮无法区分来源）：不更新基线，下轮再判。
     /// 首次观测只建立基线。外部与本应用同一轮都有提交时按外部处理（全量重载覆盖两者）。
-    pub fn observe(&mut self, write: Option<i64>, read: i64) -> Option<ChangeOrigin> {
+    pub fn observe(&mut self, write: Option<i64>, read: (u64, i64)) -> Option<ChangeOrigin> {
         let write = write?;
         let (prev_w, prev_r) = (self.write, self.read);
         self.write = Some(write);
@@ -132,7 +133,7 @@ pub fn check_once(app: &AppHandle, tracker: &mut VersionTracker) -> Option<Chang
         return None;
     }
     let db = app.try_state::<Database>()?;
-    let read = match db.read_data_version() {
+    let read = match db.read_data_version_epoch() {
         Ok(v) => v,
         Err(e) => {
             // 只记一次，避免每 100ms 刷屏
@@ -155,6 +156,7 @@ pub fn check_once(app: &AppHandle, tracker: &mut VersionTracker) -> Option<Chang
         }
     }
     let _ = app.emit(DATA_CHANGED_EVENT, payload);
+    crate::pin::refresh_peek_if_collapsed(app);
     Some(origin)
 }
 
@@ -206,34 +208,39 @@ mod tests {
     #[test]
     fn first_observation_is_baseline_only() {
         let mut t = VersionTracker::default();
-        assert_eq!(t.observe(Some(1), 1), None);
-        assert_eq!(t.observe(Some(1), 1), None, "无变化不广播");
+        assert_eq!(t.observe(Some(1), (1, 1)), None);
+        assert_eq!(t.observe(Some(1), (1, 1)), None, "无变化不广播");
     }
 
     #[test]
     fn own_commit_is_app_and_external_commit_is_external() {
         let mut t = VersionTracker::default();
-        t.observe(Some(1), 1);
+        t.observe(Some(1), (1, 1));
         assert_eq!(
-            t.observe(Some(1), 2),
+            t.observe(Some(1), (1, 2)),
             Some(ChangeOrigin::App),
             "只读连接变、写连接不变 = 本应用写入"
         );
         assert_eq!(
-            t.observe(Some(2), 3),
+            t.observe(Some(2), (1, 3)),
             Some(ChangeOrigin::External),
             "写连接变 = 外部进程写入"
         );
-        assert_eq!(t.observe(Some(2), 3), None);
+        assert_eq!(t.observe(Some(2), (1, 3)), None);
+        assert_eq!(
+            t.observe(Some(2), (2, 1)),
+            Some(ChangeOrigin::App),
+            "read_epoch 递增即使 data_version 重置为 1 也不漏检"
+        );
     }
 
     #[test]
     fn busy_write_connection_defers_without_losing_change() {
         let mut t = VersionTracker::default();
-        t.observe(Some(1), 1);
-        assert_eq!(t.observe(None, 2), None, "写连接忙：本轮不判");
+        t.observe(Some(1), (1, 1));
+        assert_eq!(t.observe(None, (1, 2)), None, "写连接忙：本轮不判");
         assert_eq!(
-            t.observe(Some(2), 2),
+            t.observe(Some(2), (1, 2)),
             Some(ChangeOrigin::External),
             "下一轮仍能发现外部写入"
         );
@@ -264,7 +271,10 @@ mod tests {
         let db = Database::new(&path).unwrap();
         let mut t = VersionTracker::default();
         let probe = |t: &mut VersionTracker| {
-            t.observe(db.try_write_data_version(), db.read_data_version().unwrap())
+            t.observe(
+                db.try_write_data_version(),
+                db.read_data_version_epoch().unwrap(),
+            )
         };
         assert_eq!(probe(&mut t), None);
         db.get_conn()

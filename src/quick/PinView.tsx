@@ -40,6 +40,8 @@ export function PinView({ view }: { view: PinViewState }) {
 
   useEffect(() => {
     selectionSourceRef.current = "keyboard";
+    setFilter("");
+    setError(null);
     setSelected(0);
   }, [sourceKey]);
 
@@ -119,7 +121,10 @@ export function PinView({ view }: { view: PinViewState }) {
     };
   }, [isDrawer, drawer]);
   useEffect(() => clearTimers, []);
-  useEffect(() => clearTimers(), [collapsed]);
+  useEffect(() => {
+    clearTimers();
+    setError(null);
+  }, [collapsed]);
 
   useEffect(() => {
     if (!isDrawer || collapsed) return;
@@ -143,7 +148,7 @@ export function PinView({ view }: { view: PinViewState }) {
   const items = data?.items ?? EMPTY_PIN_ITEMS;
   // 缓存过滤结果：鼠标在列表项间移动触发 setSelected 时不再重复扫描匹配整份钉住列表
   const shown = useMemo(() => filterPinItems(items, filter), [items, filter]);
-  const current = shown[Math.min(selected, shown.length - 1)] ?? null;
+  const current = shown.length > 0 ? shown[Math.max(0, Math.min(selected, shown.length - 1))] ?? null : null;
 
   useEffect(() => {
     if (selectionSourceRef.current !== "keyboard") return;
@@ -151,12 +156,14 @@ export function PinView({ view }: { view: PinViewState }) {
   }, [selected, filter]);
 
   const open = useCallback(async (id: number) => {
+    setError(null);
     try {
       await db.launchItem(id);
-      announceWindowWrite({ source: "quick", itemIds: [id], tagsChanged: false });
       if (isDrawer) void db.pinCollapse().catch(() => {});
     } catch (e) {
       setError(`打开失败：${errorText(e)}`);
+    } finally {
+      announceWindowWrite({ source: "quick", itemIds: [id], tagsChanged: false });
     }
   }, [isDrawer]);
 
@@ -177,8 +184,9 @@ export function PinView({ view }: { view: PinViewState }) {
     }
     if (action === "up" || action === "down") {
       event.preventDefault();
+      if (shown.length === 0) return;
       selectionSourceRef.current = "keyboard";
-      setSelected((i) => stepIndex(shown.length, Math.min(i, shown.length - 1), action === "down" ? 1 : -1));
+      setSelected((i) => stepIndex(shown.length, Math.max(0, Math.min(i, shown.length - 1)), action === "down" ? 1 : -1));
       return;
     }
     if (!current) return;
@@ -187,7 +195,13 @@ export function PinView({ view }: { view: PinViewState }) {
       void open(current.id);
     } else if (action === "reveal") {
       event.preventDefault();
-      void db.openInExplorerById(current.id).catch((e: unknown) => setError(`显示位置失败：${errorText(e)}`));
+      setError(null);
+      const id = current.id;
+      void db.openInExplorerById(id)
+        .catch((e: unknown) => setError(`显示位置失败：${errorText(e)}`))
+        .finally(() => {
+          announceWindowWrite({ source: "quick", itemIds: [id], tagsChanged: false });
+        });
     }
   };
 
@@ -262,6 +276,11 @@ export function PinView({ view }: { view: PinViewState }) {
                 data-item-id={item.id}
                 className={`quick-row pin-row${item.is_missing ? " quick-missing" : ""}`}
                 title={item.path}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  selectionSourceRef.current = "mouse";
+                  setSelected((prev) => (prev === i ? prev : i));
+                }}
                 onMouseEnter={() => {
                   selectionSourceRef.current = "mouse";
                   setSelected((prev) => (prev === i ? prev : i));

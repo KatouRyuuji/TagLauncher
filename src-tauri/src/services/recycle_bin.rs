@@ -644,9 +644,9 @@ fn query_recycle_max_bytes(path: &Path) -> Result<i64, String> {
 
 #[cfg(windows)]
 fn strip_windows_verbatim_prefix(path: &Path) -> std::path::PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        return std::path::PathBuf::from(format!(r"\\{rest}"));
+    let raw = path.to_string_lossy().replace('/', "\\");
+    if raw.len() >= 8 && raw.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{}", &raw[8..]));
     }
     // 仅剥离驱动器 verbatim 前缀（\\?\C:\...），保留卷 GUID 路径（\\?\Volume{...}\...）以免破坏根前缀。
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
@@ -655,7 +655,7 @@ fn strip_windows_verbatim_prefix(path: &Path) -> std::path::PathBuf {
             return std::path::PathBuf::from(rest);
         }
     }
-    path.to_path_buf()
+    std::path::PathBuf::from(raw)
 }
 
 #[cfg(windows)]

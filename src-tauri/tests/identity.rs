@@ -301,3 +301,449 @@ fn relocate_updates_fs_times_from_new_path() {
     assert_eq!(after.fs_modified_at, Some(1_500_000_000));
     assert_eq!((after.fs_created_at, after.fs_modified_at), disk_times(&renamed));
 }
+
+/// 回归 #78：应用原地更新（删旧建新 / 原子替换）导致 NTFS file_id 变化但路径不变。
+/// 启动解析、后台对账、批量复制与重新拖入均应自动自愈新 file_id，不报「对象已丢失」也不造重复行。
+#[test]
+fn in_place_app_update_heals_identity_across_launch_reconcile_copy_and_readd() {
+    let t = common::temp_db();
+    let exe_path = common::write_file(&t.dir, "MyApp.exe", b"version-1-binary-payload");
+    let Some(id_v1) = file_identity::get_identity(&exe_path) else {
+        eprintln!("skip: 临时目录文件系统不支持文件ID");
+        return;
+    };
+    let conn = t.db.get_conn();
+    let item = item_service::add_item(&conn, &exe_path).expect("add v1");
+    item_service::set_item_note(&conn, item.id, "常用启动器").expect("note");
+
+    // 模拟更新器原子替换：写临时文件再删除旧文件后改名覆盖，强制产生新 file_id
+    let replace_in_place = |payload: &[u8]| {
+        let tmp = t.dir.join("MyApp.exe.new");
+        std::fs::write(&tmp, payload).unwrap();
+        std::fs::remove_file(&exe_path).unwrap();
+        std::fs::rename(&tmp, &exe_path).unwrap();
+    };
+
+    // ① 启动前被更新：resolve_current_path 应命中原路径并自愈 file_id
+    replace_in_place(b"version-2-binary-payload-updated");
+    let id_v2 = file_identity::get_identity(&exe_path).unwrap();
+    // 即使某些文件系统恰巧复用 file_id，也手动写一个不同的旧 file_id 保证必走自愈分支
+    if id_v2 == id_v1 {
+        conn.execute("UPDATE items SET file_id = 'ffffffffffffffff' WHERE id = ?1", [item.id]).unwrap();
+    }
+    let resolved = item_service::resolve_current_path(&conn, item.id).expect("更新后启动定位应自愈成功");
+    assert_eq!(resolved.to_lowercase(), exe_path.to_lowercase());
+    let stored_fid_v2: String = conn
+        .query_row("SELECT file_id FROM items WHERE id = ?1", [item.id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored_fid_v2, id_v2.file_id_hex(), "启动自愈后库内 file_id 应更新到 v2");
+
+    // ② 对账发现原地更新：reconcile 应自动愈合 file_id 与内容签名
+    replace_in_place(b"version-3-longer-binary-payload-for-reconcile");
+    let id_v3 = file_identity::get_identity(&exe_path).unwrap();
+    if id_v3 == id_v2 {
+        conn.execute("UPDATE items SET file_id = 'eeeeeeeeeeeeeeee' WHERE id = ?1", [item.id]).unwrap();
+    }
+    item_service::reconcile_items(&conn).expect("reconcile heal");
+    let (stored_fid_v3, sig_size_v3, missing_v3): (String, Option<i64>, i64) = conn
+        .query_row(
+            "SELECT file_id, sig_size, is_missing FROM items WHERE id = ?1",
+            [item.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(stored_fid_v3, id_v3.file_id_hex(), "对账应自愈到 v3 file_id");
+    assert_eq!(sig_size_v3, Some(b"version-3-longer-binary-payload-for-reconcile".len() as i64));
+    assert_eq!(missing_v3, 0);
+
+    // ③ 再次拖入原地更新后的同路径文件：应归并并自愈原记录，不产生重复行
+    replace_in_place(b"version-4-readd-payload");
+    let id_v4 = file_identity::get_identity(&exe_path).unwrap();
+    if id_v4 == id_v3 {
+        conn.execute("UPDATE items SET file_id = 'dddddddddddddddd' WHERE id = ?1", [item.id]).unwrap();
+    }
+    let readded = item_service::add_item(&conn, &exe_path).expect("readd v4");
+    assert_eq!(readded.id, item.id, "原地更新后重拖应合并到原记录而非新建重复项");
+    assert_eq!(readded.note.as_deref(), Some("常用启动器"), "原备注应保留");
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
+    assert_eq!(total, 1);
+
+    // ④ 批量复制路径解析：原地更新后也应成功返回并自愈
+    drop(conn);
+    replace_in_place(b"version-5-copy-payload");
+    let id_v5 = file_identity::get_identity(&exe_path).unwrap();
+    {
+        let conn = t.db.get_conn();
+        if id_v5 == id_v4 {
+            conn.execute("UPDATE items SET file_id = 'cccccccccccccccc' WHERE id = ?1", [item.id]).unwrap();
+        }
+    }
+    let (paths, missing_cnt) = item_service::resolve_existing_paths_batch(&t.db, &[item.id]).expect("batch resolve");
+    assert_eq!(missing_cnt, 0);
+    assert_eq!(paths.len(), 1);
+    let conn = t.db.get_conn();
+    let stored_fid_v5: String = conn
+        .query_row("SELECT file_id FROM items WHERE id = ?1", [item.id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored_fid_v5, id_v5.file_id_hex(), "复制解析后 file_id 应自愈到 v5");
+}
+
+/// 回归 #78（回滚型更新器 / Scoop current）：更新器保留旧版 `.old` 在磁盘上并放入新版同路径文件时，
+/// 路径优先 + 身份自愈必须继续打开原路径的新版，绝不把启动项劫持到 `.old`。
+#[test]
+fn rollback_updater_stays_on_fixed_path_and_heals_instead_of_chasing_old_backup() {
+    let t = common::temp_db();
+    let exe_path = common::write_file(&t.dir, "Tool.exe", b"old-v1-bytes");
+    if file_identity::get_identity(&exe_path).is_none() {
+        eprintln!("skip: 临时目录文件系统不支持文件ID");
+        return;
+    }
+    let conn = t.db.get_conn();
+    let item = item_service::add_item(&conn, &exe_path).expect("add");
+
+    // 模拟更新器：把旧 Tool.exe 改名为 Tool.exe.old（保留在盘上），在原路径写入新 Tool.exe
+    let old_backup = t.dir.join("Tool.exe.old");
+    std::fs::rename(&exe_path, &old_backup).expect("backup old exe");
+    std::fs::write(&exe_path, b"new-v2-bytes-longer").expect("write new exe");
+    let new_id = file_identity::get_identity(&exe_path).unwrap();
+
+    let resolved = item_service::resolve_current_path(&conn, item.id).expect("resolve new exe");
+    assert!(resolved.to_lowercase().ends_with("tool.exe"), "不得被劫持到 Tool.exe.old：{resolved}");
+    let stored_fid: String = conn
+        .query_row("SELECT file_id FROM items WHERE id = ?1", [item.id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored_fid, new_id.file_id_hex(), "应自愈为新版 Tool.exe 的 file_id");
+}
+
+/// 两个均已入库的对象在外部互换文件名时，不得把对方的 file_id 抢占过来，而应按各自原 file_id 定位。
+#[test]
+fn external_swap_of_two_tracked_items_does_not_steal_other_identity() {
+    let t = common::temp_db();
+    let a_path = common::write_file(&t.dir, "a.exe", b"payload-a");
+    let b_path = common::write_file(&t.dir, "b.exe", b"payload-b-longer");
+    let (Some(id_a), Some(id_b)) = (file_identity::get_identity(&a_path), file_identity::get_identity(&b_path)) else {
+        eprintln!("skip: 临时目录文件系统不支持文件ID");
+        return;
+    };
+    let conn = t.db.get_conn();
+    let item_a = item_service::add_item(&conn, &a_path).expect("add a");
+    let item_b = item_service::add_item(&conn, &b_path).expect("add b");
+
+    // 外部互换 a.exe 与 b.exe
+    let tmp = t.dir.join("swap.tmp");
+    std::fs::rename(&a_path, &tmp).unwrap();
+    std::fs::rename(&b_path, &a_path).unwrap();
+    std::fs::rename(&tmp, &b_path).unwrap();
+
+    let resolved_a = item_service::resolve_current_path(&conn, item_a.id).expect("resolve a after swap");
+    assert!(resolved_a.to_lowercase().ends_with("b.exe"), "a 的原路径已被 b 占用，应按原 ID 追到 b.exe：{resolved_a}");
+    let resolved_b = item_service::resolve_current_path(&conn, item_b.id).expect("resolve b after swap");
+    assert!(resolved_b.to_lowercase().ends_with("a.exe"), "b 应按原 ID 追到 a.exe：{resolved_b}");
+
+    // 各自身份保持不变
+    let fid_a: String = conn.query_row("SELECT file_id FROM items WHERE id = ?1", [item_a.id], |r| r.get(0)).unwrap();
+    let fid_b: String = conn.query_row("SELECT file_id FROM items WHERE id = ?1", [item_b.id], |r| r.get(0)).unwrap();
+    assert_eq!(fid_a, id_a.file_id_hex());
+    assert_eq!(fid_b, id_b.file_id_hex());
+}
+
+/// 手动重新绑定：保留原对象全部元数据；若目标文件已在库中存在重复项，自动合并元数据并删除重复项。
+#[test]
+fn rebind_item_preserves_metadata_and_merges_duplicate_row() {
+    use tag_launcher_lib::services::{cabinet_service, tag_service};
+
+    let t = common::temp_db();
+    let old_path = common::write_file(&t.dir, "app_v1.exe", b"v1-exe");
+    let new_path = common::write_file(&t.dir, "app_v2.exe", b"v2-exe-new-version");
+    let conn = t.db.get_conn();
+
+    let old_item = item_service::add_item(&conn, &old_path).expect("add old");
+    let dup_item = item_service::add_item(&conn, &new_path).expect("add dup");
+
+    let tag_a = tag_service::add_tag(&conn, "工具", "#3b82f6").unwrap();
+    let tag_b = tag_service::add_tag(&conn, "开发", "#10b981").unwrap();
+    tag_service::set_item_tags(&conn, old_item.id, &[tag_a.id]).unwrap();
+    tag_service::set_item_tags(&conn, dup_item.id, &[tag_b.id]).unwrap();
+
+    let cab_1 = cabinet_service::add_cabinet(&conn, "常用", "#6366f1").unwrap();
+    let cab_2 = cabinet_service::add_cabinet(&conn, "工作", "#f59e0b").unwrap();
+    cabinet_service::add_item_to_cabinet(&conn, cab_1.id, old_item.id).unwrap();
+    cabinet_service::add_item_to_cabinet(&conn, cab_2.id, dup_item.id).unwrap();
+
+    item_service::set_item_note(&conn, old_item.id, "旧版备注").unwrap();
+    item_service::set_item_note(&conn, dup_item.id, "新版补充").unwrap();
+    item_service::set_item_alias(&conn, old_item.id, "我的启动器").unwrap();
+    item_service::update_item_icon(&conn, old_item.id, Some("C:\\custom\\icon.png".into())).unwrap();
+    item_service::toggle_favorite(&conn, dup_item.id).unwrap();
+
+    // 删除旧文件并标失效
+    std::fs::remove_file(&old_path).unwrap();
+    item_service::reconcile_items(&conn).unwrap();
+    assert!(item_service::get_item(&conn, old_item.id).unwrap().item.is_missing);
+
+    // 重新绑定 old_item 到 new_path（命中已入库的 dup_item）
+    let res = item_service::rebind_item(&conn, old_item.id, &new_path).expect("rebind & merge");
+    assert_eq!(res.item.item.id, old_item.id);
+    assert_eq!(res.merged_count, 1);
+    assert_eq!(res.merged_ids, vec![dup_item.id]);
+    assert!(!res.item.item.is_missing);
+    assert_eq!(res.item.item.name, "app_v2.exe");
+    assert!(res.item.item.is_favorite, "合并后应保留任一方的收藏状态");
+    assert_eq!(res.item.item.alias.as_deref(), Some("我的启动器"), "原别名应保留");
+    assert_eq!(res.item.item.icon_path.as_deref(), Some("C:\\custom\\icon.png"), "自定义图标应保留");
+    assert_eq!(res.item.item.note.as_deref(), Some("旧版备注\n新版补充"), "双方不同备注应合并保留");
+
+    let tag_names: Vec<String> = res.item.tags.iter().map(|t| t.name.clone()).collect();
+    assert_eq!(tag_names, vec!["工具", "开发"], "标签应并集合并且原标签顺序在前");
+
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
+    assert_eq!(total, 1, "重复项应已删除");
+
+    let cab_ids: Vec<i64> = {
+        let mut s = conn.prepare("SELECT cabinet_id FROM cabinet_items WHERE item_id = ?1 ORDER BY cabinet_id").unwrap();
+        s.query_map([old_item.id], |r| r.get(0)).unwrap().filter_map(Result::ok).collect()
+    };
+    assert_eq!(cab_ids, vec![cab_1.id, cab_2.id], "两个文件柜归属均应保留");
+}
+
+/// 重新绑定拒绝跨大类（文件 ↔ 普通文件夹），且冲突身份回填在 apply_reconcile 中按实际受影响行数计 0。
+#[test]
+fn rebind_rejects_folder_file_mismatch_and_reconcile_counts_actual_writes() {
+    let t = common::temp_db();
+    let file_path = common::write_file(&t.dir, "one.exe", b"bin");
+    let dir_path = t.dir.join("sub_folder");
+    std::fs::create_dir_all(&dir_path).unwrap();
+    let dir_str = dir_path.to_string_lossy().to_string();
+
+    let conn = t.db.get_conn();
+    let f_item = item_service::add_item(&conn, &file_path).unwrap();
+    let d_item = item_service::add_item(&conn, &dir_str).unwrap();
+
+    assert!(item_service::rebind_item(&conn, f_item.id, &dir_str).is_err());
+    assert!(item_service::rebind_item(&conn, d_item.id, &file_path).is_err());
+
+    // 真实硬链接（两条路径在磁盘上共享同一个 NTFS file_id）场景：
+    // ① add_item 不劫持原对象路径，降级为无身份独立行；
+    // ② 对账感知该身份已归属 f_item，不再反复触发虚假刷新风暴（二次对账 applied == 0）。
+    let hardlink_path = t.dir.join("one_hardlink.exe");
+    if std::fs::hard_link(&file_path, &hardlink_path).is_ok() {
+        let link_str = hardlink_path.to_string_lossy().to_string();
+        let link_item = item_service::add_item(&conn, &link_str).expect("add hardlink");
+        assert_ne!(link_item.id, f_item.id, "硬链接不得劫持原记录");
+        assert_eq!(
+            item_service::get_item(&conn, f_item.id).unwrap().item.path.to_lowercase(),
+            file_path.to_lowercase(),
+            "原记录路径不得被硬链接改写"
+        );
+        let link_fid: Option<String> = conn
+            .query_row("SELECT file_id FROM items WHERE id = ?1", [link_item.id], |r| r.get(0))
+            .unwrap();
+        assert!(link_fid.is_none(), "硬链接冲突应降级为无身份独立行");
+
+        // 首遍对账（最多补齐时间戳/签名），第二遍必须彻底收敛为 0 写入（不触发 60s 刷新风暴）
+        let snap1 = item_service::read_reconcile_snapshot(&conn).unwrap();
+        let writes1 = item_service::plan_reconcile(snap1);
+        let _ = item_service::apply_reconcile(&conn, &writes1).unwrap();
+
+        let snap2 = item_service::read_reconcile_snapshot(&conn).unwrap();
+        let writes2 = item_service::plan_reconcile(snap2);
+        let counts2 = item_service::apply_reconcile(&conn, &writes2).unwrap();
+        assert_eq!(counts2.applied, 0, "硬链接/克隆盘冲突无身份行二次对账不得反复触发虚假刷新");
+
+        // 二轮复核 B1：把另一个失效项重新绑定到硬链接路径，不得误删仍在存活的原路径对象 f_item
+        let gone_path = common::write_file(&t.dir, "gone_rebind.exe", b"gone");
+        let gone_item = item_service::add_item(&conn, &gone_path).unwrap();
+        std::fs::remove_file(&gone_path).unwrap();
+        item_service::reconcile_items(&conn).unwrap();
+
+        let rebind_res = item_service::rebind_item(&conn, gone_item.id, &link_str).expect("rebind to hardlink");
+        assert!(item_service::get_item(&conn, f_item.id).is_ok(), "不得误删不同物理路径上的存活硬链接兄弟项");
+        assert_eq!(rebind_res.merged_ids, vec![link_item.id], "仅合并同路径的 link_item，不波及 f_item");
+    }
+}
+
+/// 二轮复核 B2：重新绑定文件夹时同步关联文件柜、迁移忽略名单，并把原路径已消失的子对象迁往新位置保留原标签。
+#[test]
+fn rebind_folder_syncs_cabinet_ignored_and_missing_children() {
+    use tag_launcher_lib::services::{cabinet_service, tag_service, watch_service};
+
+    let t = common::temp_db();
+    let old_dir = t.dir.join("assets_old");
+    let new_dir = t.dir.join("assets_new");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    let old_child = common::write_file(&t.dir, "assets_old/hero.png", b"png-hero");
+    let old_dir_s = old_dir.to_string_lossy().to_string();
+    let new_dir_s = new_dir.to_string_lossy().to_string();
+
+    let (folder_id, child_id, cab_id) = {
+        let conn = t.db.get_conn();
+        let folder = item_service::add_item(&conn, &old_dir_s).unwrap();
+        let child = item_service::add_item(&conn, &old_child).unwrap();
+        let tag = tag_service::add_tag(&conn, "角色原画", "#3b82f6").unwrap();
+        tag_service::set_item_tags(&conn, child.id, &[tag.id]).unwrap();
+        let cab = cabinet_service::add_cabinet(&conn, "素材库", "#10b981").unwrap();
+        cabinet_service::set_cabinet_folder(&conn, cab.id, Some(&old_dir_s)).unwrap();
+        let ignored_child = format!("{old_dir_s}\\skip.tmp");
+        conn.execute(
+            "INSERT INTO ignored_paths (path_key, path) VALUES (?1, ?2)",
+            rusqlite::params![ignored_child.to_lowercase(), ignored_child],
+        )
+        .unwrap();
+        (folder.id, child.id, cab.id)
+    };
+
+    // 模拟跨盘拷贝后旧目录删除：新目录中存在对应文件（新 file_id）
+    std::fs::create_dir_all(&new_dir).unwrap();
+    let new_child = common::write_file(&t.dir, "assets_new/hero.png", b"png-hero");
+    std::fs::remove_dir_all(&old_dir).unwrap();
+
+    let res = item_service::rebind_item_db(&t.db, folder_id, &new_dir_s).expect("rebind folder");
+    assert!(res.watch_affected, "关联柜移动后应标记 watch_affected 触发重载");
+    assert_eq!(
+        res.old_path.replace('/', "\\").to_lowercase(),
+        old_dir_s.replace('/', "\\").to_lowercase(),
+        "rebind 应返回旧路径供前端同步浏览态"
+    );
+
+    let conn = t.db.get_conn();
+    let cabs = cabinet_service::get_cabinets(&conn).unwrap();
+    let cab = cabs.into_iter().find(|c| c.id == cab_id).unwrap();
+    assert_eq!(
+        cab.folder_path.as_deref().map(|s| s.to_lowercase()),
+        Some(new_dir_s.to_lowercase()),
+        "关联文件柜 folder_path 应同步至新目录"
+    );
+
+    let migrated_child = item_service::get_item(&conn, child_id).unwrap();
+    assert!(!migrated_child.item.is_missing);
+    assert_eq!(
+        migrated_child.item.path.replace('/', "\\").to_lowercase(),
+        new_child.replace('/', "\\").to_lowercase(),
+        "原目录下已消失的子项应迁移到新目录"
+    );
+    assert_eq!(
+        migrated_child.tags.iter().map(|tg| tg.name.as_str()).collect::<Vec<_>>(),
+        vec!["角色原画"],
+        "子项原有标签应完整保留"
+    );
+
+    let ignored = watch_service::list_ignored_paths(&conn, None).unwrap();
+    assert_eq!(
+        ignored.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>(),
+        vec![format!("{new_dir_s}\\skip.tmp").to_lowercase()],
+        "原目录下的忽略路径前缀应迁移到新目录"
+    );
+}
+
+/// 二轮复核 B3：同路径上同时存在失效历史行（小 ID）与存活行（大 ID）时，
+/// 原子保存换 file_id 不得让失效行抢占新身份并把存活行打成失效。
+#[test]
+fn reconcile_live_row_not_hijacked_by_missing_duplicate_on_same_path() {
+    let t = common::temp_db();
+    let doc_path = common::write_file(&t.dir, "doc.txt", b"v1");
+    let conn = t.db.get_conn();
+    // 先插入一条同路径的历史失效行（较小 ID）
+    conn.execute(
+        "INSERT INTO items (name, path, type, is_missing) VALUES ('doc.txt', ?1, 'text', 1)",
+        [&doc_path],
+    )
+    .unwrap();
+    let dead_id = conn.last_insert_rowid();
+    // 再插入存活行（较大 ID，带真实 file_id）
+    let meta = tag_launcher_lib::services::file_identity::get_identity(&doc_path);
+    let (vol, fid) = match meta {
+        Some(i) => (Some(i.volume_serial as i64), Some(i.file_id_hex())),
+        None => (None, None),
+    };
+    conn.execute(
+        "INSERT INTO items (name, path, type, is_missing, volume_serial, file_id) VALUES ('doc.txt', ?1, 'text', 0, ?2, ?3)",
+        rusqlite::params![&doc_path, vol, fid],
+    )
+    .unwrap();
+    let live_id = conn.last_insert_rowid();
+
+    // 原子保存替换文件产生新 file_id
+    let tmp = common::write_file(&t.dir, "doc.txt.tmp", b"v2-atomic");
+    std::fs::remove_file(&doc_path).unwrap();
+    std::fs::rename(&tmp, &doc_path).unwrap();
+
+    item_service::reconcile_items(&conn).unwrap();
+    assert!(!item_service::get_item(&conn, live_id).unwrap().item.is_missing, "存活行应自愈保持存活");
+    assert!(item_service::get_item(&conn, dead_id).unwrap().item.is_missing, "历史失效行不得抢占存活行的新 file_id");
+}
+
+/// 三轮复核：
+/// 1) 目录内隐藏项（hide_from_all=1）重绑到非监视/非可见父目录下时，自动恢复 hide_from_all=0，避免重绑后从「全部」消失；
+/// 2) 文件夹重绑（含 rebind_item 单连接入口）遇到新目录已预导入的无标签重复子项时，自动合并元数据并删掉重复子项，且不误删子目录忽略名单。
+#[test]
+fn rebind_resets_orphaned_hide_from_all_and_merges_preimported_child_duplicate() {
+    use tag_launcher_lib::services::{tag_service, watch_service};
+
+    let t = common::temp_db();
+    let watched = t.dir.join("watched");
+    let outside = t.dir.join("outside");
+    std::fs::create_dir_all(&watched).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let watched_file = common::write_file(&t.dir, "watched/nested.txt", b"n");
+    let outside_file = common::write_file(&t.dir, "outside/escaped.txt", b"e");
+
+    {
+        let conn = t.db.get_conn();
+        let wdir = item_service::add_item(&conn, watched.to_str().unwrap()).unwrap();
+        let nested = item_service::add_item(&conn, &watched_file).unwrap();
+        watch_service::set_item_watch(&conn, wdir.id, true).unwrap();
+        assert!(item_service::get_item(&conn, nested.id).unwrap().item.hide_from_all);
+
+        let moved = item_service::rebind_item(&conn, nested.id, &outside_file).expect("rebind outside");
+        assert!(
+            !moved.item.item.hide_from_all,
+            "重绑到无覆盖根的位置后应恢复在「全部」可见"
+        );
+    }
+
+    // 文件夹重绑：新目录已有预导入的无标签重复子项与既有子目录忽略项
+    let old_dir = t.dir.join("pack_old");
+    let new_dir = t.dir.join("pack_new");
+    std::fs::create_dir_all(old_dir.join("sub")).unwrap();
+    let old_child = common::write_file(&t.dir, "pack_old/sub/keep.txt", b"keep");
+    let old_dir_s = old_dir.to_string_lossy().to_string();
+    let new_dir_s = new_dir.to_string_lossy().to_string();
+
+    let (folder_id, tagged_child_id, dup_child_id) = {
+        let conn = t.db.get_conn();
+        let folder = item_service::add_item(&conn, &old_dir_s).unwrap();
+        let tagged = item_service::add_item(&conn, &old_child).unwrap();
+        let tag = tag_service::add_tag(&conn, "珍藏", "#f59e0b").unwrap();
+        tag_service::set_item_tags(&conn, tagged.id, &[tag.id]).unwrap();
+
+        std::fs::create_dir_all(new_dir.join("sub")).unwrap();
+        let new_child = common::write_file(&t.dir, "pack_new/sub/keep.txt", b"keep");
+        let dup = item_service::add_item(&conn, &new_child).unwrap();
+        let pre_ignored = format!("{new_dir_s}\\sub\\already_ignored.log");
+        conn.execute(
+            "INSERT INTO ignored_paths (path_key, path) VALUES (?1, ?2)",
+            rusqlite::params![pre_ignored.to_lowercase(), pre_ignored],
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&old_dir).unwrap();
+        (folder.id, tagged.id, dup.id)
+    };
+
+    let conn = t.db.get_conn();
+    let res = item_service::rebind_item(&conn, folder_id, &new_dir_s).expect("rebind folder via conn");
+    assert!(
+        res.merged_ids.contains(&dup_child_id),
+        "新目录已预导入的重复子项应被合并并删除：{:?}",
+        res.merged_ids
+    );
+    assert!(item_service::get_item(&conn, dup_child_id).is_err(), "重复子项应已删除");
+    let kept = item_service::get_item(&conn, tagged_child_id).unwrap();
+    assert!(!kept.item.is_missing);
+    assert_eq!(kept.tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["珍藏"]);
+
+    let ignored = watch_service::list_ignored_paths(&conn, None).unwrap();
+    assert!(
+        ignored.iter().any(|p| p.to_lowercase().ends_with("already_ignored.log")),
+        "unignore_exact_path 不得误删目标子目录原有的忽略项：{ignored:?}"
+    );
+}

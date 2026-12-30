@@ -86,7 +86,7 @@ pub fn walk_folder_entries(root: &Path, cap: usize, include_dirs: bool) -> (Vec<
     (out, !complete)
 }
 
-/// 单个路径是否会被遍历跳过：名称规则、符号链接、隐藏/系统属性。
+/// 单个路径是否会被遍历跳过：名称规则、符号链接/NTFS 目录联接、隐藏/系统属性。
 pub fn is_skipped_entry(path: &Path) -> bool {
     let name = path
         .file_name()
@@ -96,7 +96,10 @@ pub fn is_skipped_entry(path: &Path) -> bool {
         return true;
     }
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata.file_type().is_symlink() || is_hidden_or_system(&metadata),
+        Ok(metadata) => {
+            crate::services::file_identity::is_symlink_or_junction(path, &metadata)
+                || is_hidden_or_system(&metadata)
+        }
         Err(_) => true,
     }
 }

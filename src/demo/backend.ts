@@ -678,6 +678,60 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       }
       return report;
     }
+    case "rebind_item": {
+      const id = num(args.id);
+      const item = requireItem(id);
+      const newPath = str(args.newPath).trim().replace(/[\\/]+$/, "");
+      if (!newPath) throw new Error("目标路径无效，请选择本机可访问的文件或文件夹");
+      const oldPath = item.path;
+      const newType = detectType(newPath);
+      const oldIsFolder = item.type === "folder";
+      const newIsFolder = newType === "folder";
+      if (oldIsFolder !== newIsFolder) {
+        throw new Error(oldIsFolder ? "文件夹对象只能重新绑定到文件夹" : "文件对象不能重新绑定到普通文件夹");
+      }
+      const normKey = (p: string) => p.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+      const targetKey = normKey(newPath);
+      const mergedIds: number[] = [];
+      for (const other of [...state.items]) {
+        if (other.id === id) continue;
+        if ((other.type === "folder") !== newIsFolder) continue;
+        if (normKey(other.path) !== targetKey) continue;
+        for (const tagId of other.tagIds) {
+          if (!item.tagIds.includes(tagId)) item.tagIds.push(tagId);
+        }
+        for (const [, members] of state.cabinetItems) {
+          if (members.has(other.id)) {
+            members.delete(other.id);
+            members.add(id);
+          }
+        }
+        item.is_favorite = item.is_favorite || other.is_favorite;
+        if (!item.note && other.note) item.note = other.note;
+        else if (item.note && other.note && item.note !== other.note) item.note = `${item.note}\n${other.note}`;
+        if (!item.alias && other.alias) item.alias = other.alias;
+        if (!item.icon_path && other.icon_path) item.icon_path = other.icon_path;
+        item.hide_from_all = Boolean(item.hide_from_all && other.hide_from_all);
+        if (other.last_used_at && (!item.last_used_at || other.last_used_at > item.last_used_at)) {
+          item.last_used_at = other.last_used_at;
+        }
+        mergedIds.push(other.id);
+      }
+      if (mergedIds.length > 0) {
+        const dropSet = new Set(mergedIds);
+        state.items = state.items.filter((entry) => !dropSet.has(entry.id));
+      }
+      item.path = newPath;
+      item.name = basename(newPath);
+      item.type = newIsFolder ? "folder" : newType;
+      item.is_missing = false;
+      return {
+        item: withTags(item),
+        oldPath,
+        mergedCount: mergedIds.length,
+        mergedIds,
+      };
+    }
     case "cancel_relocate":
       return 0;
     case "relocate_missing":

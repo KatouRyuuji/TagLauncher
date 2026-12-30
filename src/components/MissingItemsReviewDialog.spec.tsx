@@ -79,4 +79,86 @@ describe("MissingItemsReviewDialog 找回范围", () => {
       expect(onConfirm).toHaveBeenCalledWith([{ id: 1, path: "D:\\moved\\失效.txt" }]),
     );
   });
+
+  it("支持逐行点击「重新绑定…」并显示别名", async () => {
+    const onRebind = vi.fn(async () => {});
+    const withAlias: ItemWithTags[] = [
+      { ...items[0], alias: "我的编辑器" },
+    ];
+    setup(async () => null, { items: withAlias, onRebind });
+    expect(screen.getByText("我的编辑器")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "重新绑定…" }));
+    await waitFor(() => expect(onRebind).toHaveBeenCalledWith(withAlias[0]));
+  });
+
+  it("打开期间列表缩减时保留用户的手动勾选，不重置为全选", () => {
+    const twoItems: ItemWithTags[] = [
+      items[0],
+      { id: 2, name: "另一个.exe", path: "E:\\b\\另一个.exe", type: "exe", created_at: "2026-01-01T00:00:00Z", is_favorite: false, is_missing: true, tags: [] },
+    ];
+    const { rerender } = render(
+      <MissingItemsReviewDialog
+        open
+        items={twoItems}
+        relocating={false}
+        lastRelocateResult={null}
+        onClose={() => {}}
+        onRelocate={async () => {}}
+        onPickRelocateRoots={async () => null}
+        onRemove={async () => {}}
+      />,
+    );
+    // 取消勾选第 1 项（保留第 2 项勾选）
+    fireEvent.click(screen.getByText("失效.txt"));
+    expect(screen.getByText("已选 1 / 2")).toBeInTheDocument();
+
+    // 模拟第 2 项被单条重新绑定恢复，列表只剩第 1 项：第 1 项应保持未勾选（已选 0 / 1）
+    rerender(
+      <MissingItemsReviewDialog
+        open
+        items={[twoItems[0]]}
+        relocating={false}
+        lastRelocateResult={null}
+        onClose={() => {}}
+        onRelocate={async () => {}}
+        onPickRelocateRoots={async () => null}
+        onRemove={async () => {}}
+      />,
+    );
+    expect(screen.getByText("已选 0 / 1")).toBeInTheDocument();
+  });
+
+  it("打开首帧 items 仍在异步加载（空数组）时，真实数据到达后应默认全选", () => {
+    const twoItems: ItemWithTags[] = [
+      items[0],
+      { id: 2, name: "另一个.exe", path: "E:\\b\\另一个.exe", type: "exe", created_at: "2026-01-01T00:00:00Z", is_favorite: false, is_missing: true, tags: [] },
+    ];
+    const { rerender } = render(
+      <MissingItemsReviewDialog
+        open
+        items={[]}
+        relocating={false}
+        lastRelocateResult={null}
+        onClose={() => {}}
+        onRelocate={async () => {}}
+        onPickRelocateRoots={async () => null}
+        onRemove={async () => {}}
+      />,
+    );
+    expect(screen.getByText("已选 0 / 0")).toBeInTheDocument();
+
+    rerender(
+      <MissingItemsReviewDialog
+        open
+        items={twoItems}
+        relocating={false}
+        lastRelocateResult={null}
+        onClose={() => {}}
+        onRelocate={async () => {}}
+        onPickRelocateRoots={async () => null}
+        onRemove={async () => {}}
+      />,
+    );
+    expect(screen.getByText("已选 2 / 2")).toBeInTheDocument();
+  });
 });

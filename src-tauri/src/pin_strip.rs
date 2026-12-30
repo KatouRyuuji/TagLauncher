@@ -44,7 +44,7 @@ pub const BODY_PX: f64 = 13.0;
 /// 卡片本体不透明度（约 98%）：图标不得从底下透出来。
 pub const BODY_ALPHA: u8 = 250;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PeekContent {
     pub title: String,
     pub count: usize,
@@ -409,10 +409,13 @@ pub fn set_chrome(app: &AppHandle, bg: &str, fg: &str, muted: &str, dark: bool) 
     apply(app);
 }
 
-/// 探头上的标题、数量与预览行（由 pin::show_handle 从 load_items 填入）
+/// 探头上的标题、数量与预览行（由 pin::show_handle / data_sync 从 load_items 填入）
 pub fn set_peek(app: &AppHandle, peek: PeekContent) {
     {
         let mut s = lock();
+        if s.peek == peek {
+            return;
+        }
         s.peek = peek;
     }
     apply(app);

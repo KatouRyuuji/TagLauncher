@@ -215,7 +215,9 @@ fn shell_open(path: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("路径不能为空".to_string());
     }
-    if !trimmed.contains("://") && !Path::new(trimmed).exists() {
+    if !trimmed.contains("://")
+        && item_service::path_presence(trimmed) == item_service::PathPresence::Absent
+    {
         return Err("找不到目标文件或应用，可能已被移动或删除".to_string());
     }
     let mut cmd = std::process::Command::new("/usr/bin/open");
@@ -240,7 +242,9 @@ fn shell_open(path: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("路径不能为空".to_string());
     }
-    if !trimmed.contains("://") && !Path::new(trimmed).exists() {
+    if !trimmed.contains("://")
+        && item_service::path_presence(trimmed) == item_service::PathPresence::Absent
+    {
         return Err("找不到目标文件，可能已被移动或删除".to_string());
     }
     let mut cmd = std::process::Command::new("xdg-open");

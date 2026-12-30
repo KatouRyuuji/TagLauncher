@@ -8,7 +8,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../stores/appStore";
 import { requestSelectionScrollFollow } from "../components/SelectionCanvas";
-import { resetWorkspaceSearchInput } from "../lib/workspaceChrome";
+import { requestItemFocus, resetWorkspaceSearchInput, setWorkspaceSelectionAnchor } from "../lib/workspaceChrome";
 import { showToast } from "../lib/toast";
 
 export const QUICK_LOCATE_EVENT = "quick-locate";
@@ -38,7 +38,16 @@ export function useQuickLocate(
             showToast("该对象在主窗口当前视图中不可见（可能是文件夹内的子项）", "info");
           }, QUICK_LOCATE_TIMEOUT_MS),
         };
-        useAppStore.getState().clearWorkspaceFilters();
+        const store = useAppStore.getState();
+        store.clearWorkspaceFilters();
+        // 关闭可能遮挡主列表的模态/预览覆盖层，确保定位后用户立即看见目标项
+        useAppStore.setState({
+          previewItemId: null,
+          commandPaletteOpen: false,
+          tagGraphOpen: false,
+          shortcutsHelpOpen: false,
+          missingReviewOpen: false,
+        });
         resetWorkspaceSearchInput();
         setRequest((n) => n + 1);
       }))
@@ -60,7 +69,9 @@ export function useQuickLocate(
     if (!target || view.indexOf(target.id) < 0) return;
     clearTimeout(target.timer);
     pending.current = null;
-    requestSelectionScrollFollow(target.id);
+    setWorkspaceSelectionAnchor(target.id);
+    requestItemFocus(target.id);
+    requestSelectionScrollFollow(target.id, { force: true });
     setSelectedItemIds([target.id]);
     // 只在视图 ID 列表变化（清空筛选后的新结果）或新请求时检查；对象页加载不影响
     // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -231,8 +231,9 @@ fn auto_visual_path(app: &AppHandle, item: &Item) -> Option<String> {
 }
 
 /// 为单个项目补齐自动可视路径（供 `get_item_visual` 等显式视觉命令使用）。
+/// 失效对象直接跳过，防止对已丢失图片路径放行 `asset://` 或对死路径写入 `.none` 负缓存。
 pub fn fill_item_visual(app: &AppHandle, item: &mut Item) {
-    if has_icon_path(item) {
+    if has_icon_path(item) || item.is_missing {
         return;
     }
     if let Some(auto_path) = auto_visual_path(app, item) {

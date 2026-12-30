@@ -122,6 +122,7 @@ export function browseTargetForItem(
 ): { root: string; dir: string | null } | null {
   if (item.is_missing || item.type !== "folder") return null;
   if (isHiddenFromAll(item)) {
+    if (!hasLibraryDescendants(item.path, allItems, item.id)) return null;
     const root = nearestBrowseRoot(item.path, allItems);
     const dir = normalizeDir(item.path);
     return { root, dir: dir.length > 0 && !dirEquals(root, dir) ? dir : null };

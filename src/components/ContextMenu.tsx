@@ -12,6 +12,7 @@ import {
   FolderOpen,
   ImagePlus,
   ImageOff,
+  Link2,
   PencilLine,
   Type as TypeIcon,
   Radar,
@@ -25,8 +26,17 @@ import {
 } from "lucide-react";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { useFocusTrap } from "../hooks/useFocusTrap";
-import { ITEM_REFRESH_EVENT, SET_FAVORITES_EVENT } from "../hooks/useItems";
+import {
+  BATCH_CABINET_ADD_EVENT,
+  BATCH_CABINET_REMOVE_EVENT,
+  FOLDER_WATCH_CHANGED_EVENT,
+  ITEM_REBIND_REQUEST_EVENT,
+  ITEM_REFRESH_EVENT,
+  ITEMS_REFRESH_EVENT,
+  SET_FAVORITES_EVENT,
+} from "../hooks/useItems";
 import { BATCH_REMOVE_REQUEST_EVENT } from "../hooks/useItemRemoval";
+import { pickRebindTarget } from "../lib/importDialogs";
 import { stepMenuIndex, formatPathCopy } from "../lib/itemQuery";
 import {
   deleteFilesLabel,
@@ -383,18 +393,42 @@ export function ContextMenu({
   };
 
   const handleChangeThumbnail = async () => {
-    const selected = await open({
-      multiple: false,
-      filters: [
-        {
-          name: "图片",
-          extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif", "ico", "svg", "tif", "tiff", "avif", "heic", "heif"],
-        },
-      ],
-    });
-    if (!selected || Array.isArray(selected)) return;
-    await onUpdateThumbnail(item.id, selected);
     onClose();
+    let selected: string | string[] | null;
+    try {
+      selected = await open({
+        multiple: false,
+        filters: [
+          {
+            name: "图片",
+            extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif", "ico", "svg", "tif", "tiff", "avif", "heic", "heif"],
+          },
+        ],
+      });
+    } catch (e) {
+      showToast(`选择缩略图失败：${e instanceof Error ? e.message : String(e)}`, "error");
+      return;
+    }
+    if (!selected || Array.isArray(selected)) return;
+    // 更新图标失败时由 useItems.updateItemIcon 内部的 withErrorToast 统一提示，避免双 toast
+    await onUpdateThumbnail(item.id, selected);
+  };
+
+  const handleRebindTarget = () => {
+    onClose();
+    void (async () => {
+      let picked: string | null;
+      try {
+        picked = await pickRebindTarget(item.type === "folder");
+      } catch (e) {
+        showToast(`无法打开选择框：${e instanceof Error ? e.message : String(e)}`, "error");
+        return;
+      }
+      if (!picked) return;
+      window.dispatchEvent(
+        new CustomEvent(ITEM_REBIND_REQUEST_EVENT, { detail: { id: item.id, newPath: picked } }),
+      );
+    })();
   };
 
   const handleClearThumbnail = async () => {
@@ -418,7 +452,7 @@ export function ContextMenu({
     onClose();
   };
 
-  // 「复制文件」：多选时作用于整个选中集（与复制路径一致）；后端按文件ID重定位，丢失的跳过
+  // 「复制文件」：多选时作用于整个选中集（与复制路径一致）；后端按路径优先/身份自愈重定位，完成后刷新状态
   const handleCopyFiles = () => {
     const ids = multi ? multi.ids : [item.id];
     onClose();
@@ -428,14 +462,20 @@ export function ContextMenu({
         showToast(missing > 0 ? `${head}（${missing} 个已丢失，未复制）` : head, missing > 0 ? "warning" : "success");
       },
       (error) => showToast(`复制文件失败：${error instanceof Error ? error.message : String(error)}`, "error"),
-    );
+    ).finally(() => {
+      window.dispatchEvent(new CustomEvent(ITEMS_REFRESH_EVENT, { detail: { ids } }));
+    });
   };
 
   const handleOpenWith = () => {
     onClose();
-    void db.openWithDialog(item.id).catch((error) => {
-      showToast(`打开方式失败：${error instanceof Error ? error.message : String(error)}`, "error");
-    });
+    void db.openWithDialog(item.id)
+      .catch((error) => {
+        showToast(`打开方式失败：${error instanceof Error ? error.message : String(error)}`, "error");
+      })
+      .finally(() => {
+        window.dispatchEvent(new CustomEvent(ITEM_REFRESH_EVENT, { detail: { id: item.id } }));
+      });
   };
 
   const handleToggleFavoriteClick = () => {
@@ -536,10 +576,10 @@ export function ContextMenu({
             }}
           />
         )}
-        {/* 快速预览只服务单个对象：多选语义下隐藏，避免误以为可批量预览 */}
+        {/* 快速预览与单对象路径/监视操作只服务单个对象：多选语义下隐藏 */}
         {onPreview && !multi && <MenuItem icon={Eye} label="快速预览" onClick={() => { onPreview(); onClose(); }} />}
-        <MenuItem icon={FolderOpen} label={revealMenuLabel(item.type)} onClick={() => void handleOpenFolder()} />
-        {item.type === "folder" && !item.is_missing && (
+        {!multi && <MenuItem icon={FolderOpen} label={revealMenuLabel(item.type)} onClick={() => void handleOpenFolder()} />}
+        {!multi && item.type === "folder" && !item.is_missing && (
           <MenuItem
             icon={Radar}
             label={folderWatched == null ? "正在读取监视状态…" : folderWatched ? "停止监视此文件夹" : "监视此文件夹"}
@@ -549,13 +589,19 @@ export function ContextMenu({
               if (folderWatched == null) return;
               try {
                 const next = await db.setFolderWatch(item.id, !folderWatched);
-                setFolderWatched(next.watchedItemIds.includes(item.id));
-                showToast(
-                  next.watchedItemIds.includes(item.id)
-                    ? "已打开监视：此目录里新出现的文件会入库"
-                    : "已停止监视，已入库对象保留",
-                  "success",
-                );
+                const watched = next.watchedItemIds.includes(item.id);
+                setFolderWatched(watched);
+                window.dispatchEvent(new Event(FOLDER_WATCH_CHANGED_EVENT));
+                if (watched && !next.masterEnabled) {
+                  showToast("已标记监视（监视总闸已暂停，开启后生效）", "warning");
+                } else {
+                  showToast(
+                    watched
+                      ? "已打开监视：此目录里新出现的文件会入库"
+                      : "已停止监视，已入库对象保留",
+                    "success",
+                  );
+                }
               } catch (error) {
                 showToast(`设置监视失败：${error instanceof Error ? error.message : String(error)}`, "error");
               } finally {
@@ -572,6 +618,13 @@ export function ContextMenu({
               useAppStore.getState().setMissingReviewOpen(true);
               onClose();
             }}
+          />
+        )}
+        {!multi && item.is_missing && (
+          <MenuItem
+            icon={Link2}
+            label={item.type === "folder" ? "重新绑定文件夹…" : "重新绑定文件…"}
+            onClick={handleRebindTarget}
           />
         )}
         {!multi && item.type !== "folder" && !item.is_missing && (
@@ -648,37 +701,46 @@ export function ContextMenu({
             }}
           />
         )}
-        {/* 缩略图收进二级菜单：与文件柜共用同一套展开/定位/键盘机制 */}
-        <div
-          onMouseEnter={() => {
-            openSubmenuNow("thumbnail");
-            focusTriggerFromMainMenu(thumbnailTriggerRef.current, thumbnailSubmenuRef.current);
-          }}
-          onMouseLeave={scheduleCloseSubmenu}
-        >
-          <button
-            ref={thumbnailTriggerRef}
-            type="button"
-            role="menuitem"
-            aria-haspopup="menu"
-            aria-expanded={showThumbnailSub}
-            onClick={(event) => {
-              // 鼠标靠 hover 已展开子菜单，点击保持展开即可；
-              // 键盘 Enter/Space（event.detail === 0）打开子菜单并把焦点移入首项。
-              if (event.detail === 0) focusSubmenuOnOpenRef.current = true;
+        {!multi && !item.is_missing && (
+          <MenuItem
+            icon={Link2}
+            label={item.type === "folder" ? "重新绑定文件夹…" : "重新绑定文件…"}
+            onClick={handleRebindTarget}
+          />
+        )}
+        {/* 缩略图仅作用于单个对象，多选时隐藏 */}
+        {!multi && (
+          <div
+            onMouseEnter={() => {
               openSubmenuNow("thumbnail");
+              focusTriggerFromMainMenu(thumbnailTriggerRef.current, thumbnailSubmenuRef.current);
             }}
-            className={`flex min-h-9 w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-2 text-left text-sm ${
-              showThumbnailSub
-                ? "bg-[var(--accent-primary-bg)] text-[var(--text-primary)]"
-                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            }`}
+            onMouseLeave={scheduleCloseSubmenu}
           >
-            <ImagePlus aria-hidden="true" size={15} strokeWidth={1.8} className="shrink-0 text-[var(--text-faint)]" />
-            <span className="min-w-0 flex-1">缩略图</span>
-            <ChevronRight aria-hidden="true" size={15} strokeWidth={1.8} className={`shrink-0 text-[var(--text-faint)] transition-transform ${submenuToLeft ? "rotate-180" : ""}`} />
-          </button>
-        </div>
+            <button
+              ref={thumbnailTriggerRef}
+              type="button"
+              role="menuitem"
+              aria-haspopup="menu"
+              aria-expanded={showThumbnailSub}
+              onClick={(event) => {
+                // 鼠标靠 hover 已展开子菜单，点击保持展开即可；
+                // 键盘 Enter/Space（event.detail === 0）打开子菜单并把焦点移入首项。
+                if (event.detail === 0) focusSubmenuOnOpenRef.current = true;
+                openSubmenuNow("thumbnail");
+              }}
+              className={`flex min-h-9 w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-2 text-left text-sm ${
+                showThumbnailSub
+                  ? "bg-[var(--accent-primary-bg)] text-[var(--text-primary)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <ImagePlus aria-hidden="true" size={15} strokeWidth={1.8} className="shrink-0 text-[var(--text-faint)]" />
+              <span className="min-w-0 flex-1">缩略图</span>
+              <ChevronRight aria-hidden="true" size={15} strokeWidth={1.8} className={`shrink-0 text-[var(--text-faint)] transition-transform ${submenuToLeft ? "rotate-180" : ""}`} />
+            </button>
+          </div>
+        )}
 
         {(manualCabinets.length > 0 || currentCabinetId !== null) && (
           <>
@@ -714,7 +776,7 @@ export function ContextMenu({
               }`}
             >
               <FolderInput aria-hidden="true" size={15} strokeWidth={1.8} className="shrink-0 text-[var(--text-faint)]" />
-              <span className="min-w-0 flex-1">添加到文件柜</span>
+              <span className="min-w-0 flex-1">{multi ? `将 ${multi.ids.length} 项添加到文件柜` : "添加到文件柜"}</span>
               <ChevronRight aria-hidden="true" size={15} strokeWidth={1.8} className={`shrink-0 text-[var(--text-faint)] transition-transform ${submenuToLeft ? "rotate-180" : ""}`} />
             </button>
           </div>
@@ -723,8 +785,25 @@ export function ContextMenu({
         {currentCabinetId !== null && (
           <MenuItem
             icon={FolderMinus}
-            label={currentCabinetName ? `移出文件柜 · ${currentCabinetName}` : "移出当前文件柜"}
+            label={
+              multi
+                ? currentCabinetName
+                  ? `移出 ${multi.ids.length} 项 · ${currentCabinetName}`
+                  : `将 ${multi.ids.length} 项移出当前文件柜`
+                : currentCabinetName
+                ? `移出文件柜 · ${currentCabinetName}`
+                : "移出当前文件柜"
+            }
             onClick={async () => {
+              if (multi) {
+                window.dispatchEvent(
+                  new CustomEvent(BATCH_CABINET_REMOVE_EVENT, {
+                    detail: { cabinetId: currentCabinetId, itemIds: multi.ids },
+                  }),
+                );
+                onClose();
+                return;
+              }
               await onRemoveItemFromCabinet(currentCabinetId, item.id);
               onClose();
             }}
@@ -764,6 +843,15 @@ export function ContextMenu({
               type="button"
               role="menuitem"
               onClick={async () => {
+                if (multi) {
+                  window.dispatchEvent(
+                    new CustomEvent(BATCH_CABINET_ADD_EVENT, {
+                      detail: { cabinetId: cabinet.id, itemIds: multi.ids, cabinetName: cabinet.name },
+                    }),
+                  );
+                  onClose();
+                  return;
+                }
                 try {
                   await onAddItemToCabinet(cabinet.id, item.id);
                   showToast(`已加入文件柜「${cabinet.name}」`, "success");
@@ -781,7 +869,7 @@ export function ContextMenu({
         </div>
       )}
 
-      {showThumbnailSub && (
+      {!multi && showThumbnailSub && (
         <div
           ref={thumbnailSubmenuRef}
           role="menu"

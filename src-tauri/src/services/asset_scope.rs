@@ -45,7 +45,8 @@ pub fn entries_for_item(path: &str, is_missing: bool, icon_path: Option<&str>) -
     let path = path.trim();
     if !is_missing && !path.is_empty() && Path::new(path).is_absolute() {
         let p = PathBuf::from(path);
-        let recursive_dir = p.is_dir();
+        let recursive_dir =
+            p.is_dir() && !crate::services::item_service::is_app_bundle_name_or_path(&p);
         out.push(ScopeEntry {
             path: p,
             recursive_dir,
@@ -221,6 +222,21 @@ mod tests {
             e,
             vec![ScopeEntry {
                 path: icon,
+                recursive_dir: false
+            }]
+        );
+    }
+
+    #[test]
+    fn app_bundle_directory_is_not_recursive() {
+        let dir = scratch("app-bundle");
+        let app = dir.join("Demo.app");
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        let e = entries_for_item(app.to_str().unwrap(), false, None);
+        assert_eq!(
+            e,
+            vec![ScopeEntry {
+                path: app,
                 recursive_dir: false
             }]
         );

@@ -136,7 +136,7 @@ export function BatchRenameDialog({ items: initialItems, itemsSettled = true, it
   useEscapeKey(handleClose);
 
   const handleExecute = async () => {
-    if (busy || plan.error || runnable.length === 0) return;
+    if (busy || loadingTargets || loadError || plan.error || runnable.length === 0) return;
     setBusy(true);
     try {
       const report = await onExecute(runnable.map((row) => ({ id: row.id, newName: row.newName })));
@@ -144,7 +144,10 @@ export function BatchRenameDialog({ items: initialItems, itemsSettled = true, it
       const undoEntries = plan.rows
         .filter((row) => successIds.has(row.id))
         .map((row) => ({ id: row.id, oldName: row.oldName }));
-      useAppStore.getState().setLastBatchRename(undoEntries);
+      // 全失败时不抹掉上一次仍可撤销的批量重命名记录
+      if (undoEntries.length > 0) {
+        useAppStore.getState().setLastBatchRename(undoEntries);
+      }
       setResult({ report, canUndo: undoEntries.length > 0 });
     } catch {
       // 失败提示由 withErrorToast 统一弹出；弹窗保持打开便于修改规则。
@@ -348,7 +351,7 @@ export function BatchRenameDialog({ items: initialItems, itemsSettled = true, it
               </button>
               <button
                 type="button"
-                disabled={busy || loadingTargets || !!plan.error || runnable.length === 0}
+                disabled={busy || loadingTargets || !!loadError || !!plan.error || runnable.length === 0}
                 onClick={() => void handleExecute()}
                 className="action-button action-button-primary disabled:opacity-40"
               >

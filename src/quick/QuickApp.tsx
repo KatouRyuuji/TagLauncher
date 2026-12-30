@@ -79,6 +79,7 @@ interface TagPickerState {
   item: ItemWithTags;
   filter: string;
   index: number;
+  orderedIds: number[];
   activeIds: Set<number>;
   tags: Tag[];
 }
@@ -96,8 +97,8 @@ function useCollectSession(): [CollectSession | null, (id: number) => void, bool
         setReady(true);
       }
     }).catch(() => { if (!disposed) setReady(true); });
-    void listen<CollectSession>(QUICK_COLLECT_EVENT, (event) => {
-      setSession(event.payload);
+    void listen<CollectSession | null>(QUICK_COLLECT_EVENT, (event) => {
+      setSession(event.payload ?? null);
       setReady(true);
     })
       .then((fn) => {
@@ -340,6 +341,15 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
   const [selected, setSelected] = useState(0);
   const [status, setStatus] = useState<{ text: string; tone: "info" | "error" } | null>(null);
   const [picker, setPicker] = useState<TagPickerState | null>(null);
+  const pickerTrackerRef = useRef<{
+    itemId: number;
+    ids: number[];
+    committed: number[];
+    seq: number;
+    inFlight: number;
+    abortedBeforeSeq: number;
+  } | null>(null);
+  const pickerWriteChainRef = useRef<Promise<void>>(Promise.resolve());
   const pendingQueryStart = useRef<{ q: string; start: number } | null>(null);
   const searchSeq = useRef(0);
   const [runQuickSearch] = useState(() => latestOnly((args: Parameters<typeof db.quickSearch>[0]) => db.quickSearch(args)));
@@ -384,7 +394,7 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
 
   const results = res?.items ?? [];
   const painted = rowsReady ? results : results.slice(0, FIRST_FRAME_ROWS);
-  const current = results[Math.min(selected, results.length - 1)] ?? null;
+  const current = results.length > 0 ? results[Math.max(0, Math.min(selected, results.length - 1))] ?? null : null;
 
   useLayoutEffect(() => {
     const pending = pendingQueryStart.current;
@@ -482,16 +492,36 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
 
   const onLaunchItem = useCallback((item: ItemWithTags) => {
     void run("打开", async () => {
-      await db.launchItem(item.id);
-      announceWindowWrite({ source: "quick", itemIds: [item.id], tagsChanged: false });
-      hide();
+      try {
+        await db.launchItem(item.id);
+        hide();
+      } finally {
+        // 启动失败时后端可能已写 is_missing=1 或回滚路径，无论成败都通知主窗同步
+        announceWindowWrite({ source: "quick", itemIds: [item.id], tagsChanged: false });
+      }
     });
   }, [run, hide]);
 
   const openTagPicker = useCallback(async (item: ItemWithTags) => {
     await run("读取标签", async () => {
       const tags = await db.getTags();
-      setPicker({ item, filter: "", index: 0, activeIds: new Set(item.tags.map((t) => t.id)), tags });
+      const existingTracker = pickerTrackerRef.current;
+      // 若同对象仍有在途标签写队列，沿用其乐观状态与已提交基线，避免关闭再重开时丢失未落库切换
+      const orderedIds =
+        existingTracker && existingTracker.itemId === item.id && existingTracker.inFlight > 0
+          ? [...existingTracker.ids]
+          : item.tags.map((t) => t.id);
+      if (!existingTracker || existingTracker.itemId !== item.id || existingTracker.inFlight === 0) {
+        pickerTrackerRef.current = {
+          itemId: item.id,
+          ids: orderedIds,
+          committed: orderedIds,
+          seq: existingTracker?.seq ?? 0,
+          inFlight: 0,
+          abortedBeforeSeq: existingTracker?.abortedBeforeSeq ?? 0,
+        };
+      }
+      setPicker({ item, filter: "", index: 0, orderedIds, activeIds: new Set(orderedIds), tags });
     });
   }, [run]);
 
@@ -530,8 +560,9 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
     }
     if (action === "up" || action === "down") {
       event.preventDefault();
+      if (results.length === 0) return;
       selectionSourceRef.current = "keyboard";
-      setSelected((i) => stepIndex(results.length, Math.min(i, results.length - 1), action === "down" ? 1 : -1));
+      setSelected((i) => stepIndex(results.length, Math.max(0, Math.min(i, results.length - 1)), action === "down" ? 1 : -1));
       return;
     }
     if (!current) return;
@@ -540,15 +571,22 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
     switch (action) {
       case "launch":
         void run("打开", async () => {
-          await db.launchItem(id);
-          announceWindowWrite({ source: "quick", itemIds: [id], tagsChanged: false });
-          hide();
+          try {
+            await db.launchItem(id);
+            hide();
+          } finally {
+            announceWindowWrite({ source: "quick", itemIds: [id], tagsChanged: false });
+          }
         });
         break;
       case "reveal":
         void run("显示位置", async () => {
-          await db.openInExplorerById(id);
-          hide();
+          try {
+            await db.openInExplorerById(id);
+            hide();
+          } finally {
+            announceWindowWrite({ source: "quick", itemIds: [id], tagsChanged: false });
+          }
         });
         break;
       case "copy": {
@@ -585,19 +623,72 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
     tagListRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" });
   }, [picker]);
 
-  const togglePickerTag = useCallback((tag: Tag, nextIndex?: number) => {
+  const togglePickerTag = useCallback((tag: Tag) => {
     if (!picker) return;
-    const target = { tags: picker.tags.filter((t) => picker.activeIds.has(t.id)) };
-    const nextIds = toggledTagIds(target, tag.id);
     const itemId = picker.item.id;
-    void run("打标签", async () => {
-      await db.setItemTags(itemId, nextIds);
-      announceWindowWrite({ source: "quick", itemIds: [itemId], tagsChanged: false });
-      const added = nextIds.includes(tag.id);
-      setPicker((p) => (p && p.item.id === itemId ? { ...p, index: nextIndex ?? p.index, activeIds: new Set(nextIds) } : p));
-      setStatus({ text: `${added ? "已添加" : "已移除"}标签「${tag.name}」`, tone: "info" });
+    let tracker = pickerTrackerRef.current;
+    if (!tracker || tracker.itemId !== itemId) {
+      tracker = {
+        itemId,
+        ids: [...picker.orderedIds],
+        committed: [...picker.orderedIds],
+        seq: tracker?.seq ?? 0,
+        inFlight: 0,
+        abortedBeforeSeq: tracker?.abortedBeforeSeq ?? 0,
+      };
+      pickerTrackerRef.current = tracker;
+    }
+    const target = { tags: tracker.ids.map((id) => ({ id, name: "", color: "" })) };
+    const nextIds = toggledTagIds(target, tag.id);
+    const nextActive = new Set(nextIds);
+    const seq = ++tracker.seq;
+    tracker.ids = nextIds;
+    tracker.inFlight += 1;
+    const added = nextActive.has(tag.id);
+    // 乐观更新选中态，并让键盘高亮跟随刚刚切换的标签在重排后列表中的真实下标
+    setPicker((p) => {
+      if (!p || p.item.id !== itemId) return p;
+      const reordered = filterTagChoices(p.tags, p.filter, nextActive).slice(0, 50);
+      const nextIdx = reordered.findIndex((t) => t.id === tag.id);
+      return {
+        ...p,
+        orderedIds: nextIds,
+        activeIds: nextActive,
+        index: nextIdx >= 0 ? nextIdx : Math.max(0, Math.min(p.index, reordered.length - 1)),
+      };
     });
-  }, [picker, run]);
+    const ownedTracker = tracker;
+    pickerWriteChainRef.current = pickerWriteChainRef.current
+      .catch(() => {})
+      .then(async () => {
+        try {
+          // 若更早的串联写入失败，跳过同一失败链上的后续陈旧写请求，防止写回已被回滚的旧快照
+          if (seq <= ownedTracker.abortedBeforeSeq) return;
+          // 基于最近一次已提交状态计算本次增量切换，避免并发连点时中间请求失败导致快照错乱
+          const base = { tags: ownedTracker.committed.map((id) => ({ id, name: "", color: "" })) };
+          const appliedIds = toggledTagIds(base, tag.id);
+          await db.setItemTags(itemId, appliedIds);
+          ownedTracker.committed = appliedIds;
+          announceWindowWrite({ source: "quick", itemIds: [itemId], tagsChanged: false });
+          if (ownedTracker.seq === seq) {
+            ownedTracker.ids = appliedIds;
+            const syncedActive = new Set(appliedIds);
+            setPicker((p) => (p && p.item.id === itemId ? { ...p, orderedIds: appliedIds, activeIds: syncedActive } : p));
+            setStatus({ text: `${added ? "已添加" : "已移除"}标签「${tag.name}」`, tone: "info" });
+          }
+        } catch (e) {
+          // 作废同批次中已排队的后续快照，把界面与本地状态统一回滚到最近一次已提交基线
+          ownedTracker.abortedBeforeSeq = ownedTracker.seq;
+          const fallback = [...ownedTracker.committed];
+          ownedTracker.ids = fallback;
+          const rollbackActive = new Set(fallback);
+          setPicker((p) => (p && p.item.id === itemId ? { ...p, orderedIds: fallback, activeIds: rollbackActive } : p));
+          setStatus({ text: `打标签失败：${errorText(e)}`, tone: "error" });
+        } finally {
+          ownedTracker.inFlight = Math.max(0, ownedTracker.inFlight - 1);
+        }
+      });
+  }, [picker]);
 
   const onTagKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     if (!picker || isImeKeyboardEvent(event)) return;
@@ -608,12 +699,21 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
     }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      setPicker({ ...picker, index: stepIndex(visibleChoices.length, Math.min(picker.index, visibleChoices.length - 1), event.key === "ArrowDown" ? 1 : -1) });
+      if (visibleChoices.length === 0) return;
+      setPicker({
+        ...picker,
+        index: stepIndex(
+          visibleChoices.length,
+          Math.max(0, Math.min(picker.index, visibleChoices.length - 1)),
+          event.key === "ArrowDown" ? 1 : -1,
+        ),
+      });
       return;
     }
     if (event.key !== "Enter") return;
     event.preventDefault();
-    const tag = visibleChoices[Math.min(picker.index, visibleChoices.length - 1)];
+    if (visibleChoices.length === 0) return;
+    const tag = visibleChoices[Math.max(0, Math.min(picker.index, visibleChoices.length - 1))];
     if (!tag) return;
     togglePickerTag(tag);
   };
@@ -687,7 +787,7 @@ function QuickSearch({ dropError, armed: armedByApp, collectReady }: { dropError
                   data-testid="quick-tag-option"
                   className="quick-row"
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => togglePickerTag(tag, i)}
+                  onClick={() => togglePickerTag(tag)}
                 >
                   <span className="quick-checkbox" aria-hidden="true">
                     {checked && (

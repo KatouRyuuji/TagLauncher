@@ -91,29 +91,78 @@ pub fn sync_get_config(db: State<Database>) -> SyncConfig {
     }
 }
 
-#[tauri::command]
-pub fn sync_set_config(db: State<Database>, config: SyncConfig) -> Result<(), String> {
-    crate::db::ensure_writes_allowed()?;
+/// 提取 URL 的源标识（scheme + host + 端口），用于检测切换服务器时自动清除旧密码，防止凭据误发给新主机。
+fn url_origin_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "http" && scheme_lower != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if host_port.is_empty() {
+        return None;
+    }
+    let default_port = if scheme_lower == "https" { "443" } else { "80" };
+    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let host = &host_port[..=close + 1];
+        let tail = &after_open[close + 1..];
+        let port = tail.strip_prefix(':').filter(|p| !p.is_empty()).unwrap_or(default_port);
+        (host, port)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            (h, p)
+        } else {
+            (host_port, default_port)
+        }
+    } else {
+        (host_port, default_port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{}://{}:{}", scheme_lower, host.to_ascii_lowercase(), port))
+}
+
+fn save_sync_config_conn(conn: &rusqlite::Connection, config: &SyncConfig) -> Result<(), String> {
     let url = config.url.trim();
-    if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+    let url_lower = url.to_ascii_lowercase();
+    if !url.is_empty() && !url_lower.starts_with("http://") && !url_lower.starts_with("https://") {
         return Err("WebDAV 地址必须以 http:// 或 https:// 开头".to_string());
     }
     let remote_dir = normalize_remote_dir(&config.remote_dir)?;
 
-    let conn = db.get_conn();
     // 多键写入包在一个事务里，防止半截配置（与 ai_set_config 同一策略）
-    let tx = crate::db::write_tx(&conn).map_err(|e| e.to_string())?;
+    let tx = crate::db::write_tx(conn).map_err(|e| e.to_string())?;
+    let prev_url = get_setting(&tx, KEY_URL).unwrap_or_default();
+    let origin_changed = {
+        let prev_origin = url_origin_key(&prev_url);
+        let next_origin = url_origin_key(url);
+        prev_origin.is_some() && prev_origin != next_origin
+    };
     set_setting(&tx, KEY_URL, url)?;
     set_setting(&tx, KEY_USERNAME, config.username.trim())?;
-    // 密码留空 = 不修改（前端不持有明文，回存整份配置时不能清掉已存密码）
-    let new_password = config.password.trim();
-    if !new_password.is_empty() {
-        set_setting(&tx, KEY_PASSWORD, new_password)?;
+    // 密码留空 = 同源不修改；切换服务器源或清空地址时若未填新密码，必须清除旧密码以防 Basic Auth 泄露给新主机。
+    // 密码原样保留首尾空格（合法密码可能含空格）。
+    if !config.password.is_empty() {
+        set_setting(&tx, KEY_PASSWORD, &config.password)?;
+    } else if origin_changed {
+        tx.execute("DELETE FROM app_meta WHERE key = ?1", [KEY_PASSWORD])
+            .map_err(|e| e.to_string())?;
     }
     set_setting(&tx, KEY_REMOTE_DIR, &remote_dir)?;
     set_setting(&tx, KEY_AUTO, if config.auto_sync { "1" } else { "0" })?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+pub fn sync_set_config(db: State<Database>, config: SyncConfig) -> Result<(), String> {
+    crate::db::ensure_writes_allowed()?;
+    let conn = db.get_conn();
+    save_sync_config_conn(&conn, &config)
 }
 
 /// 显式清除已存密码（「留空=不修改」语义下删除凭据的专用通道）。
@@ -251,13 +300,14 @@ pub fn sync_restore(
     }
     let ctx = load_context(&db)?;
 
-    // 1. 下载到临时文件
-    let temp = temp_file_path("restore");
+    // 1. 下载到临时文件（StagedFile 守卫自动清理主文件与 -wal/-shm 旁文件）
+    let staged = data_commands::StagedFile(temp_file_path("restore"));
+    let temp = &staged.0;
     let result = (|| {
-        dav_get_to_file(&ctx, name, &temp)?;
+        dav_get_to_file(&ctx, name, temp)?;
 
         // 2. 校验是合法的 TagLauncher 库且 schema 不高于当前版本
-        let source_version = data_commands::validate_importable_db(&temp)?;
+        let source_version = data_commands::validate_importable_db(temp)?;
         let current_version = crate::db::live_schema_version(&db);
         if current_version > 0 && source_version > current_version {
             return Err(format!(
@@ -279,11 +329,13 @@ pub fn sync_restore(
         // 4. 保留本机凭据（云端副本无 ai.*/sync.*；覆盖后回填本机现值，
         //    否则恢复一次云同步配置就丢，用户须重新配置才能继续同步）。
         //    读取失败直接中止：继续覆盖会丢本机凭据。
+        //    覆盖→回填凭据→冻结全程持有 pause_readers，防止窗口期内并发读/维护任务访问半状态库。
         let _replacement = db.begin_replacement()?;
         let local_secrets = read_local_secrets(&db)?;
+        let _pause = db.pause_readers();
 
         // 5. 覆盖实库；失败自动回滚到安全备份
-        if let Err(e) = data_commands::overwrite_live_from(&db, &temp) {
+        if let Err(e) = data_commands::overwrite_live_from(&db, temp) {
             return match data_commands::overwrite_live_from(&db, &safety) {
                 Ok(()) => Err(format!("恢复失败，已自动回滚到恢复前状态：{}", e)),
                 Err(re) => Err(format!(
@@ -301,7 +353,7 @@ pub fn sync_restore(
             // 实库内容已变：与成功路径一样冻结写入，等重启生效
             db.freeze_writes();
             return Err(format!(
-                "数据已恢复，但回填本机 AI/云同步凭据失败（{}）。请在设置中重新配置这些凭据。安全备份：{}",
+                "数据已恢复，但回填本机 AI/云同步凭据失败（{}）。请重启后在设置中重新配置这些凭据。安全备份：{}",
                 e,
                 safety.to_string_lossy()
             ));
@@ -311,7 +363,7 @@ pub fn sync_restore(
         db.freeze_writes();
         Ok(safety.to_string_lossy().to_string())
     })();
-    let _ = std::fs::remove_file(&temp);
+    drop(staged);
     result
 }
 
@@ -360,10 +412,11 @@ fn load_context(db: &Database) -> Result<DavContext, String> {
     })
 }
 
-/// 规范化远端目录：去除首尾斜杠与空段；拒绝 ".." 段（目录穿越）。
+/// 规范化远端目录：统一反斜杠为 `/`、去除首尾斜杠与空段；拒绝 `.` / `..` 段（目录穿越）。
 /// 独立纯函数便于单元测试。
 fn normalize_remote_dir(dir: &str) -> Result<String, String> {
-    let segments: Vec<&str> = dir
+    let unified = dir.replace('\\', "/");
+    let segments: Vec<&str> = unified
         .split('/')
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
@@ -859,10 +912,14 @@ fn cleanup_stale_sync_temps() {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let snapshot = name.starts_with("taglauncher_sync_") && name.ends_with(".db");
-        let staged = name.trim_start_matches('.').starts_with("taglauncher_sync_")
-            && name.contains(".db.tl-")
-            && name.ends_with(".tmp");
+        let base = name
+            .strip_suffix("-wal")
+            .or_else(|| name.strip_suffix("-shm"))
+            .unwrap_or(name);
+        let snapshot = base.starts_with("taglauncher_sync_") && base.ends_with(".db");
+        let staged = base.trim_start_matches('.').starts_with("taglauncher_sync_")
+            && base.contains(".db.tl-")
+            && base.ends_with(".tmp");
         if !snapshot && !staged {
             continue;
         }
@@ -1137,5 +1194,53 @@ mod tests {
         let (result, log, _) = upload_with(vec![403, 204]);
         assert!(result.is_err());
         assert_eq!(log, ["PUT /TL/taglauncher_1.db.part", "DELETE /TL/taglauncher_1.db.part"]);
+    }
+
+    #[test]
+    fn save_sync_config_clears_password_on_origin_change_and_preserves_whitespace() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::schema::create_tables(&conn).unwrap();
+
+        assert_eq!(normalize_remote_dir(r"a\b\c").unwrap(), "a/b/c");
+        assert!(normalize_remote_dir(r"a\..\b").is_err());
+
+        let base = SyncConfig {
+            url: "HTTPS://dav.example.com/dav".into(),
+            username: "alice".into(),
+            password: "  s3cr3t  ".into(),
+            has_password: false,
+            remote_dir: r"Backups\TL".into(),
+            auto_sync: true,
+            last_sync_ts: 0,
+        };
+        save_sync_config_conn(&conn, &base).expect("save initial config");
+        assert_eq!(get_setting(&conn, KEY_PASSWORD).as_deref(), Some("  s3cr3t  "));
+        assert_eq!(get_setting(&conn, KEY_REMOTE_DIR).as_deref(), Some("Backups/TL"));
+
+        // 同源仅修改路径且密码留空：保留原密码
+        let same_origin = SyncConfig {
+            url: "https://dav.example.com:443/other".into(),
+            username: "alice".into(),
+            password: String::new(),
+            has_password: true,
+            remote_dir: "TagLauncher".into(),
+            auto_sync: false,
+            last_sync_ts: 0,
+        };
+        save_sync_config_conn(&conn, &same_origin).expect("same origin keeps password");
+        assert_eq!(get_setting(&conn, KEY_PASSWORD).as_deref(), Some("  s3cr3t  "));
+
+        // 切换主机且密码留空：清除旧密码，防止凭据发往新主机
+        let new_host = SyncConfig {
+            url: "https://other-nas.example.com/dav".into(),
+            username: "alice".into(),
+            password: String::new(),
+            has_password: true,
+            remote_dir: "TagLauncher".into(),
+            auto_sync: false,
+            last_sync_ts: 0,
+        };
+        save_sync_config_conn(&conn, &new_host).expect("origin change clears password");
+        assert_eq!(get_setting(&conn, KEY_PASSWORD), None);
     }
 }

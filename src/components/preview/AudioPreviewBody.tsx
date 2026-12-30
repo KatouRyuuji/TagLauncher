@@ -7,6 +7,7 @@
 import { useRef, useState, type CSSProperties } from "react";
 import { Music, Pause, Play } from "lucide-react";
 import type { AudioPreviewInfo, ObjectPreviewFileInfo } from "../../lib/db";
+import { itemDisplayName } from "../../lib/itemDisplay";
 import type { ItemWithTags } from "../../types";
 import { PreviewPropertyList } from "./PreviewPropertyList";
 import { formatClock, resolveMediaDurationSeconds, toAssetUrl } from "./previewFormat";
@@ -93,7 +94,7 @@ export function AudioPreviewBody({
             </div>
           )}
           <div className="min-w-0">
-            <p className="truncate font-medium text-[var(--text-primary)]">{audio?.title || item.name}</p>
+            <p className="truncate font-medium text-[var(--text-primary)]">{audio?.title || itemDisplayName(item)}</p>
             <p className="mt-1 truncate text-[length:calc(13px*var(--ui-font-scale,1))] text-[var(--text-muted)]">{artistAlbum || "音频对象"}</p>
           </div>
         </div>

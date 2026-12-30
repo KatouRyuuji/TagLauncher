@@ -180,6 +180,9 @@ where
         return None;
     }
     if item.hide_from_all {
+        if !has_library_descendants_iter(item.path, Some(item.id), make_iter()) {
+            return None;
+        }
         let root = nearest_browse_root_with(item.path, &make_iter);
         let dir = normalize_dir(item.path);
         return Some(BrowseTarget {
@@ -268,5 +271,10 @@ mod tests {
         let rt = browse_target(&root, false, &items).unwrap();
         assert_eq!(rt.root, "D:\\Lib\\Docs");
         assert_eq!(rt.dir, None);
+
+        // 空的隐藏子目录（库内无后代）返回 None，双击直接用系统资源管理器打开而不进入空白浏览页
+        let empty_hidden = e(23, "D:\\Lib\\Docs\\Empty", true, true);
+        let items_with_empty = vec![root, sub, deep, empty_hidden.clone()];
+        assert_eq!(browse_target(&empty_hidden, false, &items_with_empty), None);
     }
 }

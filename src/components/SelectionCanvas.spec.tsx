@@ -67,4 +67,55 @@ describe("SelectionCanvas 跨平台多选与 macOS Control+Click 右键保护", 
     fireEvent.click(screen.getByText("Item 3"), { button: 0, metaKey: true });
     expect(onSelectItems).toHaveBeenCalledWith([1, 2, 3]);
   });
+
+  it("框选回缩时即时取消移出选框的对象，列表变化裁剪时保留原有选中顺序", () => {
+    setMockPlatform("Win32");
+    const onSelectItems = vi.fn();
+    const rects = new Map([
+      [1, { left: 10, top: 10, right: 90, bottom: 90 }],
+      [2, { left: 10, top: 110, right: 90, bottom: 190 }],
+    ]);
+    const { rerender } = render(
+      <SelectionCanvas
+        itemIds={[1, 2]}
+        selectedItemIds={[]}
+        onSelectItems={onSelectItems}
+        getItemRects={() => rects}
+        dataRegion="marquee-canvas"
+      >
+        <div data-selectable-item-id="1">Item 1</div>
+        <div data-selectable-item-id="2">Item 2</div>
+      </SelectionCanvas>,
+    );
+
+    const canvas = document.querySelector("[data-region='marquee-canvas']") as HTMLElement;
+    canvas.setPointerCapture = vi.fn();
+    canvas.releasePointerCapture = vi.fn();
+    canvas.getBoundingClientRect = () => ({
+      left: 0, top: 0, right: 400, bottom: 400, width: 400, height: 400, x: 0, y: 0, toJSON: () => ({}),
+    });
+
+    // 拖大选框覆盖 1 和 2，再回缩仅覆盖 1，松开后最终只选中 [1]
+    fireEvent.pointerDown(canvas, { button: 0, pointerId: 1, clientX: 5, clientY: 5 });
+    fireEvent.pointerMove(canvas, { pointerId: 1, clientX: 95, clientY: 180 });
+    fireEvent.pointerMove(canvas, { pointerId: 1, clientX: 95, clientY: 80 });
+    fireEvent.pointerUp(canvas, { pointerId: 1, clientX: 95, clientY: 80 });
+    expect(onSelectItems).toHaveBeenLastCalledWith([1]);
+
+    // 视图重排但保留 3 与 1 时，原选中顺序 [3, 1]（末项活动焦点=1）不得被改写成 [1, 3]
+    onSelectItems.mockClear();
+    rerender(
+      <SelectionCanvas
+        itemIds={[1, 2, 3]}
+        selectedItemIds={[3, 1, 99]}
+        onSelectItems={onSelectItems}
+        dataRegion="marquee-canvas"
+      >
+        <div data-selectable-item-id="1">Item 1</div>
+        <div data-selectable-item-id="2">Item 2</div>
+        <div data-selectable-item-id="3">Item 3</div>
+      </SelectionCanvas>,
+    );
+    expect(onSelectItems).toHaveBeenCalledWith([3, 1]);
+  });
 });

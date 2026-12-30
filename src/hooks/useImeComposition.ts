@@ -36,5 +36,9 @@ export function useImeComposition<T>(apply: (value: T) => void) {
     [apply],
   );
 
-  return { onCompositionStart, onCompositionEnd, onChange, composingRef };
+  const onBlur = useCallback(() => {
+    composingRef.current = false;
+  }, []);
+
+  return { onCompositionStart, onCompositionEnd, onChange, onBlur, composingRef };
 }

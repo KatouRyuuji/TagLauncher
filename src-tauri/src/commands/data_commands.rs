@@ -133,6 +133,8 @@ pub fn set_data_directory(
     std::fs::write(&probe, b"probe").map_err(|e| format!("目标目录不可写: {}", e))?;
     std::fs::remove_file(&probe).ok();
 
+    // 在整库快照、落位与重定向前加 replacement 互斥锁，避免与并发恢复/迁移竞争。
+    let _replacement = db.begin_replacement()?;
     let target_db = new_dir.join(DB_FILE_NAME);
     let mut staged = None;
     if migrate {
@@ -165,15 +167,25 @@ pub fn set_data_directory(
         }
     }
 
-    // 只保护快照落位、重定向和冻结。前面的校验和临时快照可随退出取消。
-    let _replacement = db.begin_replacement()?;
-    if let Some(staged) = staged {
+    let moved_db = if let Some(staged) = staged {
         std::fs::rename(&staged.0, &target_db)
             .map_err(|e| format!("迁移失败：无法将快照落位到目标目录: {e}"))?;
-    }
+        true
+    } else {
+        false
+    };
     let default_dir = path_service::default_save_dir(&paths.root_dir);
     let redirect = if paths_equivalent(&new_dir, &default_dir) { None } else { Some(new_dir.as_path()) };
-    path_service::write_data_dir_redirect(&paths.root_dir, redirect)?;
+    if let Err(e) = path_service::write_data_dir_redirect(&paths.root_dir, redirect) {
+        // 重定向写入失败时清理刚落位的迁移副本，防止重试被误判为「目标目录已存在数据库」
+        if moved_db {
+            let target_str = target_db.to_string_lossy().to_string();
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{}", target_str, suffix));
+            }
+        }
+        return Err(e);
+    }
     // 重定向已生效：重启前对当前（旧）库的写入都会随重启丢失，冻结写入
     db.freeze_writes();
     Ok(())
@@ -182,7 +194,23 @@ pub fn set_data_directory(
 /// 恢复默认数据目录（%LOCALAPPDATA%\TagLauncher\Save\）。返回后需重启生效。
 #[tauri::command(async)]
 pub fn reset_data_directory(app: tauri::AppHandle, db: State<Database>) -> Result<(), String> {
+    crate::db::ensure_writes_allowed()?;
     let paths = path_service::resolve_app_paths(&app)?;
+    let default_dir = path_service::default_save_dir(&paths.root_dir);
+    if paths_equivalent(&paths.save_dir, &default_dir) {
+        return Err("当前已使用默认数据目录".to_string());
+    }
+    let default_db = default_dir.join(DB_FILE_NAME);
+    if default_db.exists() {
+        let source_version = validate_importable_db(&default_db)?;
+        let current_version = crate::db::live_schema_version(&db);
+        if current_version > 0 && source_version > current_version {
+            return Err(format!(
+                "默认目录中的数据库 schema 版本(v{})高于当前应用支持的版本(v{})，请升级 TagLauncher 后再恢复",
+                source_version, current_version
+            ));
+        }
+    }
     let _replacement = db.begin_replacement()?;
     path_service::write_data_dir_redirect(&paths.root_dir, None)?;
     // 与 set_data_directory 同理：重启前对当前库的写入都会随重启丢失，冻结写入
@@ -371,8 +399,10 @@ pub fn import_data(
     snapshot_live_db(&db, &safety_backup)?;
 
     // 与云恢复同一策略：导入后保留本机 AI / WebDAV 凭据，避免被来源库覆盖。
+    // 覆盖→回填凭据→冻结全程持有 pause_readers，防止窗口期内并发读/维护任务访问半状态库。
     let _replacement = db.begin_replacement()?;
     let local_secrets = crate::commands::sync_commands::read_local_secrets(&db)?;
+    let _pause = db.pause_readers();
 
     // 用 Backup API 把来源库内容灌入"当前打开的连接"（避免 Windows 文件占用/页缓存不一致）。
     // 一旦覆盖失败，立即用安全备份把实库回滚到导入前状态，再返回错误。

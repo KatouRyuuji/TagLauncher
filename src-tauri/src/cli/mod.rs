@@ -20,8 +20,21 @@ pub fn resolve_db_path() -> Result<PathBuf, String> {
     Ok(save_dir.join("taglauncher.db"))
 }
 
-/// 打开实库。数据库缺失/残骸时拒绝静默新建空库——CLI 面向「已初始化」的安装，
-/// 找不到库多半意味着主程序从未运行或数据目录被重定向过，应显式报错。
+/// 以只读方式打开实库（供 `tl list / search / get / stats` 等只读命令使用）：
+/// 零写库、不阻塞 GUI 写事务、不触发运行中 GUI 误判外部变更，也不破坏 `db.clean_shutdown` 哨兵。
+pub fn open_readonly_conn() -> Result<rusqlite::Connection, String> {
+    let path = resolve_db_path()?;
+    if !path.exists() {
+        return Err(format!(
+            "数据库不存在：{}\n请先运行一次 TagLauncher 主程序完成初始化（或在主程序中设置数据目录）。",
+            path.display()
+        ));
+    }
+    Database::open_readonly(&path).map_err(|e| format!("只读打开数据库失败（{}）: {}", path.display(), e))
+}
+
+/// 以可写方式打开实库（供 `tl add / remove / launch / tag / fav / tui` 等使用）。
+/// 不改写 GUI 的 `db.clean_shutdown` 哨兵，库版本已最新时也不执行多余 DDL 写事务。
 pub fn open_db() -> Result<Database, String> {
     let path = resolve_db_path()?;
     if !path.exists() {
@@ -30,7 +43,7 @@ pub fn open_db() -> Result<Database, String> {
             path.display()
         ));
     }
-    Database::new(&path).map_err(|e| format!("打开数据库失败（{}）: {}", path.display(), e))
+    Database::open_for_cli(&path).map_err(|e| format!("打开数据库失败（{}）: {}", path.display(), e))
 }
 
 /// 库概览统计（`tl stats` 使用）。

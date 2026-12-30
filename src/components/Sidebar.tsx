@@ -800,7 +800,7 @@ export function Sidebar({
         </div>
       )}
 
-      <div ref={tagScrollRef} className="min-h-0 flex-1 overflow-y-auto px-2 py-3">
+      <div ref={tagScrollRef} className="relative min-h-0 flex-1 overflow-y-auto px-2 py-3">
         {visibleSection === "tags" && (
           <div className="space-y-5">
             <section aria-labelledby="sidebar-tags-label">
@@ -1083,17 +1083,22 @@ export function Sidebar({
               await onUpdateTag(editingTag.id, name, color);
             } else {
               const existing = findTagByNameInsensitive(tags, name);
-              if (existing) showToast(`标签「${existing.name}」已存在`, "info");
-              else await onAddTag(name, color);
+              if (existing) {
+                showToast(`标签「${existing.name}」已存在`, "info");
+                return;
+              }
+              await onAddTag(name, color);
             }
             setEditingTag(null);
             setShowAddTag(false);
           }}
-          onDelete={editingTag ? () => {
-            void onRemoveTag(editingTag.id).catch((err: unknown) =>
-              showToast(`删除标签失败：${err instanceof Error ? err.message : String(err)}`, "error"),
-            );
-            setEditingTag(null);
+          onDelete={editingTag ? async () => {
+            try {
+              await onRemoveTag(editingTag.id);
+              setEditingTag(null);
+            } catch (err: unknown) {
+              showToast(`删除标签失败：${err instanceof Error ? err.message : String(err)}`, "error");
+            }
           } : undefined}
           onClose={() => {
             setEditingTag(null);
@@ -1113,12 +1118,17 @@ export function Sidebar({
           hasChildren={editingCabinet ? cabinets.some((entry) => entry.parent_id === editingCabinet.id) : false}
           onSave={async (name, color, folder, parentId) => {
             if (editingCabinet) {
-              await onUpdateCabinet(editingCabinet.id, name, color);
-              if (parentId !== undefined && parentId !== (editingCabinet.parent_id ?? null)) {
-                await onSetCabinetParent?.(editingCabinet.id, parentId);
+              let current = editingCabinet;
+              await onUpdateCabinet(current.id, name, color);
+              current = { ...current, name, color };
+              setEditingCabinet(current);
+              if (parentId !== undefined && parentId !== (current.parent_id ?? null)) {
+                await onSetCabinetParent?.(current.id, parentId);
+                current = { ...current, parent_id: parentId };
+                setEditingCabinet(current);
               }
-              if (folder !== editingCabinet.folder_path) {
-                await onSetCabinetFolder?.(editingCabinet.id, folder);
+              if (folder !== current.folder_path) {
+                await onSetCabinetFolder?.(current.id, folder);
               }
             } else {
               const created = await onAddCabinet(name, color) as Cabinet;
@@ -1136,11 +1146,13 @@ export function Sidebar({
             setEditingCabinet(null);
             setShowAddCabinet(false);
           }}
-          onDelete={editingCabinet ? () => {
-            void onRemoveCabinet(editingCabinet.id).catch((err: unknown) =>
-              showToast(`删除文件柜失败：${err instanceof Error ? err.message : String(err)}`, "error"),
-            );
-            setEditingCabinet(null);
+          onDelete={editingCabinet ? async () => {
+            try {
+              await onRemoveCabinet(editingCabinet.id);
+              setEditingCabinet(null);
+            } catch (err: unknown) {
+              showToast(`删除文件柜失败：${err instanceof Error ? err.message : String(err)}`, "error");
+            }
           } : undefined}
           onClose={() => {
             setEditingCabinet(null);

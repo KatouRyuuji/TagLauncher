@@ -22,7 +22,7 @@ import { AiTaggingModal } from "./components/AiTaggingModal";
 import { StatusBar } from "./components/StatusBar";
 import { TagFilterBar } from "./components/TagFilterBar";
 import { WorkspaceScopeHeader } from "./components/WorkspaceScopeHeader";
-import { useItems } from "./hooks/useItems";
+import { CLEAR_SELECTION_EVENT, useItems } from "./hooks/useItems";
 import { useTags } from "./hooks/useTags";
 import { useCabinets } from "./hooks/useCabinets";
 import { TagColorSlotSync } from "./hooks/useTagColorSlotSync";
@@ -39,6 +39,7 @@ import { useAppStore } from "./stores/appStore";
 import { useQuickLocate } from "./hooks/useQuickLocate";
 import { useInternalDragStore } from "./stores/internalDragStore";
 import { copyText } from "./lib/clipboard";
+import { itemDisplayName } from "./lib/itemDisplay";
 import { formatPathCopy, idsNeedingFavoriteToggle } from "./lib/itemQuery";
 import { ensurePinyin } from "./lib/pinyinProvider";
 import { useVersionCheck } from "./hooks/useVersionCheck";
@@ -53,6 +54,7 @@ import { initModRuntime } from "./lib/modRuntime";
 import { ToastContainer } from "./components/ToastContainer";
 import { FloatingPanels } from "./components/FloatingPanels";
 import * as db from "./lib/db";
+import { pickRebindTarget } from "./lib/importDialogs";
 import { showToast } from "./lib/toast";
 import { installListDiagHotkey } from "./lib/listDiagnostics";
 
@@ -87,6 +89,7 @@ function App() {
     setItemNote,
     setItemAlias,
     renameItem,
+    rebindItem,
     batchRename,
     undoBatchRename,
     launchItem,
@@ -98,6 +101,7 @@ function App() {
     removeItemFromCabinet,
     removeItemsFromCabinet,
     findItemById,
+    loadAll,
     refresh,
     relocateMissing,
     confirmSignatureRelocations,
@@ -170,6 +174,12 @@ function App() {
 
   useCardPointerHighlight();
 
+  useEffect(() => {
+    const onClear = () => setSelectedItemIds([]);
+    window.addEventListener(CLEAR_SELECTION_EVENT, onClear);
+    return () => window.removeEventListener(CLEAR_SELECTION_EVENT, onClear);
+  }, []);
+
   // 向 Mod 同步当前复选集合，使 Mod 可读取选择上下文并监听变化（onSelectionChanged）
   useEffect(() => {
     notifySelectionChanged(selectedItemIds);
@@ -212,11 +222,11 @@ function App() {
   // 宿主自身刷新也会触发该广播，订阅它会形成自维持无限刷新回路。
   useEffect(() => {
     return onModWrite((kind) => {
-      if (kind === "items") void refresh();
+      if (kind === "items") void loadAll();
       else if (kind === "tags") void refreshTags();
       else void refreshCabinets();
     });
-  }, [refresh, refreshTags, refreshCabinets]);
+  }, [loadAll, refreshTags, refreshCabinets]);
 
   const recentLaunchRef = useRef<Map<number, number>>(new Map());
   const [showSettings, setShowSettings] = useState(false);
@@ -314,7 +324,8 @@ function App() {
         return;
       }
       recentLaunchRef.current.set(itemId, now);
-      const name = findItemById(itemId)?.name;
+      const found = findItemById(itemId);
+      const name = found ? itemDisplayName(found) : undefined;
       useAppStore.getState().setActivityNotice(name ? `正在打开「${name}」` : "正在打开");
       try {
         await launchItem(itemId);
@@ -350,8 +361,8 @@ function App() {
         setSelectedItemIds([]);
         return;
       }
-      // 只有文件夹可能进入库内逐级浏览；普通文件一律直接启动（不再为文件额外查询 browseTarget）
-      if (item && state.selectedCabinetId === null && item.type === "folder") {
+      // 只有未失效文件夹可能进入库内逐级浏览；失效文件夹走启动链路触发自愈/重定位或明确失效提示，普通文件直接启动
+      if (item && state.selectedCabinetId === null && item.type === "folder" && !item.is_missing) {
         const target = await db.browseTarget(itemId).catch(() => null);
         if (target) {
           if (state.searchQuery || state.searchInputValue) {
@@ -498,17 +509,16 @@ function App() {
       selectedItems.some((item) => !item.is_favorite),
     [orderedSelectedIds.length, selectedItems, selectedItemsSettled],
   );
-  const handleToggleSelectedFavorite = useCallback(() => {
-    void resolveSelectedItems()
-      .then((items) => {
-        if (items.length === 0) return;
-        const target = items.some((item) => !item.is_favorite);
-        const ids = idsNeedingFavoriteToggle(items);
-        return setFavorites(ids, target).catch(() => {});
-      })
-      .catch((error: unknown) => {
-        showToast(`读取选中项目失败：${error instanceof Error ? error.message : String(error)}`, "error");
-      });
+  const handleToggleSelectedFavorite = useCallback(async () => {
+    try {
+      const items = await resolveSelectedItems();
+      if (items.length === 0) return;
+      const target = items.some((item) => !item.is_favorite);
+      const ids = idsNeedingFavoriteToggle(items);
+      await setFavorites(ids, target).catch(() => {});
+    } catch (error: unknown) {
+      showToast(`读取选中项目失败：${error instanceof Error ? error.message : String(error)}`, "error");
+    }
   }, [resolveSelectedItems, setFavorites]);
 
   const handleCopySelectedPaths = useCallback(() => {
@@ -543,9 +553,11 @@ function App() {
     selectedItems,
     previewItem,
     typeahead,
+    loadItems,
     selectedItemIds,
     setSelectedItemIds,
     onLaunch: (id) => { void handleOpenItem(id); },
+    onPreviewLaunch: (id) => { void handleLaunchItem(id); },
     onNavigateUp: handleNavigateUp,
     onRemoveSelected: () => { void requestBatchRemoveFromApp(); },
     onToggleSelectedFavorite: handleToggleSelectedFavorite,
@@ -680,7 +692,15 @@ function App() {
           <ItemGrid {...viewProps} />
         )}
         <BatchSelectionToolbar
-          suppressed={previewItemId !== null || commandPaletteOpen}
+          suppressed={
+            previewItemId !== null ||
+            commandPaletteOpen ||
+            renameItemId !== null ||
+            batchRenameOpen ||
+            tagEditorItemId !== null ||
+            noteEditorItemId !== null ||
+            aliasEditorItemId !== null
+          }
           selectedCount={isDraggingItem ? 0 : selectedItemIds.length}
           totalCount={view.ids.length}
           tags={tags}
@@ -720,6 +740,20 @@ function App() {
           missingItems={missingItems}
           onRelocateMissing={relocateMissing}
           onConfirmRelocations={confirmSignatureRelocations}
+          onRebindMissing={async (targetItem) => {
+            let picked: string | null;
+            try {
+              picked = await pickRebindTarget(targetItem.type === "folder");
+            } catch (err) {
+              showToast(`无法打开选择框：${err instanceof Error ? err.message : String(err)}`, "error");
+              return;
+            }
+            if (!picked) return;
+            const res = await rebindItem(targetItem.id, picked);
+            if (res.mergedIds.length > 0) {
+              setSelectedItemIds((current) => current.filter((id) => !res.mergedIds.includes(id)));
+            }
+          }}
           onRemoveMissing={removeItems}
         />
         <ItemDropActions

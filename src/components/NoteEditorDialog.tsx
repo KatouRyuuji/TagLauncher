@@ -5,6 +5,7 @@ import type { ItemWithTags } from "../types";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { isImeKeyboardEvent } from "../lib/itemQuery";
+import { itemDisplayName } from "../lib/itemDisplay";
 import { DialogHeader } from "./DialogHeader";
 
 /** 备注上限（按字符计），与后端 NOTE_MAX_CHARS 一致。 */
@@ -62,7 +63,7 @@ export function NoteEditorDialog({ item, onSave, onClose }: NoteEditorDialogProp
         aria-label="编辑备注"
         onClick={(event) => event.stopPropagation()}
       >
-        <DialogHeader title={`${item.name}的备注`} onClose={handleClose} disabled={saving} />
+        <DialogHeader title={`${itemDisplayName(item)}的备注`} onClose={handleClose} disabled={saving} />
 
         <div className="dialog-body">
           <textarea

@@ -609,13 +609,17 @@ async function setItemTags(itemId: number, tagIds: number[]): Promise<void> { aw
 // 单条启动：成功后派发 notifyItemLaunched，与批量 launchItems 及宿主
 // useItems.launchItem 的契约保持一致（订阅方在三条路径都能收到启动事件）。
 async function launchItem(id: number): Promise<void> {
-  await db.launchItem(id);
-  // 查名失败降级为 #id（同批量路径的取舍），不得掩盖启动结果本身
-  let name = `#${id}`;
   try {
-    name = (await db.getItem(id)).name;
-  } catch { /* 查名失败时按 #id 展示 */ }
-  notifyItemLaunched(id, name);
+    await db.launchItem(id);
+    // 查名失败降级为 #id（同批量路径的取舍），不得掩盖启动结果本身
+    let name = `#${id}`;
+    try {
+      name = (await db.getItem(id)).name;
+    } catch { /* 查名失败时按 #id 展示 */ }
+    notifyItemLaunched(id, name);
+  } finally {
+    await notifyItemsRefreshed();
+  }
 }
 async function toggleFavorite(id: number): Promise<boolean> { const r = await db.toggleFavorite(id); await notifyItemsRefreshed(); return r; }
 async function addCabinet(name: string, color: string): Promise<Cabinet> { const r = await db.addCabinet(name, color); await notifyCabinetsRefreshed(); return r; }
@@ -664,6 +668,7 @@ async function launchItems(ids: number[]): Promise<void> {
   for (const id of ids) {
     if (!failed.includes(id)) notifyItemLaunched(id, nameById.get(id) ?? `#${id}`);
   }
+  await notifyItemsRefreshed();
   if (failed.length > 0) {
     const names = failed.map((id) => nameById.get(id) ?? `#${id}`).join("、");
     throw new Error(`${failed.length} 个对象启动失败：${names}`);

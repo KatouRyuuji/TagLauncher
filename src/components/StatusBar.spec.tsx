@@ -6,8 +6,9 @@
 // ============================================================================
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StatusBar } from "./StatusBar";
+import { FOLDER_WATCH_CHANGED_EVENT } from "../hooks/useItems";
 import * as db from "../lib/db";
 import { useAppStore } from "../stores/appStore";
 import type { ItemWithTags } from "../types";
@@ -255,8 +256,20 @@ describe("StatusBar 监视状态轮询与隐藏态降频", () => {
       // 恢复可见：立即刷新一次并恢复 4s 轮询
       setHidden(false);
       expect(spy).toHaveBeenCalledTimes(3);
-      vi.advanceTimersByTime(4000);
+      // 监视变更事件立即刷新计数，不必等待 4s
+      window.dispatchEvent(new Event(FOLDER_WATCH_CHANGED_EVENT));
       expect(spy).toHaveBeenCalledTimes(4);
+      vi.advanceTimersByTime(4000);
+      expect(spy).toHaveBeenCalledTimes(5);
+
+      // 瞬态状态提示 4 秒后自动消退
+      act(() => {
+        useAppStore.getState().setActivityNotice("列表已是最新");
+      });
+      act(() => {
+        vi.advanceTimersByTime(4000);
+      });
+      expect(useAppStore.getState().activityNotice).toBeNull();
 
       unmount();
     } finally {

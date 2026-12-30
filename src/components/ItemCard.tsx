@@ -5,7 +5,6 @@ import { ContextMenu } from "./ContextMenu";
 import { DraggableTagList } from "./DraggableTagList";
 import { FavoriteStar } from "./FavoriteStar";
 import { ItemDragHandle } from "./ItemDragHandle";
-import { ItemTagsEditor } from "./ItemTagsEditor";
 import { ItemVisualIcon } from "./ItemVisualIcon";
 import { useItemDragStart } from "./useItemDragStart";
 import { cardOpenLabel } from "../lib/itemActionCopy";
@@ -126,7 +125,7 @@ function ItemOpenButton({
         event.stopPropagation();
       }}
       title={label}
-      aria-label={`${label} ${item.name}`}
+      aria-label={`${label} ${itemDisplayName(item)}`}
       className={`inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-md)] text-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-[var(--text-invert)] ${
         inline
           ? "bg-transparent"
@@ -144,13 +143,10 @@ function ItemOpenButton({
 
 function ItemCardBody({
   item,
-  tags,
   cabinets,
   currentCabinetId,
   onLaunch,
   onRemoveTagFromItem,
-  onAddNewTagToItem,
-  onRecycleNewTags,
   onSetTags,
   onToggleFavorite,
   onAddItemToCabinet,
@@ -173,7 +169,7 @@ function ItemCardBody({
 }: ItemCardProps & { ui: ItemHostUiState }) {
   const iconLayout = variant === "icon";
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
-  const [showTagEditor, setShowTagEditor] = useState(false);
+  const openTagEditor = () => useAppStore.getState().setTagEditorItemId(item.id);
   const tagDragOver = useInternalDragStore((state) =>
     state.drag?.kind === "tag" &&
     state.hoverTarget?.kind === "tag-item" &&
@@ -206,14 +202,14 @@ function ItemCardBody({
   const fileSuffix = getFileSuffix(item);
   const { searchQuery, iconSizeScale, cardSizeScale, showRecent, showNotes, modSlots } = ui;
   const openNoteEditor = () => useAppStore.getState().setNoteEditorItemId(item.id);
-  const showMetaLine = cardSizeScale >= 1.45 || showRecent;
+  const showMetaLine = cardSizeScale >= 1.45 || showRecent || Boolean(item.is_missing);
   const lastUsedText = showMetaLine ? formatRelativeTime(item.last_used_at) : "";
   const metaLine = !showMetaLine
     ? ""
-    : lastUsedText !== ""
-      ? `上次使用 ${lastUsedText}`
-      : item.is_missing
-        ? "失效 · 可找回"
+    : item.is_missing
+      ? "失效 · 可找回"
+      : lastUsedText !== ""
+        ? `上次使用 ${lastUsedText}`
         : "";
 
   const headerSlotRef = useSlotContainer(modSlots.header, item);
@@ -301,7 +297,7 @@ function ItemCardBody({
             )}
             {iconSizeScale >= 1.5 && (
               <div className="mt-1.5 w-full" onClick={(event) => event.stopPropagation()}>
-                <DraggableTagList item={item} searchQuery={searchQuery} onReorder={onSetTags} onRemoveTag={onRemoveTagFromItem} maxVisible={cardSizeScale < 0.9 ? 1 : undefined} onAdd={() => setShowTagEditor(true)} />
+                <DraggableTagList item={item} searchQuery={searchQuery} onReorder={onSetTags} onRemoveTag={onRemoveTagFromItem} maxVisible={cardSizeScale < 0.9 ? 1 : undefined} onAdd={openTagEditor} />
               </div>
             )}
           </>
@@ -333,7 +329,7 @@ function ItemCardBody({
                   )}
                 </div>
                 {showMetaLine && metaLine !== "" && (
-                  <p className={`mt-0.5 truncate text-[length:calc(12px*var(--ui-font-scale,1))] leading-4 ${item.is_missing && lastUsedText === "" ? "text-[var(--color-warning-ink)]" : "text-[var(--text-faint)]"}`}>
+                  <p className={`mt-0.5 truncate text-[length:calc(12px*var(--ui-font-scale,1))] leading-4 ${item.is_missing ? "text-[var(--color-warning-ink)]" : "text-[var(--text-faint)]"}`}>
                     {metaLine}
                   </p>
                 )}
@@ -378,7 +374,7 @@ function ItemCardBody({
             )}
 
             <div className="mt-2 min-h-6">
-              <DraggableTagList item={item} searchQuery={searchQuery} onReorder={onSetTags} onRemoveTag={onRemoveTagFromItem} maxVisible={cardSizeScale < 0.9 ? 1 : undefined} onAdd={() => setShowTagEditor(true)} />
+              <DraggableTagList item={item} searchQuery={searchQuery} onReorder={onSetTags} onRemoveTag={onRemoveTagFromItem} maxVisible={cardSizeScale < 0.9 ? 1 : undefined} onAdd={openTagEditor} />
             </div>
 
             {modSlots.footer.length > 0 && (
@@ -400,26 +396,12 @@ function ItemCardBody({
           onLaunch={onLaunch}
           onRemove={() => void onRequestRemoveFromApp(item.id)}
           onRemoveFiles={() => void onRequestRemoveFromApp(item.id, { forceDialog: true, preferDeleteFiles: true })}
-          onEditTags={() => setShowTagEditor(true)}
+          onEditTags={openTagEditor}
           onToggleFavorite={onToggleFavorite}
           onPreview={() => useAppStore.getState().setPreviewItemId(item.id)}
           onAddItemToCabinet={onAddItemToCabinet}
           onRemoveItemFromCabinet={onRemoveItemFromCabinet}
           onUpdateThumbnail={onUpdateThumbnail}
-        />
-      )}
-
-      {showTagEditor && (
-        <ItemTagsEditor
-          item={item}
-          tags={tags}
-          onSave={async (tagIds) => {
-            await onSetTags(item.id, tagIds);
-            setShowTagEditor(false);
-          }}
-          onAddNewTag={async (name, baseTagIds) => onAddNewTagToItem(item.id, name, baseTagIds)}
-          onRecycleNewTags={onRecycleNewTags}
-          onClose={() => setShowTagEditor(false)}
         />
       )}
     </>

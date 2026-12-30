@@ -57,7 +57,22 @@ function IgnoredPathsDialog({ paths, onClose }: { paths: string[]; onClose: () =
   const trapRef = useFocusTrap<HTMLDivElement>({ active: true });
   useEscapeKey(onClose, !busy);
 
-  const allChecked = paths.length > 0 && paths.every((path) => checked.has(path));
+  // 弹窗打开期间若有外部操作解除部分忽略项，同步裁掉已失效勾选，避免计数虚高
+  useEffect(() => {
+    const valid = new Set(paths);
+    setChecked((current) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const path of current) {
+        if (valid.has(path)) next.add(path);
+        else changed = true;
+      }
+      return changed ? next : current;
+    });
+  }, [paths]);
+
+  const checkedCount = paths.reduce((n, p) => (checked.has(p) ? n + 1 : n), 0);
+  const allChecked = paths.length > 0 && checkedCount === paths.length;
   const toggle = (path: string) =>
     setChecked((current) => {
       const next = new Set(current);
@@ -104,22 +119,28 @@ function IgnoredPathsDialog({ paths, onClose }: { paths: string[]; onClose: () =
           <p className="mt-2 text-sm leading-6 text-[var(--text-secondary)]">
             这些文件或文件夹不再自动导入。恢复追踪后，监视会把它们重新导入库里。
           </p>
-          <ul className="mt-4 max-h-[50vh] space-y-0.5 overflow-y-auto rounded-[var(--radius-md)] bg-[var(--surface-recessed)] p-1.5">
-            {paths.length > 1 && (
-              <li>
-                <CheckRow
-                  checked={allChecked}
-                  label="全选"
-                  onClick={() => setChecked(allChecked ? new Set() : new Set(paths))}
-                />
-              </li>
-            )}
-            {paths.map((path) => (
-              <li key={path}>
-                <CheckRow checked={checked.has(path)} label={truncatePathMiddle(path, 64)} title={path} onClick={() => toggle(path)} />
-              </li>
-            ))}
-          </ul>
+          {paths.length === 0 ? (
+            <p className="mt-4 rounded-[var(--radius-md)] bg-[var(--surface-recessed)] px-4 py-6 text-center text-sm text-[var(--text-muted)]">
+              当前没有已忽略的对象
+            </p>
+          ) : (
+            <ul className="mt-4 max-h-[50vh] space-y-0.5 overflow-y-auto rounded-[var(--radius-md)] bg-[var(--surface-recessed)] p-1.5">
+              {paths.length > 1 && (
+                <li>
+                  <CheckRow
+                    checked={allChecked}
+                    label="全选"
+                    onClick={() => setChecked(allChecked ? new Set() : new Set(paths))}
+                  />
+                </li>
+              )}
+              {paths.map((path) => (
+                <li key={path}>
+                  <CheckRow checked={checked.has(path)} label={truncatePathMiddle(path, 64)} title={path} onClick={() => toggle(path)} />
+                </li>
+              ))}
+            </ul>
+          )}
           <div className="mt-6 flex items-center justify-end gap-2">
             <button type="button" onClick={onClose} disabled={busy} className="action-button">
               关闭
@@ -127,10 +148,10 @@ function IgnoredPathsDialog({ paths, onClose }: { paths: string[]; onClose: () =
             <button
               type="button"
               onClick={() => void restore()}
-              disabled={busy || checked.size === 0}
+              disabled={busy || checkedCount === 0}
               className="action-button action-button-primary disabled:opacity-50"
             >
-              {busy ? "正在恢复…" : `恢复追踪（${checked.size}）`}
+              {busy ? "正在恢复…" : `恢复追踪（${checkedCount}）`}
             </button>
           </div>
         </div>

@@ -120,6 +120,9 @@ unsafe fn execute_sta_job(
     output_path: &Path,
     kind: JobKind,
 ) -> Result<(), String> {
+    // Win32 Shell API（SHCreateItemFromParsingName / IPersistFile / SHGetFileInfoW）不兼容 `/` 或 `\\?\`
+    let normalized = crate::services::item_service::normalize_user_path(input_path).replace('/', "\\");
+    let input_path = normalized.as_str();
     let seq = PENDING_SEQ.fetch_add(1, Ordering::Relaxed);
     let pending = output_path.with_extension(format!("{}.{}.pending", std::process::id(), seq));
 
@@ -146,8 +149,34 @@ unsafe fn execute_sta_job(
                 })
             }
         }
-        JobKind::ShellIcon => save_shell_image_png_inner(input_path, &pending, 128, SIIGBF_ICONONLY),
-        JobKind::ShortcutIcon => save_shortcut_icon_png_inner(input_path, &pending),
+        JobKind::ShellIcon => {
+            if is_cloud_placeholder(input_path) {
+                // 云占位文件（如 OneDrive Files On-Demand 下的 .exe/.ico）禁止触发网络水合下载：
+                // 仅查本地 Shell 缓存，未命中则按扩展名属性（SHGFI_USEFILEATTRIBUTES）取通用关联图标。
+                save_shell_image_png_inner(
+                    input_path,
+                    &pending,
+                    128,
+                    SIIGBF_ICONONLY | SIIGBF_INCACHEONLY,
+                )
+                .or_else(|_| save_file_icon_by_attributes_png(input_path, &pending))
+            } else {
+                save_shell_image_png_inner(input_path, &pending, 128, SIIGBF_ICONONLY)
+            }
+        }
+        JobKind::ShortcutIcon => {
+            if is_cloud_placeholder(input_path) {
+                // 云占位 `.lnk` 禁止经 IPersistFile::Load 读取文件内容以免触发 OneDrive 水合下载，仅回退 Shell 缓存图标
+                save_shell_image_png_inner(
+                    input_path,
+                    &pending,
+                    128,
+                    SIIGBF_ICONONLY | SIIGBF_INCACHEONLY,
+                )
+            } else {
+                save_shortcut_icon_png_inner(input_path, &pending)
+            }
+        }
     };
 
     let final_res = extract_res.and_then(|_| {
@@ -335,6 +364,33 @@ unsafe fn save_file_icon_png(input_path: &str, output_path: &Path) -> Result<(),
     );
     if result == 0 || info.hIcon.is_null() {
         return Err("关联图标不可用".to_string());
+    }
+    let saved = save_icon_as_png(info.hIcon, output_path);
+    DestroyIcon(info.hIcon);
+    saved
+}
+
+/// 仅凭文件名与属性取系统默认关联图标（SHGFI_USEFILEATTRIBUTES），不访问文件内容、不触发云盘水合下载。
+unsafe fn save_file_icon_by_attributes_png(
+    input_path: &str,
+    output_path: &Path,
+) -> Result<(), String> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+    use windows_sys::Win32::UI::Shell::SHGFI_USEFILEATTRIBUTES;
+    let attrs = match std::fs::symlink_metadata(input_path) {
+        Ok(m) if m.is_dir() => FILE_ATTRIBUTE_DIRECTORY,
+        _ => FILE_ATTRIBUTE_NORMAL,
+    };
+    let mut info: SHFILEINFOW = std::mem::zeroed();
+    let result = SHGetFileInfoW(
+        to_wide(input_path).as_ptr(),
+        attrs,
+        &mut info,
+        std::mem::size_of::<SHFILEINFOW>() as u32,
+        SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+    );
+    if result == 0 || info.hIcon.is_null() {
+        return Err("按属性取关联图标不可用".to_string());
     }
     let saved = save_icon_as_png(info.hIcon, output_path);
     DestroyIcon(info.hIcon);

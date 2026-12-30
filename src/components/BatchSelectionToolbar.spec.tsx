@@ -6,10 +6,11 @@
 // ============================================================================
 
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { BatchSelectionToolbar } from "./BatchSelectionToolbar";
 import { useAppStore } from "../stores/appStore";
+import { popOverlay, pushOverlay } from "../lib/overlayGate";
 
 function deferred() {
   let resolve!: () => void;
@@ -175,5 +176,20 @@ describe("BatchSelectionToolbar 批量操作进行中状态", () => {
     await waitFor(() => {
       expect(screen.getByTestId("batch-toolbar")).toHaveAttribute("aria-busy", "false");
     });
+  });
+
+  it("右键浮层打开时自动收起已展开的子菜单，浮层关闭后不再幽灵重弹", async () => {
+    const user = userEvent.setup();
+    renderToolbar({ selectedCount: 3 });
+    await user.click(screen.getByRole("button", { name: "加入标签" }));
+    expect(screen.getByText("将加到 3 个对象")).toBeInTheDocument();
+
+    act(() => pushOverlay());
+    expect(screen.queryByTestId("batch-toolbar")).not.toBeInTheDocument();
+    expect(screen.queryByText("将加到 3 个对象")).not.toBeInTheDocument();
+
+    act(() => popOverlay());
+    expect(screen.getByTestId("batch-toolbar")).toBeInTheDocument();
+    expect(screen.queryByText("将加到 3 个对象")).not.toBeInTheDocument();
   });
 });

@@ -1,14 +1,17 @@
 import { useEffect, useState } from "react";
 import { itemDisplayName, itemNameTitle } from "../lib/itemDisplay";
 import { createPortal } from "react-dom";
-import { Copy, FolderOpen, Play, ScanSearch, StickyNote, TriangleAlert, X } from "lucide-react";
+import { Copy, FolderOpen, Link2, Play, ScanSearch, StickyNote, TriangleAlert, X } from "lucide-react";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { ITEM_REBIND_REQUEST_EVENT, ITEM_REFRESH_EVENT } from "../hooks/useItems";
 import { useItemVisual } from "../hooks/useItemVisual";
 import { copyText } from "../lib/clipboard";
 import * as db from "../lib/db";
+import { pickRebindTarget } from "../lib/importDialogs";
 import { cardOpenLabel, openMenuLabel } from "../lib/itemActionCopy";
 import { getTypeLabel } from "../lib/itemUtils";
+import { showToast } from "../lib/toast";
 import { useAppStore } from "../stores/appStore";
 import type { ItemWithTags } from "../types";
 import { AudioPreviewBody } from "./preview/AudioPreviewBody";
@@ -32,6 +35,7 @@ export function QuickPreview({ item: loadedItem, gone, onLaunch, onAddItems }: Q
   const setPreviewItemId = useAppStore((state) => state.setPreviewItemId);
   const setSelectedTagIds = useAppStore((state) => state.setSelectedTagIds);
   const noteEditorOpen = useAppStore((state) => state.noteEditorItemId !== null);
+  const [rebinding, setRebinding] = useState(false);
   const item = previewItemId != null && loadedItem?.id === previewItemId ? loadedItem : null;
   // 备注弹窗叠在预览之上时交出焦点陷阱，避免两层陷阱争抢 Tab 焦点
   const trapRef = useFocusTrap<HTMLDivElement>({ active: item !== null && !noteEditorOpen });
@@ -43,9 +47,35 @@ export function QuickPreview({ item: loadedItem, gone, onLaunch, onAddItems }: Q
     if (gone) setPreviewItemId(null);
   }, [gone, previewItemId, setPreviewItemId]);
 
+  useEffect(() => {
+    setRebinding(false);
+  }, [previewItemId]);
+
   if (!item) return null;
 
   const isFolder = item.type === "folder";
+
+  const handleRebind = () => {
+    if (rebinding) return;
+    setRebinding(true);
+    void (async () => {
+      try {
+        let picked: string | null;
+        try {
+          picked = await pickRebindTarget(isFolder);
+        } catch (e) {
+          showToast(`无法打开选择框：${e instanceof Error ? e.message : String(e)}`, "error");
+          return;
+        }
+        if (!picked) return;
+        window.dispatchEvent(
+          new CustomEvent(ITEM_REBIND_REQUEST_EVENT, { detail: { id: item.id, newPath: picked } }),
+        );
+      } finally {
+        setRebinding(false);
+      }
+    })();
+  };
 
   return createPortal(
     <div
@@ -103,21 +133,33 @@ export function QuickPreview({ item: loadedItem, gone, onLaunch, onAddItems }: Q
             <div role="alert" className="flex items-start gap-3 rounded-[var(--radius-md)] border border-[color-mix(in_srgb,var(--color-warning)_28%,transparent)] bg-[var(--status-warning-bg)] p-4 text-sm text-[var(--color-warning-ink)]">
               <TriangleAlert aria-hidden="true" size={18} strokeWidth={1.8} className="mt-0.5 shrink-0" />
               <div>
-                <p>项目已失效，无法预览当前文件。归类仍保留，文件恢复后会自动关联。</p>
-                <button
-                  type="button"
-                  className="action-button mt-3"
-                  onClick={() => {
-                    setPreviewItemId(null);
-                    useAppStore.getState().setMissingReviewOpen(true);
-                  }}
-                >
-                  查看失效项目
-                </button>
+                <p>项目已失效，无法预览当前文件。归类仍保留，文件恢复后会自动关联，也可直接重新绑定到新位置。</p>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    className="action-button action-button-primary disabled:opacity-45"
+                    disabled={rebinding}
+                    onClick={handleRebind}
+                  >
+                    <Link2 aria-hidden="true" size={15} strokeWidth={1.8} />
+                    {rebinding ? "选择中…" : isFolder ? "重新绑定文件夹…" : "重新绑定文件…"}
+                  </button>
+                  <button
+                    type="button"
+                    className="action-button"
+                    onClick={() => {
+                      setPreviewItemId(null);
+                      useAppStore.getState().setMissingReviewOpen(true);
+                    }}
+                  >
+                    查看失效项目
+                  </button>
+                </div>
               </div>
             </div>
           ) : (
             <PreviewBody
+              key={`${item.id}:${item.path}`}
               item={item}
               onAddItems={onAddItems}
               onTagSelect={(tagId) => {
@@ -145,8 +187,11 @@ export function QuickPreview({ item: loadedItem, gone, onLaunch, onAddItems }: Q
             </button>
             <button
               type="button"
-              className="action-button action-button-primary"
+              className="action-button action-button-primary disabled:opacity-45"
+              disabled={item.is_missing}
+              title={item.is_missing ? "对象已失效，请先重新绑定或找回" : undefined}
               onClick={() => {
+                if (item.is_missing) return;
                 void Promise.resolve(onLaunch(item.id)).finally(() => setPreviewItemId(null));
               }}
             >
@@ -197,15 +242,22 @@ function PreviewBody({
 
     void (async () => {
       try {
-        const fileInfo = await db.getObjectFileInfo(item.path);
+        const fileInfo = await db.getObjectFileInfo(item.path, item.id);
         if (cancelled) return;
         setInfo(fileInfo);
+        if (fileInfo.path !== item.path) {
+          window.dispatchEvent(new CustomEvent(ITEM_REFRESH_EVENT, { detail: { id: item.id } }));
+        }
         if (item.type === "audio") {
-          const preview = await db.getAudioPreview(item.path);
+          const preview = await db.getAudioPreview(fileInfo.path, item.id);
           if (!cancelled) setAudio(preview);
         }
       } catch (e) {
-        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+        if (!cancelled) {
+          setError(e instanceof Error ? e.message : String(e));
+          // 预览读文件失败时后端 resolve_path_db 可能已写入 is_missing=1，立即刷新同步失效卡与徽标
+          window.dispatchEvent(new CustomEvent(ITEM_REFRESH_EVENT, { detail: { id: item.id } }));
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -216,48 +268,60 @@ function PreviewBody({
     };
   }, [item.id, item.path, item.type]);
 
-  const fill = item.type === "folder";
+  const effectiveItem =
+    info && info.path !== item.path ? { ...item, path: info.path, name: info.name } : item;
+  const bodyKey = `${effectiveItem.id}:${effectiveItem.path}`;
+
+  const fill = effectiveItem.type === "folder";
 
   if (loading && !error) {
-    return <PreviewSkeleton type={item.type} />;
+    return <PreviewSkeleton type={effectiveItem.type} />;
+  }
+
+  if (error && !info) {
+    return (
+      <div className="px-4 py-3 text-sm text-[var(--color-danger-ink)]">
+        <p>{error}</p>
+      </div>
+    );
   }
 
   return (
     <div className={fill ? "flex min-h-0 flex-1 flex-col" : "space-y-4"}>
       {error && <p className="px-4 text-sm text-[var(--color-danger-ink)]">{error}</p>}
-      {item.type === "image" && (
-        <ImagePreviewBody key={item.id} item={item} info={info} onTagSelect={onTagSelect} />
+      {effectiveItem.type === "image" && (
+        <ImagePreviewBody key={bodyKey} item={effectiveItem} info={info} onTagSelect={onTagSelect} />
       )}
-      {item.type === "audio" && (
+      {effectiveItem.type === "audio" && (
         <AudioPreviewBody
-          key={item.id}
-          item={item}
+          key={bodyKey}
+          item={effectiveItem}
           info={info}
           audio={audio}
           coverFallbackUrl={toAssetUrl(iconPath)}
           onTagSelect={onTagSelect}
         />
       )}
-      {item.type === "video" && (
+      {effectiveItem.type === "video" && (
         <VideoPreviewBody
-          key={item.id}
-          item={item}
+          key={bodyKey}
+          item={effectiveItem}
           info={info}
           posterUrl={toAssetUrl(iconPath)}
           onTagSelect={onTagSelect}
         />
       )}
-      {item.type === "folder" && (
+      {effectiveItem.type === "folder" && (
         <FolderPreviewBody
-          key={item.id}
-          item={item}
+          key={bodyKey}
+          item={effectiveItem}
           info={info}
           onTagSelect={onTagSelect}
           onAddItems={onAddItems}
         />
       )}
-      {item.type !== "image" && item.type !== "audio" && item.type !== "video" && item.type !== "folder" && (
-        <PreviewPropertyList item={item} info={info} onTagSelect={onTagSelect} />
+      {effectiveItem.type !== "image" && effectiveItem.type !== "audio" && effectiveItem.type !== "video" && effectiveItem.type !== "folder" && (
+        <PreviewPropertyList item={effectiveItem} info={info} onTagSelect={onTagSelect} />
       )}
     </div>
   );

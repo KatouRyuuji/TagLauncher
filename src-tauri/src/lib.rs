@@ -682,6 +682,7 @@ pub fn run() {
             set_item_note,
             set_item_alias,
             rename_items,
+            rebind_item,
             set_favorites,
             clear_recent_items,
             // 跨盘符兜底找回

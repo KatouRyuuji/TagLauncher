@@ -35,7 +35,8 @@ function sameTags(a: Tag[], b: Tag[]): boolean {
   return a.length === b.length && a.every((tag, index) =>
     tag.id === b[index].id &&
     tag.name === b[index].name &&
-    tag.color === b[index].color,
+    tag.color === b[index].color &&
+    (tag.sort_order ?? null) === (b[index].sort_order ?? null),
   );
 }
 
@@ -54,6 +55,7 @@ function sameCabinets(a: Cabinet[], b: Cabinet[]): boolean {
     cabinet.folder_path === b[index].folder_path &&
     cabinet.folder_truncated === b[index].folder_truncated &&
     cabinet.folder_state === b[index].folder_state &&
+    (cabinet.sort_order ?? null) === (b[index].sort_order ?? null) &&
     (cabinet.parent_id ?? null) === (b[index].parent_id ?? null),
   );
 }

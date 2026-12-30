@@ -55,10 +55,14 @@ const EDGE_ZONE = 48;
 const MAX_SCROLL_SPEED = 20;
 
 let scrollFollowTargetId: number | null = null;
+export const SELECTION_SCROLL_FOLLOW_EVENT = "taglauncher:selection-scroll-follow";
 
-/** 键盘导航选中变化前调用：声明本次选中变化需要滚动跟随。 */
-export function requestSelectionScrollFollow(itemId: number): void {
+/** 键盘导航或快速定位前调用：声明本次选中变化需要滚动跟随；force=true 时即使目标已在当前选中集也会主动滚入视口。 */
+export function requestSelectionScrollFollow(itemId: number, options?: { force?: boolean }): void {
   scrollFollowTargetId = itemId;
+  if (options?.force && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(SELECTION_SCROLL_FOLLOW_EVENT, { detail: { id: itemId } }));
+  }
 }
 
 /** 视图滚动效果消费一次标记：返回 null 表示本次选中变化无需滚动跟随。 */
@@ -88,17 +92,6 @@ function getSelectionRect(startX: number, startY: number, currentX: number, curr
     top: Math.min(startY, currentY),
     right: Math.max(startX, currentX),
     bottom: Math.max(startY, currentY),
-  };
-}
-
-function toSelectionBox(rect: Rect, container: HTMLElement, mode: MarqueeMode): SelectionBox {
-  const containerRect = container.getBoundingClientRect();
-  return {
-    left: rect.left - containerRect.left + container.scrollLeft,
-    top: rect.top - containerRect.top + container.scrollTop,
-    width: rect.right - rect.left,
-    height: rect.bottom - rect.top,
-    mode,
   };
 }
 
@@ -142,13 +135,14 @@ export function SelectionCanvas({
   const containerRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{
     pointerId: number;
-    startX: number;
-    startY: number;
+    startClientX: number;
+    startClientY: number;
+    startContentX: number;
+    startContentY: number;
     lastX: number;
     lastY: number;
     active: boolean;
     mode: MarqueeMode;
-    selected: Set<number>;
     prevSelected: number[];
   } | null>(null);
   const selectedItemIdsRef = useRef(selectedItemIds);
@@ -182,26 +176,19 @@ export function SelectionCanvas({
     if (prevItemIdsRef.current !== null && sameNumberArray(prevItemIdsRef.current, itemIds)) return;
     prevItemIdsRef.current = itemIds;
 
-    const selected = new Set(currentSelected);
-    const next: number[] = [];
-    for (let i = 0; i < itemIds.length; i += 1) {
-      const id = itemIds[i];
-      if (selected.has(id)) {
-        next.push(id);
-        if (next.length === selected.size) break;
-      }
-    }
+    const valid = new Set(itemIds);
+    // 保留用户既有的选中顺序与末项活动焦点，不因视图重排悄悄改变 activeId
+    const next = currentSelected.filter((id) => valid.has(id));
     if (!sameNumberArray(next, currentSelected)) {
       onSelectItems(next);
     }
   }, [itemIds, onSelectItems]);
 
-  const collectIntersectingItems = useCallback((selectionRect: Rect) => {
+  const collectIntersectingItems = useCallback((contentRect: Rect) => {
     const container = containerRef.current;
     if (!container) return [] as number[];
 
     if (getItemRects) {
-      const contentRect = clientRectToContentRect(selectionRect, container);
       const result: number[] = [];
       for (const [id, rect] of getItemRects({ top: contentRect.top, bottom: contentRect.bottom })) {
         if (rectsIntersect(contentRect, rect)) {
@@ -213,13 +200,8 @@ export function SelectionCanvas({
 
     return Array.from(container.querySelectorAll<HTMLElement>("[data-selectable-item-id]"))
       .filter((node) => {
-        const rect = node.getBoundingClientRect();
-        return rectsIntersect(selectionRect, {
-          left: rect.left,
-          top: rect.top,
-          right: rect.right,
-          bottom: rect.bottom,
-        });
+        const rect = clientRectToContentRect(node.getBoundingClientRect(), container);
+        return rectsIntersect(contentRect, rect);
       })
       .map((node) => Number(node.dataset.selectableItemId))
       .filter((id) => Number.isFinite(id));
@@ -230,17 +212,25 @@ export function SelectionCanvas({
     const container = containerRef.current;
     if (!drag || !container) return;
 
-    const selectionRect = getSelectionRect(drag.startX, drag.startY, clientX, clientY);
-    setSelectionBox(toSelectionBox(selectionRect, container, drag.mode));
+    const containerRect = container.getBoundingClientRect();
+    const curContentX = clientX - containerRect.left + container.scrollLeft;
+    const curContentY = clientY - containerRect.top + container.scrollTop;
+    const contentRect = getSelectionRect(drag.startContentX, drag.startContentY, curContentX, curContentY);
+    setSelectionBox({
+      left: contentRect.left,
+      top: contentRect.top,
+      width: contentRect.right - contentRect.left,
+      height: contentRect.bottom - contentRect.top,
+      mode: drag.mode,
+    });
 
-    for (const id of collectIntersectingItems(selectionRect)) {
-      drag.selected.add(id);
-    }
+    // 每帧按当前选框实时重算命中集：回缩选框立即取消移出框外的对象，自动滚动时锚点也锁定在内容起点
+    const hit = new Set(collectIntersectingItems(contentRect));
     const unchanged = drag.mode === "add"
-      ? sameIdSet(selectedItemIdsRef.current, drag.selected)
+      ? sameIdSet(selectedItemIdsRef.current, hit)
       : false;
     if (unchanged) return;
-    const next = applyMarqueeSelection(drag.mode, drag.prevSelected, drag.selected);
+    const next = applyMarqueeSelection(drag.mode, drag.prevSelected, hit);
     if (!sameNumberArray(selectedItemIdsRef.current, next)) {
       selectedItemIdsRef.current = next;
       onSelectItemsRef.current(next);
@@ -317,15 +307,17 @@ export function SelectionCanvas({
     if (!shouldStartSelection(event.target, event.currentTarget)) return;
 
     const toggleMod = mac ? event.metaKey : event.ctrlKey || event.metaKey;
+    const containerRect = event.currentTarget.getBoundingClientRect();
     dragRef.current = {
       pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      startContentX: event.clientX - containerRect.left + event.currentTarget.scrollLeft,
+      startContentY: event.clientY - containerRect.top + event.currentTarget.scrollTop,
       lastX: event.clientX,
       lastY: event.clientY,
       active: false,
       mode: event.altKey ? "subtract" : toggleMod ? "toggle" : "add",
-      selected: new Set<number>(),
       prevSelected: selectedItemIdsRef.current,
     };
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -336,7 +328,7 @@ export function SelectionCanvas({
     const container = containerRef.current;
     if (!drag || drag.pointerId !== event.pointerId || !container) return;
 
-    const moved = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY);
+    const moved = Math.hypot(event.clientX - drag.startClientX, event.clientY - drag.startClientY);
     if (!drag.active && moved < 6) return;
     drag.active = true;
     drag.lastX = event.clientX;

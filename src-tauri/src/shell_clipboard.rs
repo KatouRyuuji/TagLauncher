@@ -151,12 +151,16 @@ mod win {
     }
 
     pub fn write_files(paths: &[String]) -> Result<(), String> {
+        let normalized: Vec<String> = paths
+            .iter()
+            .map(|p| crate::services::item_service::normalize_user_path(p).replace('/', "\\"))
+            .collect();
         let _clip = open()?;
         // SAFETY：剪贴板已由本线程打开
         if unsafe { EmptyClipboard() } == 0 {
             return Err("清空剪贴板失败".into());
         }
-        put(CF_HDROP, &super::dropfiles_payload(paths))?;
+        put(CF_HDROP, &super::dropfiles_payload(&normalized))?;
         // 告诉资源管理器这是「复制」而不是「剪切」
         let name: Vec<u16> = "Preferred DropEffect\0".encode_utf16().collect();
         // SAFETY：以 0 结尾的 UTF-16 格式名
@@ -165,7 +169,7 @@ mod win {
             put(effect, &DROPEFFECT_COPY.to_le_bytes())?;
         }
         // 纯文本同时放路径，粘到文本框里也有用
-        let text: Vec<u16> = paths
+        let text: Vec<u16> = normalized
             .join("\r\n")
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -215,6 +219,7 @@ mod win {
 
     /// 系统「打开方式」对话框：在独立线程里弹出（模态阻塞），立即返回
     pub fn open_with(path: String) {
+        let normalized = crate::services::item_service::normalize_user_path(&path).replace('/', "\\");
         let _ = std::thread::Builder::new()
             .name("tl-open-with".into())
             .spawn(move || {
@@ -224,7 +229,7 @@ mod win {
                 use windows_sys::Win32::UI::Shell::{
                     SHOpenWithDialog, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO,
                 };
-                let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+                let wide: Vec<u16> = normalized.encode_utf16().chain(std::iter::once(0)).collect();
                 let info = OPENASINFO {
                     pcszFile: wide.as_ptr(),
                     pcszClass: std::ptr::null(),
@@ -325,9 +330,20 @@ pub struct CopyFilesResult {
 /// 「复制文件」：把对象以文件形式放进剪贴板，可直接粘贴到资源管理器或聊天软件。
 /// 经只读连接池批量取数并在锁外完成路径校验与卷句柄复用重定位，避免大选集复制时长时间独占全局写锁。
 #[tauri::command(async)]
-pub fn copy_items_as_files(db: State<Database>, ids: Vec<i64>) -> Result<CopyFilesResult, String> {
+pub fn copy_items_as_files(
+    app: tauri::AppHandle,
+    db: State<Database>,
+    ids: Vec<i64>,
+) -> Result<CopyFilesResult, String> {
     #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_variables))]
-    let (paths, missing) = item_service::resolve_existing_paths_batch(&db, &ids)?;
+    let (paths, missing, watch_affected) =
+        item_service::resolve_existing_paths_batch_with_watch(&db, &ids)?;
+    if watch_affected {
+        use tauri::Manager;
+        if let Some(hub) = app.try_state::<crate::services::watch_runtime::FolderWatchHub>() {
+            hub.reload(&app);
+        }
+    }
     if paths.is_empty() {
         return Err("所选对象的文件都不存在，无法复制".into());
     }
@@ -363,8 +379,19 @@ pub fn clipboard_collect_candidates() -> Result<Vec<String>, String> {
 
 /// 系统「打开方式…」：只对存在的文件（文件夹没有打开方式）
 #[tauri::command(async)]
-pub fn open_with_dialog(db: State<Database>, id: i64) -> Result<(), String> {
-    let path = item_service::resolve_path_db(&db, id)?.path;
+pub fn open_with_dialog(
+    app: tauri::AppHandle,
+    db: State<Database>,
+    id: i64,
+) -> Result<(), String> {
+    let resolved = item_service::resolve_path_db(&db, id)?;
+    if resolved.watch_affected {
+        use tauri::Manager;
+        if let Some(hub) = app.try_state::<crate::services::watch_runtime::FolderWatchHub>() {
+            hub.reload(&app);
+        }
+    }
+    let path = resolved.path;
     if !std::path::Path::new(&path).is_file() {
         return Err("只有文件可以选择打开方式".into());
     }
