@@ -60,6 +60,17 @@ describe("MissingItemsReviewDialog 找回范围", () => {
     expect(onStopScan).toHaveBeenCalledTimes(1);
   });
 
+  it("后台自动全盘扫描进行中，仍允许点击「在选定文件夹中找回…」", async () => {
+    const onRelocate = setup(async () => ["D:\\Quick"], {
+      relocating: false,
+      scanProgress: { scanId: 2, scanned: 5_000, root: "C:\\", scoped: false, elapsedMs: 3_000, limitMs: 300_000 },
+    });
+    const scopedBtn = screen.getByRole("button", { name: "在选定文件夹中找回…" });
+    expect(scopedBtn).not.toBeDisabled();
+    fireEvent.click(scopedBtn);
+    await waitFor(() => expect(onRelocate).toHaveBeenCalledWith(["D:\\Quick"]));
+  });
+
   it("停止/超时说明以横幅显示，超时为警示", () => {
     setup(async () => null, { relocateNote: { kind: "warning", text: "扫描超过时间上限（5 分钟，已扫描 9 项）：未完成唯一性核验" } });
     expect(screen.getByRole("alert").textContent).toContain("未完成唯一性核验");

@@ -113,7 +113,6 @@ export function MissingItemsReviewDialog({
 
   if (!open) return null;
 
-  const scanBusy = relocating || scanProgress !== null;
   const selectedSet = new Set(selectedIds);
   const allChecked = ordered.length > 0 && ordered.every((item) => selectedSet.has(item.id));
   const someChecked = selectedIds.length > 0;
@@ -349,7 +348,7 @@ export function MissingItemsReviewDialog({
             <button
               type="button"
               className="action-button"
-              disabled={scanBusy || actionBusy || ordered.length === 0}
+              disabled={relocating || actionBusy || ordered.length === 0}
               title="只扫描你选定的文件夹（比全盘快得多）；唯一性也只在这些文件夹内核验"
               onClick={() => void handlePickAndRelocate()}
             >
@@ -358,13 +357,13 @@ export function MissingItemsReviewDialog({
             <button
               type="button"
               className={hasCandidates ? "action-button" : "action-button action-button-primary"}
-              disabled={scanBusy || actionBusy || ordered.length === 0}
+              disabled={relocating || actionBusy || ordered.length === 0}
               onClick={() => void onRelocate()}
             >
-              {scanBusy && (
+              {relocating && (
                 <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
               )}
-              {scanBusy ? "正在扫描…" : lastRelocateResult === 0 ? "重新扫描全部失效项" : "尝试找回全部失效项"}
+              {relocating ? "正在扫描…" : lastRelocateResult === 0 ? "重新扫描全部失效项" : "尝试找回全部失效项"}
             </button>
             {hasCandidates && (
               <button

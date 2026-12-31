@@ -249,6 +249,39 @@ pub fn latest_schema_version() -> u32 {
     all_migrations().iter().map(|m| m.version()).max().unwrap_or(0)
 }
 
+/// 只读连接校验 schema_version 与文件可读性：
+/// - 非 SQLite / 损坏文件在读 `sqlite_master` 时立即返回错误且不写入任何字节；
+/// - 未来版本库（`schema_version > latest`）返回与 `run_pending` 一致的拒绝文案。
+pub fn check_schema_version_readonly(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let table_exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='app_meta'",
+        [],
+        |r| r.get(0),
+    )?;
+    if table_exists == 0 {
+        return Ok(());
+    }
+    let current_version: u32 = match conn.query_row(
+        "SELECT value FROM app_meta WHERE key = 'schema_version'",
+        [],
+        |r| r.get::<_, String>(0),
+    ) {
+        Ok(v) => v.parse::<u32>().unwrap_or(0),
+        Err(rusqlite::Error::QueryReturnedNoRows) => 0,
+        Err(e) => return Err(e),
+    };
+    let latest = latest_schema_version();
+    if current_version > latest {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(format!(
+                "数据库 schema_version={current_version} 高于本程序支持的 {latest}，请升级 TagLauncher 后再打开此库"
+            )),
+        ));
+    }
+    Ok(())
+}
+
 pub fn run_pending(conn: &Connection) -> Result<(), rusqlite::Error> {
     let migrations = all_migrations();
     validate_migration_registry(&migrations)?;

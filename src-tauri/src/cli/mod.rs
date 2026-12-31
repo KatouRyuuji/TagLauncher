@@ -21,16 +21,25 @@ pub fn resolve_db_path() -> Result<PathBuf, String> {
 }
 
 /// 以只读方式打开实库（供 `tl list / search / get / stats` 等只读命令使用）：
-/// 零写库、不阻塞 GUI 写事务、不触发运行中 GUI 误判外部变更，也不破坏 `db.clean_shutdown` 哨兵。
+/// 零写库、不阻塞 GUI 写事务、不触发运行中 GUI 误判外部变更，也不破坏 `db.clean_shutdown` 哨兵；
+/// 同时校验文件可读性与 `schema_version` 上限，损坏库与未来版本库均在不改写文件的前提下拒绝。
 pub fn open_readonly_conn() -> Result<rusqlite::Connection, String> {
     let path = resolve_db_path()?;
+    open_readonly_conn_at(&path)
+}
+
+pub(crate) fn open_readonly_conn_at(path: &std::path::Path) -> Result<rusqlite::Connection, String> {
     if !path.exists() {
         return Err(format!(
             "数据库不存在：{}\n请先运行一次 TagLauncher 主程序完成初始化（或在主程序中设置数据目录）。",
             path.display()
         ));
     }
-    Database::open_readonly(&path).map_err(|e| format!("只读打开数据库失败（{}）: {}", path.display(), e))
+    let conn = Database::open_readonly(path)
+        .map_err(|e| format!("只读打开数据库失败（{}）: {}", path.display(), e))?;
+    crate::db::migrations::check_schema_version_readonly(&conn)
+        .map_err(|e| format!("只读打开数据库失败（{}）: {}", path.display(), e))?;
+    Ok(conn)
 }
 
 /// 以可写方式打开实库（供 `tl add / remove / launch / tag / fav / tui` 等使用）。
@@ -94,4 +103,38 @@ pub fn collect_stats(conn: &rusqlite::Connection) -> Result<CliStats, String> {
         cabinets: scalar("SELECT COUNT(*) FROM cabinets")?,
         by_type,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readonly_rejects_corrupt_and_future_schema_without_modifying_bytes() {
+        let dir = std::env::temp_dir().join(format!("tl_cli_ro_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let corrupt = dir.join("corrupt.db");
+        let garbage = b"this is not a sqlite database".repeat(16);
+        std::fs::write(&corrupt, &garbage).unwrap();
+        assert!(open_readonly_conn_at(&corrupt).is_err(), "损坏库应拒绝");
+        assert_eq!(std::fs::read(&corrupt).unwrap(), garbage, "损坏库不得被改写");
+
+        let future = dir.join("future.db");
+        {
+            let conn = rusqlite::Connection::open(&future).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT);
+                 INSERT INTO app_meta (key, value) VALUES ('schema_version', '999');",
+            )
+            .unwrap();
+        }
+        let before = std::fs::read(&future).unwrap();
+        let err = open_readonly_conn_at(&future).unwrap_err();
+        assert!(err.contains("高于本程序支持"), "未来版本库应返回明确版本报错，实际：{err}");
+        assert_eq!(std::fs::read(&future).unwrap(), before, "只读拒绝未来库不得改动任何字节");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

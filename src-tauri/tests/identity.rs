@@ -583,10 +583,10 @@ fn rebind_folder_syncs_cabinet_ignored_and_missing_children() {
         tag_service::set_item_tags(&conn, child.id, &[tag.id]).unwrap();
         let cab = cabinet_service::add_cabinet(&conn, "素材库", "#10b981").unwrap();
         cabinet_service::set_cabinet_folder(&conn, cab.id, Some(&old_dir_s)).unwrap();
-        let ignored_child = format!("{old_dir_s}\\skip.tmp");
+        let ignored_child = old_dir.join("skip.tmp").to_string_lossy().to_string();
         conn.execute(
             "INSERT INTO ignored_paths (path_key, path) VALUES (?1, ?2)",
-            rusqlite::params![ignored_child.to_lowercase(), ignored_child],
+            rusqlite::params![ignored_child.replace('/', "\\").to_lowercase(), ignored_child],
         )
         .unwrap();
         (folder.id, child.id, cab.id)
@@ -628,9 +628,13 @@ fn rebind_folder_syncs_cabinet_ignored_and_missing_children() {
     );
 
     let ignored = watch_service::list_ignored_paths(&conn, None).unwrap();
+    let expected_ignored = new_dir.join("skip.tmp").to_string_lossy().to_string();
     assert_eq!(
-        ignored.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>(),
-        vec![format!("{new_dir_s}\\skip.tmp").to_lowercase()],
+        ignored
+            .iter()
+            .map(|s| s.replace('/', "\\").to_lowercase())
+            .collect::<Vec<_>>(),
+        vec![expected_ignored.replace('/', "\\").to_lowercase()],
         "原目录下的忽略路径前缀应迁移到新目录"
     );
 }
@@ -719,10 +723,14 @@ fn rebind_resets_orphaned_hide_from_all_and_merges_preimported_child_duplicate()
         std::fs::create_dir_all(new_dir.join("sub")).unwrap();
         let new_child = common::write_file(&t.dir, "pack_new/sub/keep.txt", b"keep");
         let dup = item_service::add_item(&conn, &new_child).unwrap();
-        let pre_ignored = format!("{new_dir_s}\\sub\\already_ignored.log");
+        let pre_ignored = new_dir
+            .join("sub")
+            .join("already_ignored.log")
+            .to_string_lossy()
+            .to_string();
         conn.execute(
             "INSERT INTO ignored_paths (path_key, path) VALUES (?1, ?2)",
-            rusqlite::params![pre_ignored.to_lowercase(), pre_ignored],
+            rusqlite::params![pre_ignored.replace('/', "\\").to_lowercase(), pre_ignored],
         )
         .unwrap();
         std::fs::remove_dir_all(&old_dir).unwrap();

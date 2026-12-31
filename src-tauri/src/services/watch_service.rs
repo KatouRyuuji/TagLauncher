@@ -496,7 +496,8 @@ pub fn migrate_ignored_paths_prefix(
     };
     let mut moved = 0usize;
     for (key, orig_path) in rows {
-        if key == old_key || !key_within(&key, &old_key) {
+        let norm_key = path_key(&orig_path);
+        if norm_key == old_key || !key_within(&norm_key, &old_key) {
             continue;
         }
         let orig_norm = crate::services::item_service::normalize_ingest_path(&orig_path);
@@ -888,6 +889,22 @@ mod tests {
                 r"E:\Archive\a.txt".to_string(),
                 r"E:\Archive\sub\b.txt".to_string(),
             ]
+        );
+
+        // POSIX / macOS 斜杠路径（即便旧行 path_key 含正斜杠）也能正确迁移前缀
+        conn.execute(
+            "INSERT INTO ignored_paths (path_key, path) VALUES
+             ('/var/folders/old/skip.tmp', '/var/folders/old/skip.tmp')",
+            [],
+        )
+        .unwrap();
+        let moved_posix =
+            migrate_ignored_paths_prefix(&conn, "/var/folders/old", "/var/folders/new").unwrap();
+        assert_eq!(moved_posix, 1);
+        let ignored_after = list_ignored_paths(&conn, None).unwrap();
+        assert!(
+            ignored_after.contains(&"/var/folders/new/skip.tmp".to_string()),
+            "POSIX 路径前缀应正确迁移：{ignored_after:?}"
         );
     }
 
